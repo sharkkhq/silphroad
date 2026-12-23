@@ -1,15 +1,16 @@
-// tests/state.hydro — Focused checks for the two-peer Road coordinator state.
+// tests/state.hydro — Focused checks for the multi-member Road coordinator state.
 // run() returns 0 on success and a distinct positive code per failed check.
 
 module_version 0, 1, 0
 
 import "std/mem.asm" as mem
 import "std/net/udp.asm" as udp
-import "road.asm" as membership
 import "map.asm" as maps
 import "state.asm" as state
 
 region text
+
+const LAST_SLOT: usize = 253
 
 function _is_zero(p: *const u8, n: usize): bool
 	local i: usize = 0
@@ -34,42 +35,75 @@ function _fill_key(key: *u8, seed: u8)
 	end
 end
 
+function _octets(a: *const udp.UdpAddr, w: u8, x: u8, y: u8, z: u8): bool
+	return a.ip[0] == w and a.ip[1] == x and a.ip[2] == y and a.ip[3] == z
+end
+
 export function run(): i64
 	local s: state.State
 	mem.zero(&s as *u8, sizeof(state.State))
+	local m: maps.Map
 
-	// Uninitialized state rejects mutation and map issuance.
-	if state.init(nil, 7) ~= state.ERR_INVALID then return 1 end
-	if state.init(&s, 0) ~= state.ERR_INVALID then return 2 end
-	local bad_ep: udp.UdpAddr
-	_endpoint(192, 0, 2, 1, 51820, &bad_ep)
+	// Slots cover 10.10.0.1..254; uninitialized state rejects everything.
+	if state.SLOTS ~= 254 then return 1 end
+	if state.init(nil, 7) ~= state.ERR_INVALID then return 2 end
+	if state.init(&s, 0) ~= state.ERR_INVALID then return 3 end
+	if state.issue_pair(&s, 0, 1, 1000, nil) ~= state.ERR_INVALID then return 4 end
+	if state.issue_pair(&s, 0, 1, 1000, &m) ~= state.ERR_STATE then return 5 end
+	if state.grant(&s, 0, 1) ~= state.ERR_STATE then return 6 end
+	if state.invite(&s, 0) ~= state.ERR_STATE then return 7 end
+
 	local key_a: [32]u8
 	local key_b: [32]u8
+	local key_c: [32]u8
+	local key_d: [32]u8
+	local key_e: [32]u8
 	_fill_key(&key_a[0], 17)
 	_fill_key(&key_b[0], 71)
-	if state.enroll(&s, 0, &key_a[0], &key_a[0], &bad_ep) ~= state.ERR_STATE then return 3 end
-	if state.issue(&s, 0, 1000, nil) ~= state.ERR_INVALID then return 4 end
+	_fill_key(&key_c[0], 133)
+	_fill_key(&key_d[0], 200)
+	_fill_key(&key_e[0], 233)
+	local ep_a: udp.UdpAddr
+	local ep_b: udp.UdpAddr
+	local ep_c: udp.UdpAddr
+	local ep_d: udp.UdpAddr
+	local ep_e: udp.UdpAddr
+	_endpoint(192, 0, 2, 10, 51820, &ep_a)
+	_endpoint(192, 0, 2, 20, 51821, &ep_b)
+	_endpoint(192, 0, 2, 30, 51822, &ep_c)
+	_endpoint(198, 51, 100, 40, 51823, &ep_d)
+	_endpoint(203, 0, 113, 50, 51824, &ep_e)
 
-	// Initialization produces distinct nonzero single-use invitations.
-	if state.init(&s, 0x1234) ~= state.OK then return 5 end
-	if s.road_id ~= 0x1234 or s.version ~= 1 then return 6 end
-	if s.slots[0].enrolled or s.slots[1].enrolled then return 7 end
-	if s.slots[0].approved or s.slots[1].approved then return 8 end
-	if s.grants ~= 0 then return 9 end
-	if _is_zero(&s.slots[0].invitation[0], 32) or _is_zero(&s.slots[1].invitation[0], 32) then return 10 end
-	if not s.slots[0].invite_valid or not s.slots[1].invite_valid then return 11 end
+	// Initialization prepares invitations for the legacy slots only.
+	if state.init(&s, 0x1234) ~= state.OK then return 8 end
+	if s.road_id ~= 0x1234 or s.version ~= 1 then return 9 end
+	if not s.slots[0].invite_valid or not s.slots[1].invite_valid then return 10 end
+	if _is_zero(&s.slots[0].invitation[0], 32) or _is_zero(&s.slots[1].invitation[0], 32) then return 11 end
 	if mem.ct_eq(&s.slots[0].invitation[0], &s.slots[1].invitation[0], 32) then return 12 end
+	local i: usize = 2
+	while i < state.SLOTS do
+		if s.slots[i].invite_valid or not _is_zero(&s.slots[i].invitation[0], 32) then return 13 end
+		if s.slots[i].enrolled or s.slots[i].approved then return 14 end
+		i += 1
+	end
+	if s.slots[0].enrolled or s.slots[1].enrolled then return 15 end
+	if s.slots[0].approved or s.slots[1].approved then return 16 end
+	if s.grants[0] ~= 0 or s.grants[8064] ~= 0 then return 17 end
 
 	local invite_a: [32]u8
 	local invite_b: [32]u8
 	mem.copy(&invite_a[0], &s.slots[0].invitation[0], 32)
 	mem.copy(&invite_b[0], &s.slots[1].invitation[0], 32)
 
+	// Slot bounds and lazy invitations for slots beyond the legacy pair.
+	if state.invite(&s, state.SLOTS) ~= state.ERR_INVALID then return 18 end
+	if state.invite(&s, LAST_SLOT) ~= state.OK then return 19 end
+	if s.version ~= 2 or not s.slots[LAST_SLOT].invite_valid then return 20 end
+	if _is_zero(&s.slots[LAST_SLOT].invitation[0], 32) then return 21 end
+	if mem.ct_eq(&s.slots[LAST_SLOT].invitation[0], &s.slots[0].invitation[0], 32) then return 22 end
+	if state.invite(&s, 5) ~= state.OK or state.invite(&s, 200) ~= state.OK then return 23 end
+
 	// Enrollment validates invitation, key and endpoint without mutating on failure.
-	local ep_a: udp.UdpAddr
-	local ep_b: udp.UdpAddr
-	_endpoint(192, 0, 2, 10, 51820, &ep_a)
-	_endpoint(192, 0, 2, 20, 51821, &ep_b)
 	local zero_key: [32]u8
 	mem.zero(&zero_key[0], 32)
 	local bad_zero_ep: udp.UdpAddr
@@ -79,123 +113,197 @@ export function run(): i64
 	local bad_family_ep: udp.UdpAddr
 	_endpoint(192, 0, 2, 10, 51820, &bad_family_ep)
 	bad_family_ep.family = udp.AF_IPV6
+	local v = s.version
 
-	if state.enroll(&s, 2, &invite_a[0], &key_a[0], &ep_a) ~= state.ERR_INVALID then return 13 end
-	if state.enroll(&s, 0, nil, &key_a[0], &ep_a) ~= state.ERR_INVALID then return 14 end
-	if state.enroll(&s, 0, &key_b[0], &key_a[0], &ep_a) ~= state.ERR_INVITE then return 15 end
-	if s.version ~= 1 or s.slots[0].enrolled then return 16 end
-	if state.enroll(&s, 0, &invite_a[0], &zero_key[0], &ep_a) ~= state.ERR_KEY then return 17 end
-	if state.enroll(&s, 0, &invite_a[0], &key_a[0], &bad_zero_ep) ~= state.ERR_ENDPOINT then return 18 end
-	if state.enroll(&s, 0, &invite_a[0], &key_a[0], &bad_port_ep) ~= state.ERR_ENDPOINT then return 19 end
-	if state.enroll(&s, 0, &invite_a[0], &key_a[0], &bad_family_ep) ~= state.ERR_ENDPOINT then return 20 end
-	if s.version ~= 1 or not s.slots[0].invite_valid then return 21 end
+	if state.enroll(&s, state.SLOTS, &invite_a[0], &key_a[0], &ep_a) ~= state.ERR_INVALID then return 24 end
+	if state.enroll(&s, 0, nil, &key_a[0], &ep_a) ~= state.ERR_INVALID then return 25 end
+	if state.enroll(&s, 0, &key_b[0], &key_a[0], &ep_a) ~= state.ERR_INVITE then return 26 end
+	if state.enroll(&s, 2, &invite_a[0], &key_c[0], &ep_c) ~= state.ERR_INVITE then return 27 end
+	if state.enroll(&s, 0, &invite_a[0], &zero_key[0], &ep_a) ~= state.ERR_KEY then return 28 end
+	if state.enroll(&s, 0, &invite_a[0], &key_a[0], &bad_zero_ep) ~= state.ERR_ENDPOINT then return 29 end
+	if state.enroll(&s, 0, &invite_a[0], &key_a[0], &bad_port_ep) ~= state.ERR_ENDPOINT then return 30 end
+	if state.enroll(&s, 0, &invite_a[0], &key_a[0], &bad_family_ep) ~= state.ERR_ENDPOINT then return 31 end
+	if s.version ~= v or not s.slots[0].invite_valid or s.slots[0].enrolled then return 32 end
 
-	if state.enroll(&s, 0, &invite_a[0], &key_a[0], &ep_a) ~= state.OK then return 22 end
-	if s.version ~= 2 or not s.slots[0].enrolled or s.slots[0].approved then return 23 end
-	if _is_zero(&s.slots[0].public_key[0], 32) then return 24 end
-	if not mem.eq(&s.slots[0].public_key[0], &key_a[0], 32) then return 25 end
-	if not udp.addr_eq(&s.slots[0].endpoint, &ep_a) then return 26 end
-	if s.slots[0].invite_valid or not _is_zero(&s.slots[0].invitation[0], 32) then return 27 end
-	if state.enroll(&s, 0, &invite_a[0], &key_a[0], &ep_a) ~= state.ERR_INVITE then return 28 end
-	if s.version ~= 2 then return 29 end
+	if state.enroll(&s, 0, &invite_a[0], &key_a[0], &ep_a) ~= state.OK then return 33 end
+	if s.version ~= v + 1 or not s.slots[0].enrolled or s.slots[0].approved then return 34 end
+	if not mem.eq(&s.slots[0].public_key[0], &key_a[0], 32) then return 35 end
+	if not udp.addr_eq(&s.slots[0].endpoint, &ep_a) then return 36 end
+	if s.slots[0].invite_valid or not _is_zero(&s.slots[0].invitation[0], 32) then return 37 end
+	if state.enroll(&s, 0, &invite_a[0], &key_a[0], &ep_a) ~= state.ERR_INVITE then return 38 end
+	if s.version ~= v + 1 then return 39 end
 
-	// Enrolling a duplicate public key in the other slot is rejected and keeps its invite.
-	if state.enroll(&s, 1, &invite_b[0], &key_a[0], &ep_b) ~= state.ERR_KEY then return 30 end
-	if s.version ~= 2 or s.slots[1].enrolled or not s.slots[1].invite_valid then return 31 end
-	if state.enroll(&s, 1, &invite_b[0], &key_b[0], &ep_b) ~= state.OK then return 32 end
-	if s.version ~= 3 or not s.slots[1].enrolled then return 33 end
-	if state.enroll(&s, 1, &invite_b[0], &key_b[0], &ep_b) ~= state.ERR_INVITE then return 34 end
-	if state.invite(&s, 0) ~= state.ERR_STATE then return 35 end
+	// Enrolling a duplicate public key in any other slot is rejected and keeps its invite.
+	if state.enroll(&s, 1, &invite_b[0], &key_a[0], &ep_b) ~= state.ERR_KEY then return 40 end
+	if s.version ~= v + 1 or s.slots[1].enrolled or not s.slots[1].invite_valid then return 41 end
+	if state.enroll(&s, 1, &invite_b[0], &key_b[0], &ep_b) ~= state.OK then return 42 end
+	if state.enroll(&s, 1, &invite_b[0], &key_b[0], &ep_b) ~= state.ERR_INVITE then return 43 end
+	if state.invite(&s, 0) ~= state.ERR_STATE then return 44 end
+	if state.invite(&s, 1) ~= state.ERR_STATE then return 45 end
 
-	// Granting before approval is accepted but maps stay hidden via membership.visible.
-	if state.grant(&s, 0, 0) ~= state.ERR_INVALID then return 36 end
-	if state.grant(&s, 0, 2) ~= state.ERR_INVALID then return 37 end
-	if state.grant(&s, 0, 1) ~= state.OK then return 38 end
-	if s.grants ~= 1 or s.version ~= 4 then return 39 end
-	if state.grant(&s, 0, 1) ~= state.ERR_STATE then return 40 end
-	local m: maps.Map
-	if state.issue(&s, 0, 2000, &m) ~= state.ERR_VISIBLE then return 41 end
-	if not _is_zero(&m as *const u8, sizeof(maps.Map)) then return 42 end
-	if state.issue(&s, 1, 2000, &m) ~= state.ERR_VISIBLE then return 43 end
+	local invite_c: [32]u8
+	local invite_d: [32]u8
+	local invite_e: [32]u8
+	mem.copy(&invite_c[0], &s.slots[5].invitation[0], 32)
+	mem.copy(&invite_d[0], &s.slots[200].invitation[0], 32)
+	mem.copy(&invite_e[0], &s.slots[LAST_SLOT].invitation[0], 32)
+	if state.enroll(&s, 5, &invite_c[0], &key_c[0], &ep_c) ~= state.OK then return 46 end
+	if state.enroll(&s, 200, &invite_d[0], &key_d[0], &ep_d) ~= state.OK then return 47 end
+	if state.enroll(&s, LAST_SLOT, &invite_e[0], &key_e[0], &ep_e) ~= state.OK then return 48 end
+	if not s.slots[LAST_SLOT].enrolled or s.slots[LAST_SLOT].invite_valid then return 49 end
 
-	// Approve both members; only then does the grant expose the peer.
-	if state.approve(&s, 2) ~= state.ERR_INVALID then return 44 end
-	if state.approve(&s, 0) ~= state.OK then return 45 end
-	if state.approve(&s, 0) ~= state.ERR_STATE then return 46 end
-	if s.version ~= 5 or not s.slots[0].approved then return 47 end
-	if state.issue(&s, 0, 2000, &m) ~= state.ERR_VISIBLE then return 48 end
-	if state.approve(&s, 1) ~= state.OK then return 49 end
-	if s.version ~= 6 or not s.slots[1].approved then return 50 end
+	// A key already enrolled far away is rejected, even in an unused slot.
+	if state.invite(&s, 7) ~= state.OK then return 50 end
+	local invite_7: [32]u8
+	mem.copy(&invite_7[0], &s.slots[7].invitation[0], 32)
+	if state.enroll(&s, 7, &invite_7[0], &key_c[0], &ep_c) ~= state.ERR_KEY then return 51 end
+	if s.slots[7].enrolled or not s.slots[7].invite_valid then return 52 end
+	v = s.version
 
-	if state.issue(&s, 2, 2000, &m) ~= state.ERR_INVALID then return 51 end
-	if state.issue(&s, 0, 0, &m) ~= state.ERR_INVALID then return 52 end
-	if state.issue(&s, 0, 2000, nil) ~= state.ERR_INVALID then return 53 end
-	if state.issue(&s, 0, 2000, &m) ~= state.OK then return 54 end
-	if m.road_id ~= s.road_id or m.version ~= s.version or m.expires ~= 2000 then return 55 end
-	if m.dial then return 56 end
-	if m.ours.family ~= udp.AF_IPV4 or m.theirs.family ~= udp.AF_IPV4 then return 58 end
-	if m.ours.ip[0] ~= 10 or m.ours.ip[1] ~= 10 or m.ours.ip[2] ~= 0 or m.ours.ip[3] ~= 1 then return 59 end
-	if m.theirs.ip[0] ~= 10 or m.theirs.ip[1] ~= 10 or m.theirs.ip[2] ~= 0 or m.theirs.ip[3] ~= 2 then return 60 end
-	if m.ours.port ~= 0 or m.theirs.port ~= 0 then return 61 end
-	if not udp.addr_eq(&m.endpoint, &ep_b) then return 62 end
-	if not mem.eq(&m.local_key[0], &key_a[0], 32) then return 63 end
-	if not mem.eq(&m.peer_key[0], &key_b[0], 32) then return 64 end
-	if s.version ~= 6 then return 65 end
+	// Directed grant bookkeeping and argument checks.
+	if state.grant(&s, 0, 0) ~= state.ERR_INVALID then return 53 end
+	if state.grant(&s, 0, state.SLOTS) ~= state.ERR_INVALID then return 54 end
+	if state.grant(&s, 2, 0) ~= state.ERR_STATE then return 55 end
+	if state.grant(&s, 0, 7) ~= state.ERR_STATE then return 56 end
+	if state.revoke(&s, 0, 1) ~= state.ERR_STATE then return 57 end
+	if s.version ~= v then return 58 end
+	if state.grant(&s, 5, 200) ~= state.OK then return 59 end
+	if s.version ~= v + 1 then return 60 end
+	if state.grant(&s, 5, 200) ~= state.ERR_STATE then return 61 end
+	if s.version ~= v + 1 then return 62 end
 
-	// Reverse direction requires its own explicit grant.
-	if state.issue(&s, 1, 2000, &m) ~= state.ERR_VISIBLE then return 66 end
-	if state.grant(&s, 1, 0) ~= state.OK then return 67 end
-	if s.grants ~= 3 or s.version ~= 7 then return 68 end
-	if state.issue(&s, 1, 3000, &m) ~= state.OK then return 69 end
-	if not m.dial or m.version ~= 7 or m.expires ~= 3000 then return 70 end
-	if m.ours.ip[3] ~= 2 or m.theirs.ip[3] ~= 1 then return 71 end
-	if not udp.addr_eq(&m.endpoint, &ep_a) then return 72 end
-	if not mem.eq(&m.local_key[0], &key_b[0], 32) then return 73 end
-	if not mem.eq(&m.peer_key[0], &key_a[0], 32) then return 74 end
+	// Grants without approvals stay hidden and zero the output map.
+	if state.issue_pair(&s, 5, 200, 2000, &m) ~= state.ERR_VISIBLE then return 63 end
+	if not _is_zero(&m as *const u8, sizeof(maps.Map)) then return 64 end
+	if state.approve(&s, state.SLOTS) ~= state.ERR_INVALID then return 65 end
+	if state.approve(&s, 7) ~= state.ERR_STATE then return 66 end
+	if state.approve(&s, 0) ~= state.OK then return 67 end
+	if state.approve(&s, 0) ~= state.ERR_STATE then return 68 end
+	if state.approve(&s, 1) ~= state.OK then return 69 end
+	if state.approve(&s, 5) ~= state.OK then return 70 end
+	if state.issue_pair(&s, 5, 200, 2000, &m) ~= state.ERR_VISIBLE then return 71 end
+	if state.approve(&s, 200) ~= state.OK then return 72 end
+	if state.approve(&s, LAST_SLOT) ~= state.OK then return 73 end
 
-	// Revocation hides the map, bumps version once, and is strict about repeats.
-	if state.revoke(&s, 0, 0) ~= state.ERR_INVALID then return 75 end
-	if state.revoke(&s, 0, 1) ~= state.OK then return 76 end
-	if s.grants ~= 2 or s.version ~= 8 then return 77 end
-	if state.revoke(&s, 0, 1) ~= state.ERR_STATE then return 78 end
-	if s.version ~= 8 then return 79 end
-	if state.issue(&s, 0, 2000, &m) ~= state.ERR_VISIBLE then return 80 end
-	if not _is_zero(&m as *const u8, sizeof(maps.Map)) then return 81 end
-	if state.issue(&s, 1, 3000, &m) ~= state.OK then return 82 end
-	if state.revoke(&s, 1, 0) ~= state.OK then return 83 end
-	if state.issue(&s, 1, 3000, &m) ~= state.ERR_VISIBLE then return 84 end
-	if s.version ~= 9 then return 85 end
+	// Pair issuance is per directed grant and per peer.
+	v = s.version
+	if state.issue_pair(&s, state.SLOTS, 0, 2000, &m) ~= state.ERR_INVALID then return 74 end
+	if state.issue_pair(&s, 5, 5, 2000, &m) ~= state.ERR_INVALID then return 75 end
+	if state.issue_pair(&s, 5, 200, 0, &m) ~= state.ERR_INVALID then return 76 end
+	if state.issue_pair(&s, 5, 200, 2000, nil) ~= state.ERR_INVALID then return 77 end
+	if state.issue_pair(&s, 5, 200, 2000, &m) ~= state.OK then return 78 end
+	if m.road_id ~= s.road_id or m.version ~= v or m.expires ~= 2000 then return 79 end
+	if m.dial then return 80 end
+	if not _octets(&m.ours, 10, 10, 0, 6) then return 81 end
+	if not _octets(&m.theirs, 10, 10, 0, 201) then return 82 end
+	if m.ours.port ~= 0 or m.theirs.port ~= 0 then return 83 end
+	if m.ours.family ~= udp.AF_IPV4 or m.theirs.family ~= udp.AF_IPV4 then return 84 end
+	if not udp.addr_eq(&m.endpoint, &ep_d) then return 85 end
+	if not mem.eq(&m.local_key[0], &key_c[0], 32) then return 86 end
+	if not mem.eq(&m.peer_key[0], &key_d[0], 32) then return 87 end
+	if s.version ~= v then return 88 end
+
+	// The reverse direction needs its own grant, and dials because 200 > 5.
+	if state.issue_pair(&s, 200, 5, 3000, &m) ~= state.ERR_VISIBLE then return 89 end
+	if not _is_zero(&m as *const u8, sizeof(maps.Map)) then return 90 end
+	if state.grant(&s, 200, 5) ~= state.OK then return 91 end
+	if state.issue_pair(&s, 200, 5, 3000, &m) ~= state.OK then return 92 end
+	if not m.dial or m.version ~= s.version or m.expires ~= 3000 then return 93 end
+	if not _octets(&m.ours, 10, 10, 0, 201) then return 94 end
+	if not _octets(&m.theirs, 10, 10, 0, 6) then return 95 end
+	if not udp.addr_eq(&m.endpoint, &ep_c) then return 96 end
+	if not mem.eq(&m.local_key[0], &key_d[0], 32) then return 97 end
+	if not mem.eq(&m.peer_key[0], &key_c[0], 32) then return 98 end
+
+	// A grant for one peer does not expose another, and slot 253 is the last address.
+	if state.issue_pair(&s, 5, LAST_SLOT, 2000, &m) ~= state.ERR_VISIBLE then return 99 end
+	if state.issue_pair(&s, 5, 0, 2000, &m) ~= state.ERR_VISIBLE then return 100 end
+	if state.grant(&s, LAST_SLOT, 5) ~= state.OK then return 101 end
+	if state.issue_pair(&s, LAST_SLOT, 5, 2000, &m) ~= state.OK then return 102 end
+	if not m.dial then return 103 end
+	if not _octets(&m.ours, 10, 10, 0, 254) then return 104 end
+	if not _octets(&m.theirs, 10, 10, 0, 6) then return 105 end
+	if not udp.addr_eq(&m.endpoint, &ep_c) then return 106 end
+	if not mem.eq(&m.local_key[0], &key_e[0], 32) then return 107 end
+	if state.grant(&s, 0, LAST_SLOT) ~= state.OK then return 108 end
+	if state.issue_pair(&s, 0, LAST_SLOT, 2500, &m) ~= state.OK then return 109 end
+	if m.dial then return 110 end
+	if not _octets(&m.ours, 10, 10, 0, 1) then return 111 end
+	if not _octets(&m.theirs, 10, 10, 0, 254) then return 112 end
+	if not udp.addr_eq(&m.endpoint, &ep_e) then return 113 end
+	if state.issue_pair(&s, 0, 1, 2000, &m) ~= state.ERR_VISIBLE then return 114 end
+	if state.grant(&s, 0, 1) ~= state.OK then return 115 end
+	if state.issue_pair(&s, 0, 1, 2000, &m) ~= state.OK then return 116 end
+	if m.dial then return 117 end
+	if not _octets(&m.ours, 10, 10, 0, 1) or not _octets(&m.theirs, 10, 10, 0, 2) then return 118 end
+	if not udp.addr_eq(&m.endpoint, &ep_b) then return 119 end
+
+	// Revocation hides only the revoked pair, bumps once and rejects repeats.
+	v = s.version
+	if state.revoke(&s, 5, 5) ~= state.ERR_INVALID then return 120 end
+	if state.revoke(&s, 5, 0) ~= state.ERR_STATE then return 121 end
+	if state.revoke(&s, 0, 1) ~= state.OK then return 122 end
+	if s.version ~= v + 1 then return 123 end
+	if state.revoke(&s, 0, 1) ~= state.ERR_STATE then return 124 end
+	if s.version ~= v + 1 then return 125 end
+	if state.issue_pair(&s, 0, 1, 2000, &m) ~= state.ERR_VISIBLE then return 126 end
+	if not _is_zero(&m as *const u8, sizeof(maps.Map)) then return 127 end
+	if state.issue_pair(&s, 5, 200, 2000, &m) ~= state.OK then return 128 end
+	if state.issue_pair(&s, 0, LAST_SLOT, 2000, &m) ~= state.OK then return 129 end
+	if state.revoke(&s, 200, 5) ~= state.OK then return 130 end
+	if state.issue_pair(&s, 200, 5, 2000, &m) ~= state.ERR_VISIBLE then return 131 end
+	if s.version ~= v + 2 then return 132 end
 
 	// Reissuing an unused invitation rotates it and invalidates the old secret.
 	local s2: state.State
-	if state.init(&s2, 0x5678) ~= state.OK then return 86 end
+	mem.zero(&s2 as *u8, sizeof(state.State))
+	if state.init(&s2, 0x5678) ~= state.OK then return 133 end
 	local old_invite: [32]u8
 	mem.copy(&old_invite[0], &s2.slots[0].invitation[0], 32)
-	if state.invite(&s2, 0) ~= state.OK then return 87 end
-	if s2.version ~= 2 then return 88 end
-	if mem.ct_eq(&old_invite[0], &s2.slots[0].invitation[0], 32) then return 89 end
-	if _is_zero(&s2.slots[0].invitation[0], 32) then return 90 end
-	if state.enroll(&s2, 0, &old_invite[0], &key_a[0], &ep_a) ~= state.ERR_INVITE then return 91 end
+	if state.invite(&s2, 0) ~= state.OK then return 134 end
+	if s2.version ~= 2 then return 135 end
+	if mem.ct_eq(&old_invite[0], &s2.slots[0].invitation[0], 32) then return 136 end
+	if _is_zero(&s2.slots[0].invitation[0], 32) then return 137 end
+	if state.enroll(&s2, 0, &old_invite[0], &key_a[0], &ep_a) ~= state.ERR_INVITE then return 138 end
 	local fresh_invite: [32]u8
 	mem.copy(&fresh_invite[0], &s2.slots[0].invitation[0], 32)
-	if state.enroll(&s2, 0, &fresh_invite[0], &key_a[0], &ep_a) ~= state.OK then return 92 end
-	if s2.version ~= 3 then return 93 end
-	if state.invite(&s2, 0) ~= state.ERR_STATE then return 94 end
+	if state.enroll(&s2, 0, &fresh_invite[0], &key_a[0], &ep_a) ~= state.OK then return 139 end
+	if s2.version ~= 3 then return 140 end
+	if state.invite(&s2, 0) ~= state.ERR_STATE then return 141 end
+	if state.issue_pair(&s2, 0, 1, 1000, &m) ~= state.ERR_VISIBLE then return 142 end
+	if state.grant(&s2, 0, 1) ~= state.ERR_STATE then return 143 end
 
-	// Road identity and state isolation: s2 has no approved peer or grants.
-	if state.issue(&s2, 0, 1000, &m) ~= state.ERR_VISIBLE then return 95 end
-	if state.grant(&s2, 0, 1) ~= state.ERR_STATE then return 96 end
-	if s.road_id ~= 0x1234 or s2.road_id ~= 0x5678 then return 97 end
-	if state.init(&s2, 0x9999) ~= state.OK then return 98 end
-	if s2.version ~= 1 or s.road_id ~= 0x1234 or s.version ~= 9 then return 99 end
+	// Legacy grant replay converts old snapshots without advancing the version.
+	if state.legacy_grants(&s2, 1) then return 144 end
+	if s2.version ~= 3 then return 145 end
+	local invite_b2: [32]u8
+	mem.copy(&invite_b2[0], &s2.slots[1].invitation[0], 32)
+	if state.enroll(&s2, 1, &invite_b2[0], &key_b[0], &ep_b) ~= state.OK then return 146 end
+	if state.approve(&s2, 0) ~= state.OK or state.approve(&s2, 1) ~= state.OK then return 147 end
+	v = s2.version
+	if state.legacy_grants(&s2, 0xFC) then return 148 end
+	if not state.legacy_grants(&s2, 1) then return 149 end
+	if s2.version ~= v then return 150 end
+	if state.issue_pair(&s2, 0, 1, 1000, &m) ~= state.OK then return 151 end
+	if state.issue_pair(&s2, 1, 0, 1000, &m) ~= state.ERR_VISIBLE then return 152 end
+	if not state.legacy_grants(&s2, 2) then return 153 end
+	if state.issue_pair(&s2, 1, 0, 1000, &m) ~= state.OK then return 154 end
+	if state.issue_pair(&s2, 0, 2, 1000, &m) ~= state.ERR_VISIBLE then return 155 end
+
+	// Road identity and state isolation: s2 has no grants toward slot 2.
+	if state.grant(&s2, 0, 2) ~= state.ERR_STATE then return 156 end
+	if s.road_id ~= 0x1234 or s2.road_id ~= 0x5678 then return 157 end
 
 	// Version cannot wrap.
+	local saved_version = s.version
 	s.version = 0xFFFFFFFFFFFFFFFF
-	if state.grant(&s, 0, 1) ~= state.ERR_VERSION then return 100 end
-	if s.version ~= 0xFFFFFFFFFFFFFFFF or (s.grants & 1) ~= 0 then return 101 end
-	s.version = 9
-	if state.grant(&s, 0, 1) ~= state.OK then return 102 end
-	if s.version ~= 10 or s.grants ~= 1 then return 103 end
+	if state.issue_pair(&s, 5, 200, 2000, &m) ~= state.OK then return 158 end
+	if state.grant(&s, 200, LAST_SLOT) ~= state.ERR_VERSION then return 159 end
+	if state.revoke(&s, 5, 200) ~= state.ERR_VERSION then return 160 end
+	if s.version ~= 0xFFFFFFFFFFFFFFFF then return 161 end
+	if state.issue_pair(&s, 5, 200, 2000, &m) ~= state.OK then return 162 end
+	s.version = saved_version
+	if state.grant(&s, 200, LAST_SLOT) ~= state.OK then return 163 end
 	return 0
 end
 

@@ -1,5 +1,7 @@
 module_version 0, 1, 0
 
+import "std/mem.asm" as mem
+import "std/net/udp.asm" as udp
 import "std/os/fs.asm" as osfs
 import "std/hash/crc32.asm" as crc
 import "state.asm" as state
@@ -8,11 +10,30 @@ import "map.asm" as maps
 // Local, same-build snapshots in a trusted directory. CRC detects accidental
 // corruption, not forgery. The directory lock survives replacement of the file.
 const STATE_V1: u32 = 0x31535253
+const STATE_V2: u32 = 0x32535253
 const MAP_V1: u32 = 0x314D5253
 
 struct Header
 	kind: u32
 	checksum: u32
+end
+
+// Two-slot snapshot written before Roads had 254 slots. Its record is still
+// accepted by load() and converted to the current layout; it is never written.
+struct SlotV1
+	invitation: [32]u8
+	public_key: [32]u8
+	endpoint: udp.UdpAddr
+	invite_valid: bool
+	enrolled: bool
+	approved: bool
+end
+
+struct StateV1
+	road_id: u64
+	version: u64
+	grants: u8
+	slots: [2]SlotV1
 end
 
 region text
@@ -31,6 +52,38 @@ function write_record(fd: i64, kind: u32, data: *const u8, size: usize): bool
 	return osfs.write(fd, &h as *const u8, sizeof(Header)) == (sizeof(Header) as isize) and osfs.write(fd, data, size) == (size as isize)
 end
 
+// Field-by-field because the legacy record has its own struct types.
+function _copy_slot(dst: *state.Slot, src: *const SlotV1): bool
+	if src.approved and not src.enrolled then return false end
+	mem.copy(&dst.invitation[0], &src.invitation[0], 32)
+	mem.copy(&dst.public_key[0], &src.public_key[0], 32)
+	mem.copy(&dst.endpoint as *u8, &src.endpoint as *const u8, sizeof(udp.UdpAddr))
+	dst.invite_valid = src.invite_valid
+	dst.enrolled = src.enrolled
+	dst.approved = src.approved
+	return true
+end
+
+// Convert a legacy two-slot record. Slots 2..253 start with no invitation and
+// no enrollment, exactly as a fresh Road would leave them.
+function _migrate(s: *state.State, fd: i64): bool
+	local v1: StateV1
+	if not read_record(fd, STATE_V1, &v1 as *u8, sizeof(StateV1)) then return false end
+	if v1.road_id == 0 or v1.version == 0 then return false end
+	mem.zero(s as *u8, sizeof(state.State))
+	s.road_id = v1.road_id
+	s.version = v1.version
+	if not _copy_slot(&s.slots[0], &v1.slots[0]) or not _copy_slot(&s.slots[1], &v1.slots[1]) then
+		mem.secure_zero(s as *u8, sizeof(state.State))
+		return false
+	end
+	if not state.legacy_grants(s, v1.grants) then
+		mem.secure_zero(s as *u8, sizeof(state.State))
+		return false
+	end
+	return true
+end
+
 export function read_map(path: *const u8, out: *maps.Map): bool
 	local fd = osfs.open_ro(path)
 	if fd < 0 then return false end
@@ -46,7 +99,15 @@ export function load(s: *state.State, creating: bool): bool
 	local fd = osfs.open_ro("road.db")
 	if fd < 0 then return creating and fd == -2 end
 	defer osfs.close(fd)
-	return not creating and read_record(fd, STATE_V1, s as *u8, sizeof(state.State)) and s.road_id ~= 0 and s.version ~= 0
+	if creating then return false end
+	local size = osfs.handle_size(fd)
+	if size == ((sizeof(Header) + sizeof(state.State)) as i64) then
+		return read_record(fd, STATE_V2, s as *u8, sizeof(state.State)) and s.road_id ~= 0 and s.version ~= 0
+	end
+	if size == ((sizeof(Header) + sizeof(StateV1)) as i64) then
+		return _migrate(s, fd)
+	end
+	return false
 end
 
 export function save(dir: i64, s: *const state.State): bool
@@ -55,7 +116,7 @@ export function save(dir: i64, s: *const state.State): bool
 	if removed < 0 and removed ~= -2 then return false end
 	local fd = osfs.open_excl_temp(".road.db.new")
 	if fd < 0 then return false end
-	local ok = write_record(fd, STATE_V1, s as *const u8, sizeof(state.State)) and osfs.flush(fd) == 0
+	local ok = write_record(fd, STATE_V2, s as *const u8, sizeof(state.State)) and osfs.flush(fd) == 0
 	if osfs.close(fd) ~= 0 or not ok then return false end
 	return osfs.rename(".road.db.new", "road.db") == 0 and osfs.flush(dir) == 0
 end

@@ -1,12 +1,16 @@
-// src/road/state.hydro — Pure caller-owned two-peer Road coordinator state.
+// src/road/state.hydro — Pure caller-owned multi-member Road coordinator state.
 //
-// A coordinator owns two member slots (0 listens, 1 dials). Each slot has one
-// random 32-byte single-use invitation. Redeeming an invitation enrolls a
-// nonzero public key and a unicast IPv4 UDP endpoint; the invitation is then
-// erased. Approval and explicit directed visibility grants use membership.visible
-// before a per-peer network map is issued. Every successful mutation advances
-// the monotonic version; map issuance itself is read-only. No clock or network
-// I/O is performed: the caller supplies map expiry Unix seconds.
+// A coordinator owns SLOTS (254) member slots addressed as tunnel IPv4
+// 10.10.0.1..254. Slots 0 and 1 keep the original eager invitation behaviour;
+// every later slot starts without an invitation until invite() installs one.
+// Each slot holds one random 32-byte single-use invitation that is erased when
+// redeemed to enroll a nonzero public key and a unicast IPv4 UDP endpoint.
+// Approval and explicit directed visibility grants use membership.visible
+// before a per-pair network map is issued; a grant for viewer A to peer B says
+// nothing about B to A. A slot dials every lower-numbered peer and listens for
+// higher-numbered ones. Every successful mutation advances the monotonic
+// version; map issuance itself is read-only. No clock or network I/O is
+// performed: the caller supplies map expiry Unix seconds.
 
 module_version 0, 1, 0
 
@@ -16,9 +20,13 @@ import "std/net/udp.asm" as udp
 import "road.asm" as membership
 import "map.asm" as maps
 
-export const SLOTS: usize = 2
-export const LISTEN_SLOT: usize = 0
-export const DIAL_SLOT: usize = 1
+export const SLOTS: usize = 254
+
+// Slots 0 and 1 are prepared with an invitation by init(), as earlier Roads did.
+const EAGER_SLOTS: usize = 2
+
+// One bit per directed grant, indexed by viewer * SLOTS + peer.
+const GRANT_BYTES: usize = (SLOTS * SLOTS + 7) / 8
 
 export const OK: i64 = 0
 export const ERR_INVALID: i64 = -1
@@ -44,11 +52,12 @@ export struct Slot
 	approved: bool
 end
 
-// grants bit 0 permits viewer slot 0 to see peer slot 1; bit 1 permits the reverse.
+// grants is a directed visibility matrix: bit viewer * SLOTS + peer permits
+// viewer to see peer. slots keeps its original per-slot layout.
 export struct State
 	road_id: u64
 	version: u64
-	grants: u8
+	grants: [GRANT_BYTES]u8
 	slots: [SLOTS]Slot
 end
 
@@ -62,14 +71,20 @@ function _bump(s: *State): bool
 	return true
 end
 
-function _grant_mask(viewer: usize, peer: usize): u8
-	if viewer == 0 and peer == 1 then
-		return 1
+function _is_granted(s: *const State, viewer: usize, peer: usize): bool
+	local index = viewer * SLOTS + peer
+	local mask: u8 = (1 << (index & 7)) as u8
+	return (s.grants[index >> 3] & mask) ~= 0
+end
+
+function _set_grant(s: *State, viewer: usize, peer: usize, on: bool)
+	local index = viewer * SLOTS + peer
+	local mask: u8 = (1 << (index & 7)) as u8
+	if on then
+		s.grants[index >> 3] |= mask
+	else
+		s.grants[index >> 3] &= (mask ^ 0xFF) as u8
 	end
-	if viewer == 1 and peer == 0 then
-		return 2
-	end
-	return 0
 end
 
 function _valid_endpoint(endpoint: *const udp.UdpAddr): bool
@@ -104,9 +119,16 @@ function _fill_invitation(s: *State, slot: usize): bool
 			i += 1
 		end
 		if nonzero then
-			local other: usize = 1 - slot
-			if not s.slots[other].invite_valid or
-				not mem.ct_eq(&s.slots[slot].invitation[0], &s.slots[other].invitation[0], 32) then
+			local clash: bool = false
+			local other: usize = 0
+			while other < SLOTS do
+				if other ~= slot and s.slots[other].invite_valid and
+					mem.ct_eq(&s.slots[slot].invitation[0], &s.slots[other].invitation[0], 32) then
+					clash = true
+				end
+				other += 1
+			end
+			if not clash then
 				return true
 			end
 		end
@@ -120,8 +142,10 @@ function _consume_invitation(s: *State, slot: usize)
 	s.slots[slot].invite_valid = false
 end
 
-// Initialize an empty Road with road_id ~= 0 and fresh invitations in both slots.
-// Version starts at 1. A zero State is uninitialized and rejected everywhere else.
+// Initialize an empty Road with road_id ~= 0. Version starts at 1. Only the
+// legacy slots 0 and 1 receive an invitation; all other slots stay uninvited
+// until invite() is called for them. A zero State is uninitialized and rejected
+// everywhere else.
 export function init(s: *State, road_id: u64): i64
 	if s == nil or road_id == 0 then
 		return ERR_INVALID
@@ -130,7 +154,7 @@ export function init(s: *State, road_id: u64): i64
 	s.road_id = road_id
 	s.version = 1
 	local i: usize = 0
-	while i < SLOTS do
+	while i < EAGER_SLOTS do
 		if not _fill_invitation(s, i) then
 			mem.secure_zero(s as *u8, sizeof(State))
 			return ERR_RANDOM
@@ -194,9 +218,13 @@ export function enroll(s: *State, slot: usize, invitation: *const u8, public_key
 	if not _valid_key(public_key) then
 		return ERR_KEY
 	end
-	local other: usize = 1 - slot
-	if s.slots[other].enrolled and mem.eq(&s.slots[other].public_key[0], public_key, 32) then
-		return ERR_KEY
+	local other: usize = 0
+	while other < SLOTS do
+		if other ~= slot and s.slots[other].enrolled and
+			mem.eq(&s.slots[other].public_key[0], public_key, 32) then
+			return ERR_KEY
+		end
+		other += 1
 	end
 	if not _valid_endpoint(endpoint) then
 		return ERR_ENDPOINT
@@ -227,7 +255,7 @@ export function approve(s: *State, slot: usize): i64
 	return OK
 end
 
-// Grant directed map visibility from viewer slot to distinct peer slot.
+// Grant directed map visibility from viewer slot to a distinct peer slot.
 export function grant(s: *State, viewer: usize, peer: usize): i64
 	if s == nil or viewer >= SLOTS or peer >= SLOTS or viewer == peer then
 		return ERR_INVALID
@@ -235,14 +263,13 @@ export function grant(s: *State, viewer: usize, peer: usize): i64
 	if s.road_id == 0 or not s.slots[viewer].enrolled or not s.slots[peer].enrolled then
 		return ERR_STATE
 	end
-	local mask = _grant_mask(viewer, peer)
-	if (s.grants & mask) ~= 0 then
+	if _is_granted(s, viewer, peer) then
 		return ERR_STATE
 	end
 	if not _bump(s) then
 		return ERR_VERSION
 	end
-	s.grants |= mask
+	_set_grant(s, viewer, peer, true)
 	return OK
 end
 
@@ -254,30 +281,54 @@ export function revoke(s: *State, viewer: usize, peer: usize): i64
 	if s.road_id == 0 or not s.slots[viewer].enrolled or not s.slots[peer].enrolled then
 		return ERR_STATE
 	end
-	local mask = _grant_mask(viewer, peer)
-	if (s.grants & mask) == 0 then
+	if not _is_granted(s, viewer, peer) then
 		return ERR_STATE
 	end
 	if not _bump(s) then
 		return ERR_VERSION
 	end
-	s.grants &= (mask ^ 0xFF) as u8
+	_set_grant(s, viewer, peer, false)
 	return OK
 end
 
-// Issue the network map for one viewer slot when membership.visible permits the
-// peer with the current directed grant. expires is Unix seconds and must be nonzero.
-// Slot 0 listens and slot 1 dials; tunnel IPv4 addresses are 10.10.0.1 and 10.10.0.2.
-// The output map is zeroed on every failure.
-export function issue(s: *State, viewer: usize, expires: u64, out: *maps.Map): i64
-	if s == nil or out == nil or viewer >= SLOTS or expires == 0 then
+// Replay the legacy two-slot grant byte (bit 0: slot 0 sees slot 1; bit 1: the
+// reverse) without advancing the version. Used only when migrating an older
+// road.db snapshot; an unenrolled or malformed grant is rejected.
+export function legacy_grants(s: *State, mask: u8): bool
+	if s == nil or s.road_id == 0 then
+		return false
+	end
+	if (mask & 0xFC) ~= 0 then
+		return false
+	end
+	if (mask & 1) ~= 0 then
+		if not s.slots[0].enrolled or not s.slots[1].enrolled then
+			return false
+		end
+		_set_grant(s, 0, 1, true)
+	end
+	if (mask & 2) ~= 0 then
+		if not s.slots[0].enrolled or not s.slots[1].enrolled then
+			return false
+		end
+		_set_grant(s, 1, 0, true)
+	end
+	return true
+end
+
+// Issue the network map for viewer slot toward one peer slot when
+// membership.visible permits the pair with a directed grant. expires is Unix
+// seconds and must be nonzero. Slots are addressed as tunnel IPv4
+// 10.10.0.1..254; a slot dials every lower-numbered peer and listens for higher
+// ones. The output map is zeroed on every failure.
+export function issue_pair(s: *State, viewer: usize, peer: usize, expires: u64, out: *maps.Map): i64
+	if s == nil or out == nil or viewer >= SLOTS or peer >= SLOTS or viewer == peer or expires == 0 then
 		return ERR_INVALID
 	end
 	mem.zero(out as *u8, sizeof(maps.Map))
 	if s.road_id == 0 then
 		return ERR_STATE
 	end
-	local peer: usize = 1 - viewer
 	local viewer_member: membership.Member
 	viewer_member.road_id = s.road_id
 	viewer_member.node_id = (viewer + 1) as u64
@@ -286,8 +337,7 @@ export function issue(s: *State, viewer: usize, expires: u64, out: *maps.Map): i
 	peer_member.road_id = s.road_id
 	peer_member.node_id = (peer + 1) as u64
 	peer_member.approved = s.slots[peer].approved
-	local granted = (s.grants & _grant_mask(viewer, peer)) ~= 0
-	if not membership.visible(&viewer_member, &peer_member, granted) then
+	if not membership.visible(&viewer_member, &peer_member, _is_granted(s, viewer, peer)) then
 		return ERR_VISIBLE
 	end
 	if not s.slots[viewer].enrolled or not s.slots[peer].enrolled then
@@ -296,7 +346,7 @@ export function issue(s: *State, viewer: usize, expires: u64, out: *maps.Map): i
 	out.road_id = s.road_id
 	out.version = s.version
 	out.expires = expires
-	out.dial = viewer == DIAL_SLOT
+	out.dial = viewer > peer
 	mem.copy(&out.local_key[0], &s.slots[viewer].public_key[0], 32)
 	mem.copy(&out.peer_key[0], &s.slots[peer].public_key[0], 32)
 	mem.copy(&out.endpoint as *u8, &s.slots[peer].endpoint as *const u8, sizeof(udp.UdpAddr))

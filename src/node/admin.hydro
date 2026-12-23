@@ -14,7 +14,32 @@ import "map.asm" as maps
 region text
 
 function usage(): i64
-	return cli.fail("usage: silphroad road init ID | version | invite SLOT | enroll SLOT PUBKEY ENDPOINT < INVITE | approve SLOT PUBKEY | grant SLOT | revoke SLOT | map SLOT TTL_SECONDS\n")
+	return cli.fail("usage: silphroad road init ID | version | invite SLOT | enroll SLOT PUBKEY ENDPOINT < INVITE | approve SLOT PUBKEY | grant SLOT [PEER] | revoke SLOT [PEER] | map SLOT TTL_SECONDS [PEER]\n")
+end
+
+function _slot(text: *const u8, out: *usize): bool
+	local n, ok = fmt.parse_u64(text, strings.len(text))
+	if not ok or n >= (state.SLOTS as u64) then return false end
+	out.* = n as usize
+	return true
+end
+
+// Omitting PEER keeps the original two-slot meaning: slots 0 and 1 point at
+// each other. Later slots have no default peer and must name one.
+function _peer(text: *const u8, slot: usize, out: *usize): bool
+	if text ~= nil then
+		if not _slot(text, out) or out.* == slot then return false end
+		return true
+	end
+	if slot == 0 then
+		out.* = 1
+		return true
+	end
+	if slot == 1 then
+		out.* = 0
+		return true
+	end
+	return false
 end
 
 export function run(argc: u64, argv: **const u8): i64
@@ -34,7 +59,7 @@ export function run(argc: u64, argv: **const u8): i64
 	if osfs.flock(dir, osfs.LOCK_EX) ~= 0 then return cli.fail("cannot lock Road directory\n") end
 	local s: state.State
 	defer mem.secure_zero(&s as *u8, sizeof(state.State))
-	if not store.load(&s, creating) then return cli.fail("cannot open Road (already exists, missing or corrupt)\n") end
+	if not store.load(&s, creating) then return cli.fail("cannot open Road (already exists, missing, corrupt or incompatible)\n") end
 	if argc == 3 and strings.eq(cmd, "version") then
 		local buf: [21]u8
 		local n, ok = fmt.u64_dec(&buf[0], 20, s.version)
@@ -45,11 +70,11 @@ export function run(argc: u64, argv: **const u8): i64
 	end
 	if argc < 4 then return usage() end
 	local slot: usize = 0
-	if not creating then
-		if strings.eq(argv[3], "1") then slot = 1
-		elseif not strings.eq(argv[3], "0") then return cli.fail("expected slot 0 or 1\n") end
+	if not creating and not _slot(argv[3], &slot) then
+		return cli.fail("expected slot 0 to 253\n")
 	end
 	local key: [32]u8
+	local peer: usize = 0
 	local result: i64 = state.ERR_INVALID
 	if creating and argc == 4 then
 		result = state.init(&s, cli.number(argv[3]))
@@ -62,16 +87,28 @@ export function run(argc: u64, argv: **const u8): i64
 	elseif strings.eq(cmd, "approve") and argc == 5 then
 		if strings.len(argv[4]) ~= 44 or not cli.decode(argv[4], &key[0]) or not mem.eq(&key[0], &s.slots[slot].public_key[0], 32) then return cli.fail("enrolled public key mismatch\n") end
 		result = state.approve(&s, slot)
-	elseif strings.eq(cmd, "grant") and argc == 4 then
-		result = state.grant(&s, slot, 1 - slot)
-	elseif strings.eq(cmd, "revoke") and argc == 4 then
-		result = state.revoke(&s, slot, 1 - slot)
-	elseif strings.eq(cmd, "map") and argc == 5 then
+	elseif (strings.eq(cmd, "grant") or strings.eq(cmd, "revoke")) and (argc == 4 or argc == 5) then
+		if argc == 5 then
+			if not _peer(argv[4], slot, &peer) then return cli.fail("invalid peer slot\n") end
+		elseif not _peer(nil, slot, &peer) then
+			return cli.fail("pair of slots 0 and 1 only; name PEER for other slots\n")
+		end
+		if strings.eq(cmd, "grant") then
+			result = state.grant(&s, slot, peer)
+		else
+			result = state.revoke(&s, slot, peer)
+		end
+	elseif strings.eq(cmd, "map") and (argc == 5 or argc == 6) then
+		if argc == 6 then
+			if not _peer(argv[5], slot, &peer) then return cli.fail("invalid peer slot\n") end
+		elseif not _peer(nil, slot, &peer) then
+			return cli.fail("pair of slots 0 and 1 only; name PEER for other slots\n")
+		end
 		local m: maps.Map
 		local now = clock.clock_realtime_ns() / 1000000000
 		local ttl = cli.number(argv[4])
 		if now == 0 or ttl == 0 or now + ttl <= now then return cli.fail("invalid lifetime or system clock\n") end
-		if state.issue(&s, slot, now + ttl, &m) ~= state.OK then return cli.fail("map denied: check approvals and grant\n") end
+		if state.issue_pair(&s, slot, peer, now + ttl, &m) ~= state.OK then return cli.fail("map denied: check approvals and grant\n") end
 		if not store.print_map(&m) then return cli.fail("cannot write map\n") end
 		return 0
 	else
