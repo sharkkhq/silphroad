@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Silphroad — Coordinator Field Ledger</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="page-shell">
+    <header class="masthead">
+      <div class="masthead-brand">
+        <svg class="insignia" viewBox="0 0 64 64" width="52" height="52" role="img" aria-label="Silphroad expedition insignia">
+          <circle class="insignia-ring-outer" cx="32" cy="32" r="30" />
+          <circle class="insignia-ring-inner" cx="32" cy="32" r="24" />
+          <path class="insignia-ticks" d="M32 3v5M32 56v5M3 32h5M56 32h5M11.5 11.5l3.5 3.5M49 49l3.5 3.5M52.5 11.5L49 15M15 49l-3.5 3.5" />
+          <path class="insignia-road" d="M16 42C22 33 26 30 32 32C38 34 42 31 48 22" />
+          <polygon class="insignia-needle-n" points="32,12 36.5,32 32,28.5 27.5,32" />
+          <polygon class="insignia-needle-s" points="32,52 36.5,32 32,35.5 27.5,32" />
+          <circle class="insignia-node" cx="16" cy="42" r="3" />
+          <circle class="insignia-node" cx="48" cy="22" r="3" />
+          <circle class="insignia-center" cx="32" cy="32" r="3.2" />
+        </svg>
+        <div class="masthead-titles">
+          <p class="eyebrow">Expedition Mesh Coordinator</p>
+          <h1>Silphroad Field Ledger</h1>
+        </div>
+      </div>
+
+      <div class="masthead-controls">
+        <div class="refresh-meta">
+          <span class="meta-label">State Snapshot</span>
+          <span id="last-refreshed" class="meta-value" aria-live="polite">Not yet loaded</span>
+        </div>
+        <button id="refresh-btn" type="button" class="btn btn-primary">Refresh</button>
+      </div>
+    </header>
+
+    <div id="alert-banner" class="alert-banner" role="alert" hidden>
+      <div class="alert-body">
+        <strong id="alert-title" class="alert-title">Notice</strong>
+        <span id="alert-message" class="alert-message"></span>
+      </div>
+      <button id="alert-dismiss" type="button" class="btn btn-ghost btn-sm" aria-label="Dismiss notice">Dismiss</button>
+    </div>
+
+    <main class="ledger-main">
+      <section class="panel overview-panel" aria-labelledby="overview-heading">
+        <div class="panel-header">
+          <div>
+            <p class="eyebrow">Coordinate Header</p>
+            <h2 id="overview-heading">Road Overview</h2>
+          </div>
+          <p class="state-disclaimer">Coordinator state only — no live peer telemetry or reachability is inferred.</p>
+        </div>
+
+        <dl class="overview-grid">
+          <div class="stat-card">
+            <dt>Road ID</dt>
+            <dd id="road-id" class="mono">—</dd>
+          </div>
+          <div class="stat-card">
+            <dt>State Version</dt>
+            <dd id="road-version" class="mono">—</dd>
+          </div>
+          <div class="stat-card">
+            <dt>Roster Summary</dt>
+            <dd id="road-counts" class="counts-line">—</dd>
+          </div>
+          <div class="stat-card stat-card-wide">
+            <dt>Hub Endpoint</dt>
+            <dd class="copyable-row">
+              <code id="hub-endpoint" class="mono-value">—</code>
+              <button id="copy-hub-btn" type="button" class="btn btn-ghost btn-xs" hidden>Copy</button>
+            </dd>
+          </div>
+          <div class="stat-card stat-card-full">
+            <dt>Hub Public Key</dt>
+            <dd class="copyable-row">
+              <code id="hub-key" class="mono-value key-value">—</code>
+              <button id="copy-hub-key-btn" type="button" class="btn btn-ghost btn-xs" hidden>Copy</button>
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <div class="two-column-band">
+        <section class="panel invite-panel" aria-labelledby="invite-heading">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">Single-Use Credentials</p>
+              <h2 id="invite-heading">Issue Invitation</h2>
+            </div>
+          </div>
+
+          <p class="field-note">
+            Assign a slot (<span class="mono">0–253</span>, mapped to tunnel <span class="mono">10.10.0.&lt;slot+1&gt;</span>) to mint a single-use invitation.
+            Run the join command in the joining host's terminal, then paste the invitation separately at the interactive TTY prompt so the secret stays out of shell history and process lists.
+          </p>
+
+          <form id="invite-form" class="invite-form" novalidate>
+            <div class="field-group">
+              <label for="invite-slot">Slot Number</label>
+              <div class="input-inline">
+                <input id="invite-slot" name="slot" type="number" min="0" max="253" step="1" required inputmode="numeric">
+                <span id="invite-slot-preview" class="slot-preview mono">10.10.0.1</span>
+              </div>
+              <p id="invite-slot-hint" class="field-hint"></p>
+            </div>
+            <button id="invite-submit" type="submit" class="btn btn-primary">Issue Invitation</button>
+          </form>
+
+          <div id="issued-card" class="issued-card" hidden>
+            <div class="issued-card-header">
+              <div>
+                <p class="eyebrow">Copy Separately — Shown Once</p>
+                <h3 id="issued-card-title">Slot Invitation Ready</h3>
+              </div>
+              <button id="issued-dismiss" type="button" class="btn btn-ghost btn-xs">Clear</button>
+            </div>
+            <p class="issued-warning">
+              Copy each item separately. Execute the command on the target host first, then paste the single-use invitation when the TTY prompts for it.
+            </p>
+            <div class="secret-block">
+              <div class="secret-block-header">
+                <span class="secret-label">1. Join Command (run in terminal)</span>
+                <button id="copy-command-btn" type="button" class="btn btn-secondary btn-xs">Copy command</button>
+              </div>
+              <pre id="issued-command" class="code-box"></pre>
+            </div>
+            <div class="secret-block">
+              <div class="secret-block-header">
+                <span class="secret-label">2. Single-Use Invitation (paste at TTY prompt)</span>
+                <button id="copy-invitation-btn" type="button" class="btn btn-primary btn-xs">Copy invitation</button>
+              </div>
+              <pre id="issued-invitation" class="code-box code-box-secret"></pre>
+            </div>
+          </div>
+
+          <div class="invited-slots-section">
+            <h3 class="subheading">Unused Invitations</h3>
+            <div id="invited-slots-list" class="chip-list">
+              <span class="empty-inline">None recorded.</span>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel pending-panel" aria-labelledby="pending-heading">
+          <div class="panel-header">
+            <div>
+              <p class="eyebrow">Out-of-Band Key Verification</p>
+              <h2 id="pending-heading">Pending Approvals</h2>
+            </div>
+            <span id="pending-badge" class="badge badge-neutral">0 pending</span>
+          </div>
+
+          <p class="field-note">
+            Enrolled hosts remain inactive until approved. Before approving a slot, compare its full enrolled public key out of band against the key reported on the host itself; approval sends both slot and key to guard against key mismatch.
+          </p>
+
+          <div id="pending-list" class="pending-list">
+            <p class="empty-state">No enrolled members awaiting approval.</p>
+          </div>
+        </section>
+      </div>
+
+      <section class="panel roster-panel" aria-labelledby="roster-heading">
+        <div class="panel-header">
+          <div>
+            <p class="eyebrow">Membership &amp; Directed Visibility</p>
+            <h2 id="roster-heading">Enrolled Members &amp; Mutual Grants</h2>
+          </div>
+          <div class="roster-controls">
+            <label class="sr-only" for="roster-search">Filter members</label>
+            <input id="roster-search" type="search" class="search-input" placeholder="Filter by slot, IP, key, endpoint…">
+            <label class="sr-only" for="roster-filter">Filter by status</label>
+            <select id="roster-filter" class="select-input">
+              <option value="all">All members</option>
+              <option value="approved">Approved only</option>
+              <option value="pending">Pending approval</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="callout-strip">
+          <div class="callout-item">
+            <strong>Mutual Grants Required:</strong>
+            Grants are directed (<span class="mono">viewer → peer</span>). Granting slot A visibility of slot B does not let B see A. Two approved members can only connect when <em>both</em> <span class="mono">A → B</span> and <span class="mono">B → A</span> are granted.
+          </div>
+          <div class="callout-item">
+            <strong>Manual Snapshot Refresh:</strong>
+            Use <strong>Refresh</strong> to re-read <span class="mono">/api/road</span> after external enrollments or CLI changes. Mutations automatically reload the ledger.
+          </div>
+        </div>
+
+        <details id="matrix-details" class="matrix-details" hidden>
+          <summary class="matrix-summary">
+            <span>Pairwise Visibility Matrix</span>
+            <span id="matrix-legend" class="matrix-legend">
+              <span class="legend-chip legend-mutual">↔ Mutual</span>
+              <span class="legend-chip legend-oneway">→ Directed</span>
+              <span class="legend-chip legend-none">· None</span>
+            </span>
+          </summary>
+          <p class="field-hint matrix-hint">
+            Rows are viewers (<span class="mono">slot</span>); columns are peers (<span class="mono">peer</span>). Click a cell to grant or revoke that single direction.
+          </p>
+          <div id="matrix-container" class="matrix-container"></div>
+        </details>
+
+        <div id="roster-list" class="roster-list">
+          <p class="empty-state">Loading coordinator ledger…</p>
+        </div>
+      </section>
+    </main>
+
+    <footer class="ledger-footer">
+      <p>
+        Silphroad Coordinator Ledger · Authenticated via browser HTTP Basic session · Displays authoritative coordinator state from <span class="mono">GET /api/road</span> without fabricated telemetry.
+      </p>
+    </footer>
+  </div>
+</body>
+</html>
