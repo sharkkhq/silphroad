@@ -1,0 +1,317 @@
+#!/bin/sh
+# Three-node mesh + separate Road hub integration test in isolated namespaces.
+# Exercises static local Road enrollment with wrong enrolled endpoints (forcing
+# hub-observed endpoints), full MTU-1200 pings across all pairs, direct-path
+# block -> hub relay fallback (6s) -> direct restore -> hub block (<20s) to
+# prove direct upgrade (2s probes), and live pair revocation (5s map refresh).
+exec unshare -Urnm sh -eu <<'ISOLATED'
+mount --make-rprivate /
+mount -t tmpfs tmpfs /run
+mkdir /run/netns
+
+ip link add br0 type bridge
+ip link set br0 up
+
+add_ns() {
+	ns=$1
+	addr=$2
+	ip netns add "$ns"
+	ip link add "veth-$ns" type veth peer name eth0 netns "$ns"
+	ip link set "veth-$ns" master br0
+	ip link set "veth-$ns" up
+	ip -n "$ns" link set lo up
+	ip -n "$ns" addr add "$addr/24" dev eth0
+	ip -n "$ns" link set eth0 up
+}
+
+add_ns hub 192.0.2.1
+add_ns n0 192.0.2.10
+add_ns n1 192.0.2.11
+add_ns n2 192.0.2.12
+
+bin=$PWD/build/silphroad
+umask 077
+"$bin" genkey > /run/hub.key
+"$bin" genkey > /run/n0.key
+"$bin" genkey > /run/n1.key
+"$bin" genkey > /run/n2.key
+hub_pub=$("$bin" pubkey < /run/hub.key)
+pub0=$("$bin" pubkey < /run/n0.key)
+pub1=$("$bin" pubkey < /run/n1.key)
+pub2=$("$bin" pubkey < /run/n2.key)
+
+cleanup() {
+	rc=$?
+	for pid in "${n0_pid:-}" "${n1_pid:-}" "${n2_pid:-}" "${hub_pid:-}"; do
+		if [ -n "$pid" ]; then kill "$pid" 2>/dev/null || :; fi
+	done
+	wait 2>/dev/null || :
+	if [ "$rc" -ne 0 ]; then
+		for log in /run/hub.err /run/n0.err /run/n1.err /run/n2.err; do
+			if [ -s "$log" ]; then
+				echo "=== $log ===" >&2
+				cat "$log" >&2 || :
+			fi
+		done
+	fi
+}
+trap cleanup EXIT
+
+is_running() {
+	kill -0 "$1" 2>/dev/null
+}
+
+check_alive() {
+	for spec in "hub:${hub_pid:-}" "n0:${n0_pid:-}" "n1:${n1_pid:-}" "n2:${n2_pid:-}"; do
+		name=${spec%:*}
+		pid=${spec#*:}
+		if [ -z "$pid" ] || ! is_running "$pid"; then
+			echo "$name exited unexpectedly" >&2
+			exit 1
+		fi
+	done
+}
+
+wait_hub() {
+	i=0
+	until ip netns exec hub ss -Hlun 'sport = :51800' | grep -q '192\.0\.2\.1:51800'; do
+		if ! is_running "$hub_pid"; then
+			echo 'hub exited before binding UDP socket' >&2
+			exit 1
+		fi
+		i=$((i + 1))
+		if [ "$i" -gt 100 ]; then
+			echo 'hub UDP socket did not bind' >&2
+			exit 1
+		fi
+		sleep .02
+	done
+}
+
+wait_link() {
+	ns=$1
+	pid=$2
+	i=0
+	until ip -n "$ns" link show dev sr0 >/dev/null 2>&1; do
+		if ! is_running "$pid"; then
+			echo "mesh node $ns exited before creating sr0" >&2
+			exit 1
+		fi
+		i=$((i + 1))
+		if [ "$i" -gt 100 ]; then
+			echo "TUN sr0 did not appear in $ns" >&2
+			exit 1
+		fi
+		sleep .02
+	done
+}
+
+configure_tun() {
+	ns=$1
+	slot=$2
+	ip -n "$ns" addr add "10.10.0.$((slot + 1))/24" dev sr0
+	ip -n "$ns" link set sr0 up
+	ip -n "$ns" link show sr0 | grep -q 'mtu 1200'
+}
+
+wait_mesh() {
+	deadline=$(($(date +%s) + $1))
+	while :; do
+		check_alive
+		if ip netns exec n0 ping -q -W 1 -c 1 10.10.0.2 >/dev/null 2>&1 &&
+		   ip netns exec n0 ping -q -W 1 -c 1 10.10.0.3 >/dev/null 2>&1 &&
+		   ip netns exec n1 ping -q -W 1 -c 1 10.10.0.3 >/dev/null 2>&1; then
+			return 0
+		fi
+		if [ "$(date +%s)" -ge "$deadline" ]; then
+			echo "mesh did not converge within ${1}s" >&2
+			exit 1
+		fi
+		sleep .2
+	done
+}
+
+# MTU 1200 minus 20-byte IPv4 header and 8-byte ICMP header = 1172-byte payload.
+check_pair() {
+	ip netns exec "$1" ping -q -w 3 -i .2 -c 3 -M do -s 1172 "$2" >/dev/null
+}
+
+check_full_mesh() {
+	check_pair n0 10.10.0.2
+	check_pair n1 10.10.0.1
+	check_pair n0 10.10.0.3
+	check_pair n2 10.10.0.1
+	check_pair n1 10.10.0.3
+	check_pair n2 10.10.0.2
+}
+
+# Filter on input hooks only so local sendto() never sees EPERM.
+block_direct() {
+	for ns in n0 n1 n2; do
+		ip netns exec "$ns" nft -f - <<'NFT'
+table ip mesh_direct {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		iifname "eth0" ip saddr { 192.0.2.10, 192.0.2.11, 192.0.2.12 } drop
+	}
+}
+NFT
+	done
+}
+
+unblock_direct() {
+	for ns in n0 n1 n2; do
+		ip netns exec "$ns" nft delete table ip mesh_direct
+	done
+}
+
+block_hub() {
+	ip netns exec hub nft -f - <<'NFT'
+table ip mesh_hub {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		iifname "eth0" drop
+	}
+}
+NFT
+	for ns in n0 n1 n2; do
+		ip netns exec "$ns" nft -f - <<'NFT'
+table ip mesh_hub {
+	chain input {
+		type filter hook input priority 0; policy accept;
+		iifname "eth0" ip saddr 192.0.2.1 drop
+	}
+}
+NFT
+	done
+}
+
+unblock_hub() {
+	ip netns exec hub nft delete table ip mesh_hub
+	for ns in n0 n1 n2; do
+		ip netns exec "$ns" nft delete table ip mesh_hub
+	done
+}
+
+wait_pair_down() {
+	deadline=$(($(date +%s) + $1))
+	while :; do
+		check_alive
+		if ! ip netns exec n0 ping -q -W 1 -c 1 10.10.0.2 >/dev/null 2>&1 &&
+		   ! ip netns exec n1 ping -q -W 1 -c 1 10.10.0.1 >/dev/null 2>&1; then
+			return 0
+		fi
+		if [ "$(date +%s)" -ge "$deadline" ]; then
+			echo "revoked pair (0, 1) still passing traffic after ${1}s" >&2
+			exit 1
+		fi
+		sleep .5
+	done
+}
+
+road() {
+	(cd /run/road && "$bin" road "$@")
+}
+
+# Static local Road enrollment for slots 0, 1, 2 with deliberately wrong
+# endpoints on the same subnet (unused IPs and wrong ports, so sendto() does
+# not fail with ENETUNREACH before peers register, yet direct traffic can only
+# succeed once the hub supplies each peer's observed endpoint).
+mkdir /run/road
+road init 42
+road invite 0 > /run/road/inv0
+road invite 1 > /run/road/inv1
+road invite 2 > /run/road/inv2
+road enroll 0 "$pub0" 192.0.2.200:40000 < /run/road/inv0
+road enroll 1 "$pub1" 192.0.2.201:40001 < /run/road/inv1
+road enroll 2 "$pub2" 192.0.2.202:40002 < /run/road/inv2
+road approve 0 "$pub0"
+road approve 1 "$pub1"
+road approve 2 "$pub2"
+road grant 0 1
+road grant 1 0
+road grant 0 2
+road grant 2 0
+road grant 1 2
+road grant 2 1
+ver=$(road version)
+
+# Start separate hub in its own namespace, serving /run/road/road.db.
+(cd /run/road && exec ip netns exec hub "$bin" hub 192.0.2.1:51800 < /run/hub.key 2>/run/hub.err) &
+hub_pid=$!
+wait_hub
+
+# Start three mesh nodes in isolated namespaces.
+ip netns exec n0 "$bin" mesh sr0 192.0.2.10:51820 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 1 2 < /run/n0.key 2>/run/n0.err &
+n0_pid=$!
+wait_link n0 "$n0_pid"
+configure_tun n0 0
+
+ip netns exec n1 "$bin" mesh sr0 192.0.2.11:51821 192.0.2.1:51800 "$hub_pub" 42 "$ver" 1 0 2 < /run/n1.key 2>/run/n1.err &
+n1_pid=$!
+wait_link n1 "$n1_pid"
+configure_tun n1 1
+
+ip netns exec n2 "$bin" mesh sr0 192.0.2.12:51822 192.0.2.1:51800 "$hub_pub" 42 "$ver" 2 0 1 < /run/n2.key 2>/run/n2.err &
+n2_pid=$!
+wait_link n2 "$n2_pid"
+configure_tun n2 2
+
+# 1. Full mesh convergence and MTU-1200 full-size pings across all pairs.
+wait_mesh 15
+check_full_mesh
+check_alive
+
+# 2. Block direct peer-to-peer UDP; nodes must fall back to hub relay after 6s
+# and carry full-size MTU-1200 packets through the double-encapsulated relay.
+block_direct
+wait_mesh 15
+check_full_mesh
+check_alive
+
+# 3. Restore direct connectivity, allow 2s direct probes and a 5s map refresh
+# while the hub is still reachable, then blackhole the hub for <20s to prove
+# all pairs upgraded back to direct paths using hub-observed endpoints.
+unblock_direct
+for _ in 1 2 3; do
+	sleep 2
+	ip netns exec n0 ping -q -W 1 -c 1 10.10.0.2 >/dev/null 2>&1 || :
+	ip netns exec n0 ping -q -W 1 -c 1 10.10.0.3 >/dev/null 2>&1 || :
+	ip netns exec n1 ping -q -W 1 -c 1 10.10.0.3 >/dev/null 2>&1 || :
+done
+check_alive
+
+block_hub
+hub_blocked_at=$(date +%s)
+wait_mesh 8
+check_full_mesh
+hub_block_secs=$(($(date +%s) - hub_blocked_at))
+unblock_hub
+if [ "$hub_block_secs" -ge 20 ]; then
+	echo "hub was blocked for ${hub_block_secs}s (expected < 20s)" >&2
+	exit 1
+fi
+check_alive
+
+# 4. Revoke pair (0, 1) live; map refresh every 5s must isolate (0, 1) while
+# keeping (0, 2), (1, 2), and all node/hub processes alive.
+road revoke 0 1
+road revoke 1 0
+if road map 0 10 1 >/dev/null 2>&1 || road map 1 10 0 >/dev/null 2>&1; then
+	echo 'unexpected map after live pair revoke' >&2
+	exit 1
+fi
+wait_pair_down 15
+check_pair n0 10.10.0.3
+check_pair n2 10.10.0.1
+check_pair n1 10.10.0.3
+check_pair n2 10.10.0.2
+if ip netns exec n0 ping -q -W 1 -c 1 10.10.0.2 >/dev/null 2>&1 ||
+   ip netns exec n1 ping -q -W 1 -c 1 10.10.0.1 >/dev/null 2>&1; then
+	echo 'revoked pair (0, 1) unexpectedly resumed traffic' >&2
+	exit 1
+fi
+check_alive
+
+echo 'PASS: three-node mesh, observed endpoints, relay fallback, direct upgrade and live revocation'
+ISOLATED
