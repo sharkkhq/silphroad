@@ -1,6 +1,6 @@
 #!/bin/sh
 # Three-node mesh + separate Road hub integration test in isolated namespaces.
-# Exercises static local Road enrollment with wrong enrolled endpoints (forcing
+# Exercises remote enrollment, source NAT and stale enrolled endpoints (forcing
 # hub-observed endpoints), full MTU-1200 pings across all pairs, direct-path
 # block -> hub relay fallback (6s) -> direct restore -> hub block (<20s) to
 # prove direct upgrade (2s probes), and live pair revocation (5s map refresh).
@@ -213,10 +213,7 @@ road() {
 	(cd /run/road && "$bin" road "$@")
 }
 
-# Static local Road enrollment for slots 0, 1, 2 with deliberately wrong
-# endpoints on the same subnet (unused IPs and wrong ports, so sendto() does
-# not fail with ENETUNREACH before peers register, yet direct traffic can only
-# succeed once the hub supplies each peer's observed endpoint).
+# Deliberately stale endpoints: direct paths require hub observations.
 mkdir /run/road
 road init 42
 road invite 0 > /run/road/inv0
@@ -224,7 +221,21 @@ road invite 1 > /run/road/inv1
 road invite 2 > /run/road/inv2
 road enroll 0 "$pub0" 192.0.2.200:40000 < /run/road/inv0
 road enroll 1 "$pub1" 192.0.2.201:40001 < /run/road/inv1
-road enroll 2 "$pub2" 192.0.2.202:40002 < /run/road/inv2
+(cd /run/road && exec ip netns exec hub "$bin" hub 192.0.2.1:51800 < /run/hub.key 2>/run/hub.err) &
+hub_pid=$!
+wait_hub
+
+join_node() {
+	ip netns exec n2 "$bin" join 192.0.2.12:0 192.0.2.1:51800 "$hub_pub" "$1" 2 /run/road/inv2 < /run/n2.key
+}
+before=$(road version)
+if join_node 43 2>/run/wrong-road; then exit 1; fi
+grep -q 'request denied' /run/wrong-road
+test "$(road version)" = "$before"
+join_node 42
+if join_node 42 2>/run/reused; then exit 1; fi
+grep -q 'invitation invalid or already used' /run/reused
+test "$(road version)" = "$((before + 1))"
 road approve 0 "$pub0"
 road approve 1 "$pub1"
 road approve 2 "$pub2"
@@ -236,10 +247,20 @@ road grant 1 2
 road grant 2 1
 ver=$(road version)
 
-# Start separate hub in its own namespace, serving /run/road/road.db.
-(cd /run/road && exec ip netns exec hub "$bin" hub 192.0.2.1:51800 < /run/hub.key 2>/run/hub.err) &
-hub_pid=$!
-wait_hub
+# Translate the same socket for hub and direct traffic. Unsolicited inbound
+# datagrams cannot reach the socket before it punches an outbound path.
+ip netns exec n2 nft -f - <<'NFT'
+table ip nat_test {
+	chain post {
+		type nat hook postrouting priority srcnat;
+		udp sport 51822 snat to 192.0.2.12:41022
+	}
+	chain input {
+		type filter hook input priority filter;
+		iifname "eth0" udp dport { 41022, 51822 } ct state new drop
+	}
+}
+NFT
 
 # Start three mesh nodes in isolated namespaces.
 ip netns exec n0 "$bin" mesh sr0 192.0.2.10:51820 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 1 2 < /run/n0.key 2>/run/n0.err &
@@ -313,5 +334,18 @@ if ip netns exec n0 ping -q -W 1 -c 1 10.10.0.2 >/dev/null 2>&1 ||
 fi
 check_alive
 
-echo 'PASS: three-node mesh, observed endpoints, relay fallback, direct upgrade and live revocation'
+# Direct traffic must also stop when no authenticated renewals arrive.
+block_hub
+sleep 31
+if ip netns exec n0 ping -q -W 1 -c 1 10.10.0.3 >/dev/null; then
+	echo 'direct path survived lease expiry' >&2
+	exit 1
+fi
+unblock_hub
+road grant 0 1
+road grant 1 0
+wait_mesh 25
+check_full_mesh
+check_alive
+echo 'PASS: remote enrollment, three-node mesh, NAT, relay fallback, direct upgrade, revocation and outage recovery'
 ISOLATED
