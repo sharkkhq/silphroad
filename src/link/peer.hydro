@@ -1,0 +1,138 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/crypto/noise_ikpsk2.asm" as noise
+import "std/crypto/random.asm" as random
+import "std/os/time.asm" as clock
+import "transport.asm" as transport
+
+// All deadlines use monotonic milliseconds. Only the encrypted timestamp uses UTC.
+export struct Peer
+	private_key: [32]u8
+	public_peer: [32]u8
+	dial: bool
+	latest: [12]u8
+	handshake: noise.Handshake
+	current: transport.Session
+	pending: transport.Session
+	expires: u64
+	pending_until: u64
+	retry: u64
+	quiet_until: u64
+	keepalive: u64
+end
+
+region text
+
+function timestamp(dst: *u8)
+	local ns = clock.clock_realtime_ns()
+	local sec = (ns / 1000000000) + 0x400000000000000A
+	local frac = ns % 1000000000
+	local i: usize = 0
+	while i < 8 do
+		dst[7 - i] = (sec >> ((i * 8) as u64)) as u8
+		if i < 4 then dst[11 - i] = (frac >> ((i * 8) as u64)) as u8 end
+		i += 1
+	end
+end
+
+function exchange(p: *Peer, dst: *u8): bool
+	local ephemeral: [32]u8
+	defer mem.secure_zero(&ephemeral[0], 32)
+	if random.fill_bytes(&ephemeral[0], 32) ~= 0 then return false end
+	local params: noise.SendParams
+	mem.zero(&params as *u8, sizeof(noise.SendParams))
+	while params.local_index == 0 or params.local_index == p.current.local_index or params.local_index == p.pending.local_index do
+		if random.fill_bytes(&params.local_index as *u8, 4) ~= 0 then return false end
+	end
+	params.ephemeral_priv = &ephemeral[0]
+	params.dst = dst
+	params.dst_cap = transport.MTU
+	if not p.dial then return noise.write_response(&p.handshake, &params) end
+	local stamp: [12]u8
+	timestamp(&stamp[0])
+	params.timestamp = &stamp[0]
+	if not noise.init_initiator(&p.handshake, &p.private_key[0], &p.public_peer[0], nil) then return false end
+	return noise.write_initiation(&p.handshake, &params)
+end
+
+function derive(p: *Peer, now: u64): bool
+	mem.secure_zero(&p.pending as *u8, sizeof(transport.Session))
+	p.pending.local_index = p.handshake.local_index
+	p.pending.remote_index = p.handshake.remote_index
+	p.pending_until = 0
+	if not noise.split(&p.handshake, &p.pending.tx[0], &p.pending.rx[0]) then return false end
+	p.pending_until = now + 180000
+	return true
+end
+
+function promote(p: *Peer, now: u64)
+	mem.copy(&p.current as *u8, &p.pending as *const u8, sizeof(transport.Session))
+	mem.secure_zero(&p.pending as *u8, sizeof(transport.Session))
+	p.expires = p.pending_until
+	p.pending_until = 0
+	p.quiet_until = now + 55000
+	p.keepalive = now + 25000
+end
+
+// Caller supplies a transport.MTU-byte output buffer for all outgoing messages.
+export function tick(p: *Peer, now: u64, dst: *u8): i64
+	if p.expires ~= 0 and now >= p.expires then
+		mem.secure_zero(&p.current as *u8, sizeof(transport.Session))
+		p.expires = 0
+	end
+	if p.pending_until ~= 0 and now >= p.pending_until then
+		mem.secure_zero(&p.pending as *u8, sizeof(transport.Session))
+		p.pending_until = 0
+	end
+	if p.dial and (now >= p.retry or (p.quiet_until ~= 0 and now >= p.quiet_until)) then
+		p.quiet_until = 0
+		if not exchange(p, dst) then return -1 end
+		p.retry = now + 5000
+		return noise.INITIATION_SIZE as i64
+	end
+	if p.expires ~= 0 and now >= p.keepalive then
+		p.keepalive = now + 25000
+		return transport.seal(&p.current, nil, 0, dst, transport.MTU)
+	end
+	return 0
+end
+
+// Returns response bytes, zero for ignored packets, negative on local failures.
+export function negotiate(p: *Peer, now: u64, src: *const u8, n: usize, dst: *u8): i64
+	if p.dial then
+		if n ~= noise.RESPONSE_SIZE or now >= p.retry then return 0 end
+		if not noise.read_response(&p.handshake, src, n) then return 0 end
+		if not derive(p, now) then return -1 end
+		promote(p, now)
+		p.retry = now + 120000
+		return transport.seal(&p.current, nil, 0, dst, transport.MTU)
+	end
+	if n ~= noise.INITIATION_SIZE then return 0 end
+	local stamp: [12]u8
+	defer noise.reset(&p.handshake)
+	if not noise.init_responder(&p.handshake, &p.private_key[0], nil) then return -1 end
+	if not noise.read_initiation(&p.handshake, src, n, &stamp[0]) then return 0 end
+	if not mem.ct_eq(&p.handshake.rs[0], &p.public_peer[0], 32) then return 0 end
+	if mem.cmp(&stamp[0], &p.latest[0], 12) <= 0 then return 0 end
+	if not exchange(p, dst) or not derive(p, now) then return -1 end
+	mem.copy(&p.latest[0], &stamp[0], 12)
+	return noise.RESPONSE_SIZE as i64
+end
+
+// A responder must see proof of the new transport key before switching send keys.
+export function receive(p: *Peer, now: u64, src: *const u8, n: usize, dst: *u8): i64
+	if now < p.pending_until then
+		local size = transport.open(&p.pending, src, n, dst, transport.MAX_PAYLOAD)
+		if size >= 0 then
+			promote(p, now)
+			return size
+		end
+	end
+	if now >= p.expires then return -1 end
+	local result = transport.open(&p.current, src, n, dst, transport.MAX_PAYLOAD)
+	if result >= 0 then p.quiet_until = now + 55000 end
+	return result
+end
+
+end

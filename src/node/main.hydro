@@ -1,0 +1,191 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/os/fs.asm" as osfs
+import "std/os/poll.asm" as poll
+import "std/os/time.asm" as clock
+import "std/os/tun.asm" as tun
+import "std/net/udp.asm" as udp
+import "std/crypto/random.asm" as random
+import "std/crypto/x25519.asm" as x25519
+import "std/enc/codec.asm" as codec
+import "peer.asm" as peer
+import "transport.asm" as transport
+
+struct Node
+	link: peer.Peer
+	socket: udp.UdpSocket
+	endpoint: udp.UdpAddr
+	device: tun.Tun
+	ours: udp.UdpAddr
+	theirs: udp.UdpAddr
+end
+
+region text
+
+function fail(msg: *const u8): i64
+	osfs.write(2, msg, strings.len(msg))
+	return 1
+end
+
+function print_key(key: *const u8): i64
+	local text: [45]u8
+	defer mem.secure_zero(&text[0], 45)
+	local n, ok = codec.base64_encode(key, 32, &text[0], 44)
+	if not ok or n ~= 44 then return fail("cannot encode key\n") end
+	text[44] = 10
+	if osfs.write(1, &text[0], 45) ~= 45 then return fail("cannot write key\n") end
+	return 0
+end
+
+function decode(text: *const u8, key: *u8): bool
+	local n, ok = codec.base64_decode(text, 44, key, 32)
+	if not ok or n ~= 32 then return false end
+	local zero: [32]u8
+	mem.zero(&zero[0], 32)
+	return not mem.ct_eq(key, &zero[0], 32)
+end
+
+function read_key(key: *u8): bool
+	local text: [46]u8
+	defer mem.secure_zero(&text[0], 46)
+	local used: usize = 0
+	while used < 46 do
+		local n = osfs.read(0, &text[used], 46 - used)
+		if n < 0 then return false end
+		if n == 0 then break end
+		used += n as usize
+	end
+	if used ~= 44 and (used ~= 45 or text[44] ~= 10) then return false end
+	return decode(&text[0], key)
+end
+
+function address(text: *const u8, out: *udp.UdpAddr): bool
+	local n = strings.len(text)
+	if n > 15 then return false end
+	local buf: [17]u8
+	mem.copy(&buf[0], text, n)
+	buf[n] = 58
+	buf[n + 1] = 48
+	return udp.addr_parse(&buf[0], n + 2, out) and out.family == udp.AF_IPV4 and out.ip[0] > 0 and out.ip[0] < 224
+end
+
+// Pin both directions. Never let the tunnel act as a router for arbitrary addresses.
+function packet(data: *const u8, n: usize, src: *const udp.UdpAddr, dst: *const udp.UdpAddr): usize
+	if n < 20 or n > transport.MAX_PAYLOAD or (data[0] >> 4) ~= 4 then return 0 end
+	local header = ((data[0] & 15) as usize) * 4
+	local size = ((data[2] as usize) << 8) | (data[3] as usize)
+	if header < 20 or size < header or size > n or n - size >= 16 then return 0 end
+	if not mem.eq(&data[12], &src.ip[0], 4) or not mem.eq(&data[16], &dst.ip[0], 4) then return 0 end
+	return size
+end
+
+function send(node: *Node, buf: *const u8, n: i64): bool
+	if n < 0 then return false end
+	if n == 0 then return true end
+	local sent = udp.send_to(&node.socket, &node.endpoint, buf, n as usize)
+	return sent == (n as isize) or sent == (udp.ERR_AGAIN as isize)
+end
+
+function incoming(node: *Node, now: u64, buf: *u8, out: *u8): bool
+	local origin: udp.UdpAddr
+	local n = udp.recv_from(&node.socket, buf, transport.MTU + 1, &origin)
+	if n < 0 then return n == (udp.ERR_AGAIN as isize) end
+	if n == 0 or n > (transport.MTU as isize) or not udp.addr_eq(&origin, &node.endpoint) then return true end
+	if buf[0] ~= 4 then
+		return send(node, out, peer.negotiate(&node.link, now, buf, n as usize, out))
+	end
+	local len = peer.receive(&node.link, now, buf, n as usize, out)
+	if len <= 0 then return true end
+	local size = packet(out, len as usize, &node.theirs, &node.ours)
+	if size == 0 then return true end
+	local written = tun.write(&node.device, out, size)
+	return written == (size as isize) or written == (tun.ERR_AGAIN as isize)
+end
+
+function outgoing(node: *Node, now: u64, buf: *u8, out: *u8): bool
+	local n = tun.read(&node.device, buf, 65535)
+	if n < 0 then return n == (tun.ERR_AGAIN as isize) end
+	if now >= node.link.expires then return true end
+	local size = packet(buf, n as usize, &node.ours, &node.theirs)
+	if size == 0 or size ~= (n as usize) then return true end
+	node.link.keepalive = now + 25000
+	return send(node, out, transport.seal(&node.link.current, buf, size, out, transport.MTU))
+end
+
+function run(node: *Node): i64
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then return fail("cannot open poller\n") end
+	defer poll.close(&loop)
+	if poll.add(&loop, node.socket.fd as i64, poll.POLL_READ, 1) < 0 or poll.add(&loop, node.device.handle, poll.POLL_READ, 2) < 0 then return fail("cannot watch UDP/TUN\n") end
+	local buf: [65535]u8
+	local out: [1280]u8
+	local events: [2]poll.PollEvent
+	while true do
+		local now = clock.clock_monotonic_ns() / 1000000
+		if not send(node, &out[0], peer.tick(&node.link, now, &out[0])) then return fail("handshake or UDP send failed\n") end
+		local count = poll.wait(&loop, &events[0], 2, 1000)
+		if count == -4 then count = 0 end // EINTR
+		if count < 0 then return fail("poll failed\n") end
+		now = clock.clock_monotonic_ns() / 1000000
+		local i: usize = 0
+		while i < (count as usize) do
+			if events[i].user_data == 1 then
+				if not incoming(node, now, &buf[0], &out[0]) then return fail("UDP receive, handshake or TUN write failed\n") end
+			else
+				if not outgoing(node, now, &buf[0], &out[0]) then return fail("TUN read or UDP send failed\n") end
+			end
+			i += 1
+		end
+	end
+	return 0
+end
+
+export function main(argc: u64, argv: **const u8, envp: **const u8): i64
+	local node: Node
+	mem.zero(&node as *u8, sizeof(Node))
+	defer mem.secure_zero(&node as *u8, sizeof(Node))
+	local key = &node.link.private_key[0]
+	if argc == 2 and strings.eq(argv[1], "genkey") then
+		if random.fill_bytes(key, 32) ~= 0 then return fail("randomness unavailable\n") end
+		key[0] &= 248
+		key[31] = (key[31] & 127) | 64
+		return print_key(key)
+	end
+	if argc == 2 and strings.eq(argv[1], "pubkey") then
+		local pub: [32]u8
+		if not read_key(key) or not x25519.pubkey(&pub[0], key) then return fail("invalid private key on stdin\n") end
+		return print_key(&pub[0])
+	end
+	if argc ~= 8 or (not strings.eq(argv[1], "dial") and not strings.eq(argv[1], "listen")) then
+		return fail("usage: silphroad genkey | pubkey < KEY | dial|listen IFACE BIND_IP:PORT PEER_IP:PORT LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
+	end
+	node.link.dial = strings.eq(argv[1], "dial")
+	local bind: udp.UdpAddr
+	if not udp.addr_parse(argv[3], strings.len(argv[3]), &bind) or not udp.addr_parse(argv[4], strings.len(argv[4]), &node.endpoint) or bind.port == 0 or node.endpoint.port == 0 or bind.family ~= node.endpoint.family then return fail("invalid UDP endpoints\n") end
+	if not address(argv[5], &node.ours) or not address(argv[6], &node.theirs) or udp.addr_eq(&node.ours, &node.theirs) then return fail("expected distinct tunnel IPv4 addresses\n") end
+	if strings.len(argv[7]) ~= 44 or not decode(argv[7], &node.link.public_peer[0]) or not read_key(key) then return fail("invalid key\n") end
+	local check: [32]u8
+	defer mem.secure_zero(&check[0], 32)
+	if not x25519.shared_secret(&check[0], key, &node.link.public_peer[0]) then return fail("invalid peer key\n") end
+	if udp.bind_addr(&node.socket, &bind) < 0 then return fail("UDP bind failed\n") end
+	defer udp.close(&node.socket)
+	if udp.set_nonblock(&node.socket, true) < 0 then return fail("cannot set nonblocking UDP\n") end
+	local cfg: tun.TunConfig
+	mem.zero(&cfg as *u8, sizeof(tun.TunConfig))
+	cfg.name = argv[2] as u64
+	cfg.name_len = strings.len(argv[2]) as u32
+	cfg.flags = tun.TUN_NONBLOCK
+	if cfg.name_len == 0 or tun.open(&node.device, &cfg) < 0 then return fail("cannot open TUN (check name and CAP_NET_ADMIN)\n") end
+	defer tun.close(&node.device)
+	// Linux SIOCSIFMTU: ifreq contains IFNAMSIZ bytes followed by a 24-byte union.
+	local req: [10]u32
+	mem.zero(&req[0] as *u8, 40)
+	if tun.name(&node.device, &req[0] as *u8, 16) < 0 then return fail("cannot read interface name\n") end
+	req[4] = transport.MAX_PAYLOAD as u32
+	if osfs.ioctl(node.socket.fd as i64, 0x8922, &req[0] as u64) < 0 then return fail("cannot set interface MTU\n") end
+	return run(&node)
+end
+
+end
