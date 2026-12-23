@@ -11,6 +11,9 @@ import "std/crypto/random.asm" as random
 import "std/crypto/x25519.asm" as x25519
 import "cli.asm" as cli
 import "admin.asm" as admin
+import "hub.asm" as hub
+import "join.asm" as join
+import "mesh.asm" as mesh
 import "map.asm" as maps
 import "store.asm" as store
 import "peer.asm" as peer
@@ -41,16 +44,6 @@ function address(text: *const u8, out: *udp.UdpAddr): bool
 	return udp.addr_parse(&buf[0], n + 2, out) and out.family == udp.AF_IPV4 and out.ip[0] > 0 and out.ip[0] < 224
 end
 
-// Pin both directions. Never let the tunnel act as a router for arbitrary addresses.
-function packet(data: *const u8, n: usize, src: *const udp.UdpAddr, dst: *const udp.UdpAddr): usize
-	if n < 20 or n > transport.MAX_PAYLOAD or (data[0] >> 4) ~= 4 then return 0 end
-	local header = ((data[0] & 15) as usize) * 4
-	local size = ((data[2] as usize) << 8) | (data[3] as usize)
-	if header < 20 or size < header or size > n or n - size >= 16 then return 0 end
-	if not mem.eq(&data[12], &src.ip[0], 4) or not mem.eq(&data[16], &dst.ip[0], 4) then return 0 end
-	return size
-end
-
 function send(node: *Node, buf: *const u8, n: i64): bool
 	if n < 0 then return false end
 	if n == 0 then return true end
@@ -68,7 +61,7 @@ function incoming(node: *Node, now: u64, buf: *u8, out: *u8): bool
 	end
 	local len = peer.receive(&node.link, now, buf, n as usize, out)
 	if len <= 0 then return true end
-	local size = packet(out, len as usize, &node.theirs, &node.ours)
+	local size = mesh.packet(out, len as usize, &node.theirs, &node.ours)
 	if size == 0 then return true end
 	local written = tun.write(&node.device, out, size)
 	return written == (size as isize) or written == (tun.ERR_AGAIN as isize)
@@ -78,7 +71,7 @@ function outgoing(node: *Node, now: u64, buf: *u8, out: *u8): bool
 	local n = tun.read(&node.device, buf, 65535)
 	if n < 0 then return n == (tun.ERR_AGAIN as isize) end
 	if now >= node.link.expires then return true end
-	local size = packet(buf, n as usize, &node.ours, &node.theirs)
+	local size = mesh.packet(buf, n as usize, &node.ours, &node.theirs)
 	if size == 0 or size ~= (n as usize) then return true end
 	node.link.keepalive = now + 25000
 	return send(node, out, transport.seal(&node.link.current, buf, size, out, transport.MTU))
@@ -133,6 +126,10 @@ end
 export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	if argc >= 2 and strings.eq(argv[1], "road") then return admin.run(argc, argv) end
 	if argc == 4 and strings.eq(argv[1], "discover") then return discovery.discover(argv[2], argv[3]) end
+	if argc == 3 and strings.eq(argv[1], "hub") then return hub.run(argv[2]) end
+	if argc == 8 and strings.eq(argv[1], "join") then return join.run(argv) end
+	local network: mesh.Mesh
+	local multi = argc >= 10 and strings.eq(argv[1], "mesh")
 	local node: Node
 	mem.zero(&node as *u8, sizeof(Node))
 	defer mem.secure_zero(&node as *u8, sizeof(Node))
@@ -148,7 +145,14 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		if not cli.read_key(key) or not x25519.pubkey(&pub[0], key) then return cli.fail("invalid private key on stdin\n") end
 		return cli.print_key(&pub[0])
 	end
-	if argc == 7 and strings.eq(argv[1], "managed") then
+	defer mem.secure_zero(&network as *u8, sizeof(mesh.Mesh))
+	if multi then
+		mem.zero(&network as *u8, sizeof(mesh.Mesh))
+		if not mesh.configure(&network, argc, argv) then return cli.fail("invalid mesh configuration or key\n") end
+		key = &network.control.private_key[0]
+		mem.copy(&node.link.public_peer[0], &network.control.public_peer[0], 32)
+		node.endpoint.family = network.hub.family
+	elseif argc == 7 and strings.eq(argv[1], "managed") then
 		local pub: [32]u8
 		if not cli.read_key(key) or not x25519.pubkey(&pub[0], key) then return cli.fail("invalid private key on stdin\n") end
 		node.map_path = argv[6]
@@ -167,7 +171,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		if not address(argv[5], &node.ours) or not address(argv[6], &node.theirs) or udp.addr_eq(&node.ours, &node.theirs) then return cli.fail("expected distinct tunnel IPv4 addresses\n") end
 		if strings.len(argv[7]) ~= 44 or not cli.decode(argv[7], &node.link.public_peer[0]) or not cli.read_key(key) then return cli.fail("invalid key\n") end
 	else
-		return cli.fail("usage: silphroad genkey | pubkey < KEY | road ... | discover BIND SERVER | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
+		return cli.fail("usage: silphroad genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
 	end
 	local bind: udp.UdpAddr
 	if not udp.addr_parse(argv[3], strings.len(argv[3]), &bind) or bind.port == 0 or bind.family ~= node.endpoint.family then return cli.fail("invalid UDP bind address\n") end
@@ -189,7 +193,9 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	mem.zero(&req[0] as *u8, 40)
 	if tun.name(&node.device, &req[0] as *u8, 16) < 0 then return cli.fail("cannot read interface name\n") end
 	req[4] = transport.MAX_PAYLOAD as u32
+	if multi then req[4] = mesh.MTU as u32 end
 	if osfs.ioctl(node.socket.fd as i64, 0x8922, &req[0] as u64) < 0 then return cli.fail("cannot set interface MTU\n") end
+	if multi then return mesh.run(&network, &node.socket, &node.device) end
 	return run(&node)
 end
 

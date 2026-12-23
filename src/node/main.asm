@@ -23,6 +23,9 @@ import "map.asm" as maps
 import "store.asm" as store
 import "cli.asm" as cli
 import "admin.asm" as admin
+import "join.asm" as join
+import "hub.asm" as hub
+import "mesh.asm" as mesh
 import "node.asm" as node
 import "std/net/stun.asm" as stun
 import "std/hash/crc32.asm" as crc32
@@ -59,6 +62,12 @@ emit cli.text
 emit cli.rodata
 emit admin.text
 emit admin.rodata
+emit join.text
+emit join.rodata
+emit hub.text
+emit hub.rodata
+emit mesh.text
+emit mesh.rodata
 emit node.text
 emit node.rodata
 emit stun.text

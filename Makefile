@@ -21,7 +21,10 @@ build/peer.asm: src/link/peer.hydro build/transport.asm
 build/store.asm: src/road/store.hydro build/state.asm
 build/cli.asm: src/node/cli.hydro
 build/admin.asm: src/node/admin.hydro build/store.asm build/cli.asm
-build/node.asm: src/node/main.hydro build/peer.asm build/discover.asm build/admin.asm
+build/join.asm: src/node/join.hydro build/peer.asm build/cli.asm build/state.asm
+build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm
+build/mesh.asm: src/node/mesh.hydro build/peer.asm build/cli.asm build/state.asm
+build/node.asm: src/node/main.hydro build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm
 
 build/transport_tests.asm: tests/transport.hydro build/transport.asm
 build/peer_tests.asm: tests/peer.hydro build/peer.asm

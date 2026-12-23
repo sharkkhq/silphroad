@@ -391,6 +391,8 @@ function _handle_join_transport(hub: *Hub, now: u64, key: *const u8, wire_len: u
 	if js.link.pending_until ~= 0 and now < js.link.pending_until and js.link.pending.local_index == recv_idx then
 		local len = peer.receive(&js.link, now, wire, wire_len, &hub.plain[0])
 		if len < 0 then return end
+		// Cached results belong only to retransmits under the same session keys.
+		js.done = false
 		if len > 0 then
 			_handle_join_control(hub, js, origin, len as usize)
 		end
@@ -440,12 +442,8 @@ function _handle_map_request(hub: *Hub, now: u64, source: usize)
 	mem.zero(&m as *u8, sizeof(maps.Map))
 	local now_sec = clock.clock_realtime_ns() / 1000000000
 	if now_sec > 0 and now_sec >= hub.checked and now_sec + MAP_TTL > now_sec and target < state.SLOTS then
-		if state.issue_pair(&hub.state, source, target, now_sec + MAP_TTL, &m) == state.OK then
-			if _is_connected(&hub.clients[target], now) then
-				mem.copy(&m.endpoint as *u8, &hub.clients[target].endpoint as *const u8, sizeof(udp.UdpAddr))
-			end
-		else
-			mem.zero(&m as *u8, sizeof(maps.Map))
+		if _is_connected(&hub.clients[target], now) and state.issue_pair(&hub.state, source, target, now_sec + MAP_TTL, &m) == state.OK then
+			mem.copy(&m.endpoint as *u8, &hub.clients[target].endpoint as *const u8, sizeof(udp.UdpAddr))
 		end
 	end
 	local resp: [MAP_REQ_SIZE + sizeof(maps.Map)]u8
