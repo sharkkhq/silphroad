@@ -174,38 +174,6 @@ function _unbind_endpoint(hub: *Hub, ep: *const udp.UdpAddr, keep: usize)
 	end
 end
 
-function _find_pending(hub: *const Hub, now: u64, origin: *const udp.UdpAddr, recv_idx: u32, hint: usize): usize
-	if hint < state.SLOTS then
-		local hc = &hub.clients[hint]
-		if hc.active and hc.has_pending and now < hc.link.pending_until and
-			hc.link.pending.local_index == recv_idx and udp.addr_eq(&hc.pending_endpoint, origin) then
-			return hint
-		end
-	end
-	local i: usize = 0
-	while i < state.SLOTS do
-		local c = &hub.clients[i]
-		if c.active and c.has_pending and now < c.link.pending_until and
-			c.link.pending.local_index == recv_idx and udp.addr_eq(&c.pending_endpoint, origin) then
-			return i
-		end
-		i += 1
-	end
-	return state.SLOTS
-end
-
-function _find_connected(hub: *const Hub, now: u64, origin: *const udp.UdpAddr): usize
-	local i: usize = 0
-	while i < state.SLOTS do
-		local c = &hub.clients[i]
-		if _is_connected(c, now) and udp.addr_eq(&c.endpoint, origin) then
-			return i
-		end
-		i += 1
-	end
-	return state.SLOTS
-end
-
 function _reset_join(js: *JoinSession)
 	mem.secure_zero(js as *u8, sizeof(JoinSession))
 end
@@ -499,34 +467,30 @@ function _handle_handshake(hub: *Hub, now: u64, slot: usize, wire_len: usize, or
 	end
 end
 
-function _handle_transport(hub: *Hub, now: u64, slot_hint: usize, wire_len: usize, origin: *const udp.UdpAddr)
+function _handle_transport(hub: *Hub, now: u64, slot: usize, wire_len: usize, origin: *const udp.UdpAddr)
 	if wire_len < transport.HEADER_SIZE + transport.TAG_SIZE then return end
 	local wire = &hub.rx[PREFIX_SIZE]
 	if _rd32(wire, 0) ~= transport.MESSAGE_TYPE then return end
 	local recv_idx = _rd32(wire, 4)
-	// Bind authenticated endpoint only when fresh transport proves the pending handshake keys.
-	local pslot = _find_pending(hub, now, origin, recv_idx, slot_hint)
-	if pslot < state.SLOTS then
-		local c = &hub.clients[pslot]
-		local len = peer.receive(&c.link, now, wire, wire_len, &hub.plain[0])
-		if len < 0 then return end
-		_unbind_endpoint(hub, origin, pslot)
+	// The prefix selects a candidate; only its authenticated transport establishes identity.
+	local c = &hub.clients[slot]
+	if not c.active then return end
+	local pending = c.has_pending and now < c.link.pending_until and recv_idx == c.link.pending.local_index
+	if pending then
+		if not udp.addr_eq(&c.pending_endpoint, origin) then return end
+	elseif not _is_connected(c, now) or recv_idx ~= c.link.current.local_index or not udp.addr_eq(&c.endpoint, origin) then
+		return
+	end
+	local len = peer.receive(&c.link, now, wire, wire_len, &hub.plain[0])
+	if len < 0 then return end
+	if pending then
+		_unbind_endpoint(hub, origin, slot)
 		mem.copy(&c.endpoint as *u8, origin as *const u8, sizeof(udp.UdpAddr))
 		c.connected = true
 		c.has_pending = false
 		mem.zero(&c.pending_endpoint as *u8, sizeof(udp.UdpAddr))
-		if len > 0 then
-			_handle_control(hub, now, pslot, len as usize)
-		end
-		return
 	end
-	local slot = _find_connected(hub, now, origin)
-	if slot >= state.SLOTS then return end
-	local c = &hub.clients[slot]
-	if recv_idx ~= c.link.current.local_index then return end
-	local len = peer.receive(&c.link, now, wire, wire_len, &hub.plain[0])
-	if len <= 0 then return end
-	_handle_control(hub, now, slot, len as usize)
+	if len > 0 then _handle_control(hub, now, slot, len as usize) end
 end
 
 function _handle_datagram(hub: *Hub, now: u64, n: usize, origin: *const udp.UdpAddr)
