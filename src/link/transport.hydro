@@ -1,0 +1,305 @@
+// src/link/transport.hydro — WireGuard transport data messages and bounded replay window.
+// Wire framing (little endian): kind u32 = 4, receiver index u32, counter u64, padded
+// ciphertext, 16-byte Poly1305 tag. The 16-byte header is the AEAD additional data, the
+// plaintext is zero-padded to a multiple of 16 bytes and the nonce is 4 zero bytes followed
+// by the counter. A 1024-counter sliding window rejects replays and counters older than the
+// window. seal only advances the send counter and open only records the counter after
+// authentication succeeds. An empty payload is a keepalive: 32 bytes on the wire.
+// src and dst must not overlap. The caller owns Session and zeroes it before first use.
+
+module_version 0, 1, 0
+
+import "std/crypto/chacha20_poly1305.asm" as cc
+
+export const MTU: usize = 1280
+export const HEADER_SIZE: usize = 16
+export const TAG_SIZE: usize = 16
+export const PADDING: usize = 16
+export const MAX_PAYLOAD: usize = MTU - HEADER_SIZE - TAG_SIZE
+export const MESSAGE_TYPE: u32 = 4
+export const REPLAY_WINDOW: usize = 1024
+
+export const ERR_INVALID: i64 = -1
+export const ERR_CAPACITY: i64 = -2
+export const ERR_TOO_LARGE: i64 = -3
+export const ERR_TYPE: i64 = -4
+export const ERR_INDEX: i64 = -5
+export const ERR_REPLAY: i64 = -6
+export const ERR_AUTH: i64 = -7
+export const ERR_COUNTER: i64 = -8
+
+const WINDOW_WORDS: usize = REPLAY_WINDOW / 64
+const MAX_COUNTER: u64 = 0xFFFFFFFFFFFFFFFF
+
+// Transport session. tx seals outbound packets under remote_index, rx opens inbound packets
+// addressed to local_index. tx_counter, rx_top, rx_seen and rx_window are replay state and
+// must start zeroed: a zero Session has sent nothing and accepted nothing.
+export struct Session
+	tx: [32]u8
+	rx: [32]u8
+	local_index: u32
+	remote_index: u32
+	tx_counter: u64
+	rx_top: u64
+	rx_seen: u32
+	_pad0: u32
+	rx_window: [WINDOW_WORDS]u64
+end
+const assert(sizeof(Session) == 224)
+const assert(offsetof(Session, tx) == 0)
+const assert(offsetof(Session, rx) == 32)
+const assert(offsetof(Session, local_index) == 64)
+const assert(offsetof(Session, remote_index) == 68)
+const assert(offsetof(Session, tx_counter) == 72)
+const assert(offsetof(Session, rx_top) == 80)
+const assert(offsetof(Session, rx_seen) == 88)
+const assert(offsetof(Session, rx_window) == 96)
+
+region text
+
+function _add(p: *u8, off: usize): *u8
+	return ((p as u64) + (off as u64)) as *u8
+end
+
+function _cadd(p: *const u8, off: usize): *const u8
+	return ((p as u64) + (off as u64)) as *const u8
+end
+
+function _zero(p: *u8, n: usize)
+	local i: usize = 0
+	while i < n do
+		p[i] = 0
+		i += 1
+	end
+end
+
+function _copy(dst: *u8, src: *const u8, n: usize)
+	local i: usize = 0
+	while i < n do
+		dst[i] = src[i]
+		i += 1
+	end
+end
+
+function _rd32(p: *const u8, off: usize): u32
+	local v: u32 = p[off] as u32
+	v |= (p[off + 1] as u32) << 8
+	v |= (p[off + 2] as u32) << 16
+	v |= (p[off + 3] as u32) << 24
+	return v
+end
+
+function _wr32(p: *u8, off: usize, v: u32)
+	p[off] = (v & 0xFF) as u8
+	p[off + 1] = ((v >> 8) & 0xFF) as u8
+	p[off + 2] = ((v >> 16) & 0xFF) as u8
+	p[off + 3] = ((v >> 24) & 0xFF) as u8
+end
+
+function _rd64(p: *const u8, off: usize): u64
+	local v: u64 = p[off] as u64
+	v |= (p[off + 1] as u64) << 8
+	v |= (p[off + 2] as u64) << 16
+	v |= (p[off + 3] as u64) << 24
+	v |= (p[off + 4] as u64) << 32
+	v |= (p[off + 5] as u64) << 40
+	v |= (p[off + 6] as u64) << 48
+	v |= (p[off + 7] as u64) << 56
+	return v
+end
+
+function _wr64(p: *u8, off: usize, v: u64)
+	p[off] = (v & 0xFF) as u8
+	p[off + 1] = ((v >> 8) & 0xFF) as u8
+	p[off + 2] = ((v >> 16) & 0xFF) as u8
+	p[off + 3] = ((v >> 24) & 0xFF) as u8
+	p[off + 4] = ((v >> 32) & 0xFF) as u8
+	p[off + 5] = ((v >> 40) & 0xFF) as u8
+	p[off + 6] = ((v >> 48) & 0xFF) as u8
+	p[off + 7] = ((v >> 56) & 0xFF) as u8
+end
+
+function _write_nonce(out: *u8, counter: u64)
+	out[0] = 0
+	out[1] = 0
+	out[2] = 0
+	out[3] = 0
+	_wr64(out, 4, counter)
+end
+
+// Bit i of rx_window holds the counter rx_top - i, so bit 0 is always the highest accepted
+// counter. Advancing rx_top shifts every recorded bit toward a larger distance; anything
+// shifted past REPLAY_WINDOW bits is forgotten and therefore no longer admissible.
+function _window_clear(s: *Session)
+	local i: usize = 0
+	while i < WINDOW_WORDS do
+		s.rx_window[i] = 0
+		i += 1
+	end
+end
+
+function _window_shift(s: *Session, advance: u64)
+	if advance >= REPLAY_WINDOW as u64 then
+		_window_clear(s)
+		return
+	end
+	local word_shift: usize = (advance >> 6) as usize
+	local bit_shift: u64 = advance & 63
+	local w: usize = WINDOW_WORDS
+	while w > 0 do
+		w -= 1
+		local v: u64 = 0
+		if w >= word_shift then
+			local idx: usize = w - word_shift
+			v = s.rx_window[idx] << bit_shift
+			if bit_shift ~= 0 and idx > 0 then
+				v |= s.rx_window[idx - 1] >> (64 - bit_shift)
+			end
+		end
+		s.rx_window[w] = v
+	end
+end
+
+// Read-only admission check. Counters above rx_top are always fresh, counters at or below
+// rx_top must fall inside the window and not be marked.
+function _replay_admissible(s: *const Session, counter: u64): bool
+	if s.rx_seen == 0 then
+		return true
+	end
+	if counter > s.rx_top then
+		return true
+	end
+	local dist: u64 = s.rx_top - counter
+	if dist >= REPLAY_WINDOW as u64 then
+		return false
+	end
+	local idx: usize = (dist >> 6) as usize
+	local mask: u64 = (1 as u64) << (dist & 63)
+	return (s.rx_window[idx] & mask) == 0
+end
+
+function _replay_commit(s: *Session, counter: u64)
+	if s.rx_seen == 0 then
+		_window_clear(s)
+		s.rx_top = counter
+		s.rx_seen = 1
+		s.rx_window[0] = 1
+		return
+	end
+	if counter > s.rx_top then
+		_window_shift(s, counter - s.rx_top)
+		s.rx_top = counter
+		s.rx_window[0] |= 1
+		return
+	end
+	local dist: u64 = s.rx_top - counter
+	local idx: usize = (dist >> 6) as usize
+	local mask: u64 = (1 as u64) << (dist & 63)
+	s.rx_window[idx] |= mask
+end
+
+// Seal one transport data message. Returns the padded wire length (16 + padded plaintext
+// + 16) or a negative error. No counter is consumed unless the tag is written.
+export function seal(s: *Session, src: *const u8, n: usize, dst: *u8, cap: usize): i64
+	if s == nil or dst == nil then
+		return ERR_INVALID
+	end
+	if n ~= 0 and src == nil then
+		return ERR_INVALID
+	end
+	if n > MAX_PAYLOAD then
+		return ERR_TOO_LARGE
+	end
+	local counter: u64 = s.tx_counter
+	if counter == MAX_COUNTER then
+		return ERR_COUNTER
+	end
+	local padded: usize = ((n + PADDING - 1) / PADDING) * PADDING
+	local total: usize = HEADER_SIZE + padded + TAG_SIZE
+	if cap < total then
+		return ERR_CAPACITY
+	end
+	_wr32(dst, 0, MESSAGE_TYPE)
+	_wr32(dst, 4, s.remote_index)
+	_wr64(dst, 8, counter)
+	local body: *u8 = _add(dst, HEADER_SIZE)
+	if n ~= 0 then
+		_copy(body, src, n)
+	end
+	if padded > n then
+		_zero(_add(body, n), padded - n)
+	end
+	local nonce: [12]u8
+	_write_nonce(&nonce[0], counter)
+	local ap: cc.AeadParams
+	ap.key = (&s.tx[0]) as u64
+	ap.nonce = (&nonce[0]) as u64
+	ap.aad = dst as u64
+	ap.aad_len = HEADER_SIZE as u64
+	ap.src = body as u64
+	ap.dst = body as u64
+	ap.len = padded as u64
+	ap.tag = _add(body, padded) as u64
+	if not cc.seal(&ap) then
+		_zero(dst, total)
+		return ERR_AUTH
+	end
+	s.tx_counter = counter + 1
+	return total as i64
+end
+
+// Open one transport data message. Returns the padded plaintext length or a negative error.
+// The replay window and dst are only committed once the tag verifies; a tag mismatch leaves
+// dst zeroed and the window unchanged. dst may be nil only for an empty (keepalive) payload.
+export function open(s: *Session, src: *const u8, n: usize, dst: *u8, cap: usize): i64
+	if s == nil or src == nil then
+		return ERR_INVALID
+	end
+	if n < HEADER_SIZE + TAG_SIZE then
+		return ERR_INVALID
+	end
+	if n > MTU then
+		return ERR_TOO_LARGE
+	end
+	local padded: usize = n - HEADER_SIZE - TAG_SIZE
+	if (padded % PADDING) ~= 0 then
+		return ERR_INVALID
+	end
+	if padded ~= 0 and dst == nil then
+		return ERR_INVALID
+	end
+	if _rd32(src, 0) ~= MESSAGE_TYPE then
+		return ERR_TYPE
+	end
+	if _rd32(src, 4) ~= s.local_index then
+		return ERR_INDEX
+	end
+	local counter: u64 = _rd64(src, 8)
+	if counter == MAX_COUNTER then
+		return ERR_COUNTER
+	end
+	if cap < padded then
+		return ERR_CAPACITY
+	end
+	if not _replay_admissible(s, counter) then
+		return ERR_REPLAY
+	end
+	local nonce: [12]u8
+	_write_nonce(&nonce[0], counter)
+	local ap: cc.AeadParams
+	ap.key = (&s.rx[0]) as u64
+	ap.nonce = (&nonce[0]) as u64
+	ap.aad = src as u64
+	ap.aad_len = HEADER_SIZE as u64
+	ap.src = _cadd(src, HEADER_SIZE) as u64
+	ap.dst = dst as u64
+	ap.len = padded as u64
+	ap.tag = _cadd(src, HEADER_SIZE + padded) as u64
+	if not cc.open(&ap) then
+		return ERR_AUTH
+	end
+	_replay_commit(s, counter)
+	return padded as i64
+end
+
+end

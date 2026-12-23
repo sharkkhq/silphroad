@@ -1,0 +1,356 @@
+// tests/transport.hydro — Focused checks for link transport AEAD and replay protection.
+// run() returns 0 on success and a distinct positive code per failed check.
+// The v1..v3 wire fixtures are WireGuard type 4 packets produced independently from
+// RFC 8439 ChaCha20-Poly1305 with the framing documented in src/link/transport.hydro.
+
+module_version 0, 1, 0
+
+import "transport.asm" as transport
+
+region text
+
+function _zero(p: *u8, n: usize)
+	local i: usize = 0
+	while i < n do
+		p[i] = 0
+		i += 1
+	end
+end
+
+function _copy(dst: *u8, src: *const u8, n: usize)
+	local i: usize = 0
+	while i < n do
+		dst[i] = src[i]
+		i += 1
+	end
+end
+
+function _equal(a: *const u8, b: *const u8, n: usize): bool
+	local i: usize = 0
+	while i < n do
+		if a[i] ~= b[i] then
+			return false
+		end
+		i += 1
+	end
+	return true
+end
+
+function _is_zero(p: *const u8, n: usize): bool
+	local i: usize = 0
+	while i < n do
+		if p[i] ~= 0 then
+			return false
+		end
+		i += 1
+	end
+	return true
+end
+
+function _hex_nibble(c: u8): u32
+	if c >= 48 and c <= 57 then
+		return (c - 48) as u32
+	end
+	if c >= 97 and c <= 102 then
+		return ((c - 97) + 10) as u32
+	end
+	return 0
+end
+
+function _decode_hex(dst: *u8, text: *const u8, chars: usize)
+	local i: usize = 0
+	while i < chars / 2 do
+		local hi: u32 = _hex_nibble(text[i * 2])
+		local lo: u32 = _hex_nibble(text[i * 2 + 1])
+		dst[i] = ((hi << 4) | lo) as u8
+		i += 1
+	end
+end
+
+function _session(s: *transport.Session, tx_key: *const u8, rx_key: *const u8, local_index: u32, remote_index: u32)
+	_zero(s as *u8, sizeof(transport.Session))
+	_copy(&s.tx[0], tx_key, 32)
+	_copy(&s.rx[0], rx_key, 32)
+	s.local_index = local_index
+	s.remote_index = remote_index
+end
+
+// Two peers: a seals under k1 to b, b seals under k2 to a.
+function _pair(a: *transport.Session, b: *transport.Session, k1: *const u8, k2: *const u8)
+	_session(a, k1, k2, 1, 2)
+	_session(b, k2, k1, 2, 1)
+end
+
+function _fill(p: *u8, n: usize, mul: usize)
+	local i: usize = 0
+	while i < n do
+		p[i] = ((i * mul) & 0xFF) as u8
+		i += 1
+	end
+end
+
+export function run(): i64
+	// Keepalive under key 0x00..0x1f to receiver index 0x11223344 at counter 0 (32 bytes).
+	local v1_hex: *const u8 = "04000000443322110000000000000000e44c15f943b84fcff5e179748fcf18de"
+	// 100 bytes ((i * 7) & 0xff), key 0x20..0x3f, receiver index 0x11223344, counter 1 (144 bytes).
+	local v2_hex: *const u8 = "040000004433221101000000000000001244b8781f571fb8fb4504debecdfa0d68a81760ea7596084c3231ae9f7a9c532ea4c6a08bd3f77f11c2e9bedeb9ab86996445c149651947d1f7b187289f1065ed24fc3432b65160e30697e62259fe771f6361d3d497794c31ffdee431b891e7b42909d04df6835e04b50ba54969a1f1841e33a303f0d27795ad12f1d09e89e2"
+	// 15 bytes 0x0a..0x18, key 0x00..0x1f, receiver index 0x55667788, counter 5 (48 bytes).
+	local v3_hex: *const u8 = "0400000088776655050000000000000029039a074b2a572f99b92d5d33a228a32e3023c31590711a730da9a21d0e4d88"
+
+	local k1: [32]u8
+	local k2: [32]u8
+	local i: usize = 0
+	while i < 32 do
+		k1[i] = i as u8
+		k2[i] = (i + 0x20) as u8
+		i += 1
+	end
+
+	local plain: [1248]u8
+	local wire: [1280]u8
+	local out: [1248]u8
+	local expect: [144]u8
+	local a: transport.Session
+	local b: transport.Session
+	local rv: i64
+
+	// 1. Round trip with padding: 100 bytes -> 112 padded -> 144 bytes on the wire.
+	_pair(&a, &b, &k1[0], &k2[0])
+	_fill(&plain[0], 100, 7)
+	if transport.seal(&a, &plain[0], 100, &wire[0], 1280) ~= 144 then return 1 end
+	if wire[0] ~= 4 or wire[1] ~= 0 or wire[2] ~= 0 or wire[3] ~= 0 then return 2 end
+	if wire[4] ~= 2 or wire[5] ~= 0 or wire[6] ~= 0 or wire[7] ~= 0 then return 3 end
+	if wire[8] ~= 0 or wire[9] ~= 0 or wire[14] ~= 0 or wire[15] ~= 0 then return 4 end
+	if a.tx_counter ~= 1 then return 5 end
+	_zero(&out[0], 1248)
+	if transport.open(&b, &wire[0], 144, &out[0], 1248) ~= 112 then return 6 end
+	if not _equal(&out[0], &plain[0], 100) then return 7 end
+	if not _is_zero(&out[100], 12) then return 8 end
+	if b.rx_seen ~= 1 or b.rx_top ~= 0 then return 9 end
+	if transport.open(&b, &wire[0], 144, &out[0], 1248) ~= transport.ERR_REPLAY then return 10 end
+
+	// 2. Keepalive: empty payload is 32 bytes; the receiver may pass a nil destination.
+	if transport.seal(&b, 0 as *const u8, 0, &wire[0], 1280) ~= 32 then return 11 end
+	if wire[0] ~= 4 or wire[4] ~= 1 or wire[7] ~= 0 then return 12 end
+	if b.tx_counter ~= 1 then return 13 end
+	if transport.open(&a, &wire[0], 32, 0 as *u8, 0) ~= 0 then return 14 end
+	if a.rx_seen ~= 1 or a.rx_top ~= 0 then return 15 end
+
+	// 3. Independent WireGuard type 4 wire vectors.
+	local c: transport.Session
+	local d: transport.Session
+	_session(&c, &k1[0], &k1[0], 0, 0x11223344)
+	_zero(&wire[0], 1280)
+	if transport.seal(&c, 0 as *const u8, 0, &wire[0], 1280) ~= 32 then return 20 end
+	_decode_hex(&expect[0], v1_hex, 64)
+	if not _equal(&wire[0], &expect[0], 32) then return 21 end
+	_session(&d, &k1[0], &k2[0], 0x11223344, 0)
+	_session(&c, &k2[0], &k2[0], 0, 0x11223344)
+	c.tx_counter = 1
+	if transport.seal(&c, &plain[0], 100, &wire[0], 1280) ~= 144 then return 22 end
+	_decode_hex(&expect[0], v2_hex, 288)
+	if not _equal(&wire[0], &expect[0], 144) then return 23 end
+	if transport.open(&d, &wire[0], 144, &out[0], 1248) ~= 112 then return 24 end
+	if not _equal(&out[0], &plain[0], 100) then return 25 end
+	if not _is_zero(&out[100], 12) then return 26 end
+	if d.rx_top ~= 1 or d.rx_seen ~= 1 then return 27 end
+	local p15: [15]u8
+	i = 0
+	while i < 15 do
+		p15[i] = (i + 10) as u8
+		i += 1
+	end
+	_session(&c, &k1[0], &k1[0], 0, 0x55667788)
+	c.tx_counter = 5
+	if transport.seal(&c, &p15[0], 15, &wire[0], 1280) ~= 48 then return 28 end
+	_decode_hex(&expect[0], v3_hex, 96)
+	if not _equal(&wire[0], &expect[0], 48) then return 29 end
+	if c.tx_counter ~= 6 then return 30 end
+
+	// 4. MTU 1280: 1248 bytes of plaintext is the largest payload and fills the MTU.
+	_pair(&a, &b, &k1[0], &k2[0])
+	_fill(&plain[0], 1248, 13)
+	if transport.seal(&a, &plain[0], 1248, &wire[0], 1280) ~= 1280 then return 31 end
+	if b.tx_counter ~= 0 or a.tx_counter ~= 1 then return 32 end
+	if transport.open(&b, &wire[0], 1280, &out[0], 1248) ~= 1248 then return 33 end
+	if not _equal(&out[0], &plain[0], 1248) then return 34 end
+	if transport.open(&b, &wire[0], 1281, &out[0], 1248) ~= transport.ERR_TOO_LARGE then return 35 end
+	if transport.seal(&a, &plain[0], 1249, &wire[0], 1280) ~= transport.ERR_TOO_LARGE then return 36 end
+	if a.tx_counter ~= 1 then return 37 end
+
+	// 5. Capacity is exact: one byte short is an error and consumes no counter.
+	if transport.seal(&a, &plain[0], 16, &wire[0], 47) ~= transport.ERR_CAPACITY then return 38 end
+	if a.tx_counter ~= 1 then return 39 end
+	if transport.seal(&a, &plain[0], 16, &wire[0], 48) ~= 48 then return 40 end
+	if transport.open(&b, &wire[0], 48, &out[0], 15) ~= transport.ERR_CAPACITY then return 41 end
+	if transport.open(&b, &wire[0], 48, &out[0], 16) ~= 16 then return 42 end
+	if not _equal(&out[0], &plain[0], 16) then return 43 end
+
+	// 6. Padding boundaries.
+	if transport.seal(&a, &plain[0], 1, &wire[0], 1280) ~= 48 then return 44 end
+	if transport.seal(&a, &plain[0], 15, &wire[0], 1280) ~= 48 then return 45 end
+	if transport.seal(&a, &plain[0], 16, &wire[0], 1280) ~= 48 then return 46 end
+	if transport.seal(&a, &plain[0], 17, &wire[0], 1280) ~= 64 then return 47 end
+	if transport.seal(&a, &plain[0], 32, &wire[0], 1280) ~= 64 then return 48 end
+
+	// 7. Malformed frames and tampering are rejected without touching replay state.
+	_pair(&a, &b, &k1[0], &k2[0])
+	_fill(&plain[0], 64, 29)
+	if transport.seal(&a, &plain[0], 64, &wire[0], 1280) ~= 96 then return 50 end
+	if transport.open(&b, &wire[0], 31, &out[0], 1248) ~= transport.ERR_INVALID then return 51 end
+	if transport.open(&b, &wire[0], 95, &out[0], 1248) ~= transport.ERR_INVALID then return 52 end
+	if transport.open(&b, &wire[0], 33, &out[0], 1248) ~= transport.ERR_INVALID then return 53 end
+	if transport.open(&b, &wire[0], 96, 0 as *u8, 1248) ~= transport.ERR_INVALID then return 54 end
+	wire[0] = 5
+	if transport.open(&b, &wire[0], 96, &out[0], 1248) ~= transport.ERR_TYPE then return 55 end
+	wire[0] = 4
+	wire[1] = 1
+	if transport.open(&b, &wire[0], 96, &out[0], 1248) ~= transport.ERR_TYPE then return 56 end
+	wire[1] = 0
+	wire[4] = 9
+	if transport.open(&b, &wire[0], 96, &out[0], 1248) ~= transport.ERR_INDEX then return 57 end
+	wire[4] = 2
+	i = 8
+	while i < 16 do
+		wire[i] = 0xFF
+		i += 1
+	end
+	if transport.open(&b, &wire[0], 96, &out[0], 1248) ~= transport.ERR_COUNTER then return 58 end
+	i = 8
+	while i < 16 do
+		wire[i] = 0
+		i += 1
+	end
+	_zero(&out[0], 64)
+	wire[95] = wire[95] ^ 1
+	if transport.open(&b, &wire[0], 96, &out[0], 1248) ~= transport.ERR_AUTH then return 59 end
+	wire[95] = wire[95] ^ 1
+	if not _is_zero(&out[0], 64) then return 60 end
+	wire[16] = wire[16] ^ 0x80
+	if transport.open(&b, &wire[0], 96, &out[0], 1248) ~= transport.ERR_AUTH then return 61 end
+	wire[16] = wire[16] ^ 0x80
+	wire[8] = wire[8] ^ 1
+	if transport.open(&b, &wire[0], 96, &out[0], 1248) ~= transport.ERR_AUTH then return 62 end
+	wire[8] = wire[8] ^ 1
+	if b.rx_seen ~= 0 then return 63 end
+	local wrong: transport.Session
+	_session(&wrong, &k1[0], &k2[0], 2, 1)
+	if transport.open(&wrong, &wire[0], 96, &out[0], 1248) ~= transport.ERR_AUTH then return 64 end
+	if wrong.rx_seen ~= 0 then return 65 end
+	if transport.open(&b, &wire[0], 96, &out[0], 1248) ~= 64 then return 66 end
+	if not _equal(&out[0], &plain[0], 64) then return 67 end
+	if b.rx_seen ~= 1 or b.rx_top ~= 0 then return 68 end
+
+	// 8. Replay: exact duplicates rejected, out-of-order packets inside the window accepted.
+	_pair(&a, &b, &k1[0], &k2[0])
+	local q0: [64]u8
+	local q1: [64]u8
+	local q2: [64]u8
+	local q3: [64]u8
+	if transport.seal(&a, &plain[0], 32, &q0[0], 64) ~= 64 then return 70 end
+	if transport.seal(&a, &plain[0], 32, &q1[0], 64) ~= 64 then return 71 end
+	if transport.seal(&a, &plain[0], 32, &q2[0], 64) ~= 64 then return 72 end
+	if transport.seal(&a, &plain[0], 32, &q3[0], 64) ~= 64 then return 73 end
+	if transport.open(&b, &q2[0], 64, &out[0], 1248) ~= 32 then return 74 end
+	if transport.open(&b, &q0[0], 64, &out[0], 1248) ~= 32 then return 75 end
+	if transport.open(&b, &q1[0], 64, &out[0], 1248) ~= 32 then return 76 end
+	if transport.open(&b, &q1[0], 64, &out[0], 1248) ~= transport.ERR_REPLAY then return 77 end
+	if transport.open(&b, &q2[0], 64, &out[0], 1248) ~= transport.ERR_REPLAY then return 78 end
+	if transport.open(&b, &q0[0], 64, &out[0], 1248) ~= transport.ERR_REPLAY then return 79 end
+	if transport.open(&b, &q3[0], 64, &out[0], 1248) ~= 32 then return 80 end
+	if b.rx_top ~= 3 then return 81 end
+
+	// 9. Sliding window boundary: top 1029 keeps distance 1023 and drops distance 1024.
+	_pair(&a, &b, &k1[0], &k2[0])
+	local w0: [32]u8
+	local w5: [32]u8
+	local w6: [32]u8
+	local w10: [32]u8
+	local w1029: [32]u8
+	i = 0
+	while i < 1030 do
+		if transport.seal(&a, 0 as *const u8, 0, &wire[0], 1280) ~= 32 then return 90 end
+		if i == 0 then _copy(&w0[0], &wire[0], 32) end
+		if i == 5 then _copy(&w5[0], &wire[0], 32) end
+		if i == 6 then _copy(&w6[0], &wire[0], 32) end
+		if i == 10 then _copy(&w10[0], &wire[0], 32) end
+		if i == 1029 then _copy(&w1029[0], &wire[0], 32) end
+		i += 1
+	end
+	if a.tx_counter ~= 1030 then return 91 end
+	if transport.open(&b, &w1029[0], 32, 0 as *u8, 0) ~= 0 then return 92 end
+	if b.rx_top ~= 1029 then return 93 end
+	if transport.open(&b, &w0[0], 32, 0 as *u8, 0) ~= transport.ERR_REPLAY then return 94 end
+	if transport.open(&b, &w5[0], 32, 0 as *u8, 0) ~= transport.ERR_REPLAY then return 95 end
+	if transport.open(&b, &w6[0], 32, 0 as *u8, 0) ~= 0 then return 96 end
+	if transport.open(&b, &w10[0], 32, 0 as *u8, 0) ~= 0 then return 97 end
+	if transport.open(&b, &w10[0], 32, 0 as *u8, 0) ~= transport.ERR_REPLAY then return 98 end
+	if transport.open(&b, &w1029[0], 32, 0 as *u8, 0) ~= transport.ERR_REPLAY then return 99 end
+	if transport.open(&b, &w6[0], 32, 0 as *u8, 0) ~= transport.ERR_REPLAY then return 100 end
+	if b.rx_top ~= 1029 then return 101 end
+
+	// 10. A jump far beyond the window resets it and keeps only the newest counter.
+	_pair(&a, &b, &k1[0], &k2[0])
+	if transport.seal(&a, 0 as *const u8, 0, &q0[0], 64) ~= 32 then return 110 end
+	if transport.open(&b, &q0[0], 32, 0 as *u8, 0) ~= 0 then return 111 end
+	if b.rx_top ~= 0 or b.rx_seen ~= 1 then return 112 end
+	a.tx_counter = 5000
+	if transport.seal(&a, 0 as *const u8, 0, &wire[0], 1280) ~= 32 then return 113 end
+	if transport.open(&b, &wire[0], 32, 0 as *u8, 0) ~= 0 then return 114 end
+	if b.rx_top ~= 5000 then return 115 end
+	if transport.open(&b, &q0[0], 32, 0 as *u8, 0) ~= transport.ERR_REPLAY then return 116 end
+	if transport.open(&b, &wire[0], 32, 0 as *u8, 0) ~= transport.ERR_REPLAY then return 117 end
+
+	// 11. Window shifts across word boundaries preserve marked counters bit for bit.
+	_pair(&a, &b, &k1[0], &k2[0])
+	local m0: [32]u8
+	local m5: [32]u8
+	local m6: [32]u8
+	local m64: [32]u8
+	local m127: [32]u8
+	local m130: [32]u8
+	local m1000: [32]u8
+	if transport.seal(&a, 0 as *const u8, 0, &m0[0], 64) ~= 32 then return 130 end
+	a.tx_counter = 5
+	if transport.seal(&a, 0 as *const u8, 0, &m5[0], 64) ~= 32 then return 131 end
+	a.tx_counter = 6
+	if transport.seal(&a, 0 as *const u8, 0, &m6[0], 64) ~= 32 then return 132 end
+	a.tx_counter = 1026
+	if transport.seal(&a, 0 as *const u8, 0, &wire[0], 1280) ~= 32 then return 133 end
+	if transport.open(&b, &m5[0], 32, 0 as *u8, 0) ~= 0 then return 134 end
+	if transport.open(&b, &wire[0], 32, 0 as *u8, 0) ~= 0 then return 135 end
+	if b.rx_top ~= 1026 then return 136 end
+	if transport.open(&b, &m5[0], 32, 0 as *u8, 0) ~= transport.ERR_REPLAY then return 137 end
+	if transport.open(&b, &m0[0], 32, 0 as *u8, 0) ~= transport.ERR_REPLAY then return 138 end
+	if transport.open(&b, &m6[0], 32, 0 as *u8, 0) ~= 0 then return 139 end
+	_pair(&a, &b, &k1[0], &k2[0])
+	if transport.seal(&a, &plain[0], 0, &m64[0], 64) ~= 32 then return 140 end
+	a.tx_counter = 64
+	if transport.seal(&a, 0 as *const u8, 0, &m64[0], 64) ~= 32 then return 141 end
+	a.tx_counter = 127
+	if transport.seal(&a, 0 as *const u8, 0, &m127[0], 64) ~= 32 then return 142 end
+	a.tx_counter = 130
+	if transport.seal(&a, 0 as *const u8, 0, &m130[0], 64) ~= 32 then return 143 end
+	a.tx_counter = 1000
+	if transport.seal(&a, 0 as *const u8, 0, &m1000[0], 64) ~= 32 then return 144 end
+	if transport.open(&b, &m1000[0], 32, 0 as *u8, 0) ~= 0 then return 145 end
+	if transport.open(&b, &m130[0], 32, 0 as *u8, 0) ~= 0 then return 146 end
+	if transport.open(&b, &m127[0], 32, 0 as *u8, 0) ~= 0 then return 147 end
+	if transport.open(&b, &m64[0], 32, 0 as *u8, 0) ~= 0 then return 148 end
+	if transport.open(&b, &m64[0], 32, 0 as *u8, 0) ~= transport.ERR_REPLAY then return 149 end
+
+	// 12. Exhausted counters are refused and nil arguments are rejected.
+	local done: transport.Session
+	_session(&done, &k1[0], &k2[0], 1, 2)
+	done.tx_counter = 0xFFFFFFFFFFFFFFFF
+	if transport.seal(&done, 0 as *const u8, 0, &wire[0], 1280) ~= transport.ERR_COUNTER then return 120 end
+	if done.tx_counter ~= 0xFFFFFFFFFFFFFFFF then return 121 end
+	if transport.seal(0 as *transport.Session, 0 as *const u8, 0, &wire[0], 1280) ~= transport.ERR_INVALID then return 122 end
+	if transport.seal(&a, 0 as *const u8, 8, &wire[0], 1280) ~= transport.ERR_INVALID then return 123 end
+	if transport.seal(&a, &plain[0], 8, 0 as *u8, 1280) ~= transport.ERR_INVALID then return 124 end
+	if transport.open(0 as *transport.Session, &wire[0], 32, 0 as *u8, 0) ~= transport.ERR_INVALID then return 125 end
+	if transport.open(&b, 0 as *const u8, 32, 0 as *u8, 0) ~= transport.ERR_INVALID then return 126 end
+	return 0
+end
+
+end
