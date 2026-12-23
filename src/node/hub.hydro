@@ -1,0 +1,352 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/os/poll.asm" as poll
+import "std/os/time.asm" as clock
+import "std/net/udp.asm" as udp
+import "std/crypto/x25519.asm" as x25519
+import "cli.asm" as cli
+import "map.asm" as maps
+import "state.asm" as state
+import "store.asm" as store
+import "peer.asm" as peer
+import "transport.asm" as transport
+
+const PREFIX_TAG: u8 = 250
+const PREFIX_SIZE: usize = 2
+const MSG_MAP: u8 = 1
+const MSG_RELAY: u8 = 2
+const MAP_REQ_SIZE: usize = 16
+const MAP_TTL: u64 = 30
+const INNER_MTU: usize = 1280
+const RELAY_MAX: usize = ((2 + INNER_MTU + transport.PADDING - 1) / transport.PADDING) * transport.PADDING
+const WIRE_MAX: usize = PREFIX_SIZE + transport.MTU
+const KEEPALIVE_MS: u64 = 25000
+const POLL_TIMEOUT_MS: i32 = 250
+const DRAIN_BUDGET: usize = 64
+
+struct Client
+	link: peer.Peer
+	endpoint: udp.UdpAddr
+	pending_endpoint: udp.UdpAddr
+	active: bool
+	connected: bool
+	has_pending: bool
+end
+
+struct Hub
+	private_key: [32]u8
+	socket: udp.UdpSocket
+	checked: u64
+	state: state.State
+	scratch: state.State
+	clients: [state.SLOTS]Client
+	rx: [WIRE_MAX + 1]u8
+	plain: [transport.MAX_PAYLOAD]u8
+	tx: [transport.MTU]u8
+end
+
+region text
+
+function _rd32(p: *const u8, off: usize): u32
+	local v: u32 = p[off] as u32
+	v |= (p[off + 1] as u32) << 8
+	v |= (p[off + 2] as u32) << 16
+	v |= (p[off + 3] as u32) << 24
+	return v
+end
+
+function _is_zero_key(key: *const u8): bool
+	local acc: u8 = 0
+	local i: usize = 0
+	while i < 32 do
+		acc |= key[i]
+		i += 1
+	end
+	return acc == 0
+end
+
+function _reset_client(c: *Client)
+	mem.secure_zero(c as *u8, sizeof(Client))
+end
+
+function _is_connected(c: *const Client, now: u64): bool
+	return c.active and c.connected and c.link.expires ~= 0 and now < c.link.expires
+end
+
+function _send_raw(hub: *const Hub, dst: *const udp.UdpAddr, buf: *const u8, n: i64): bool
+	if n <= 0 then return false end
+	return udp.send_to(&hub.socket, dst, buf, n as usize) == (n as isize)
+end
+
+function _sync_slots(hub: *Hub)
+	local i: usize = 0
+	while i < state.SLOTS do
+		local slot = &hub.state.slots[i]
+		local c = &hub.clients[i]
+		if slot.enrolled and slot.approved and not _is_zero_key(&slot.public_key[0]) then
+			if not c.active or not mem.ct_eq(&c.link.public_peer[0], &slot.public_key[0], 32) then
+				_reset_client(c)
+				c.active = true
+				c.link.dial = false
+				mem.copy(&c.link.private_key[0], &hub.private_key[0], 32)
+				mem.copy(&c.link.public_peer[0], &slot.public_key[0], 32)
+			end
+		elseif c.active then
+			_reset_client(c)
+		end
+		i += 1
+	end
+end
+
+// Reload road.db at most once per realtime second and fail closed on any error or rollback.
+function _reload(hub: *Hub): bool
+	local now = clock.clock_realtime_ns() / 1000000000
+	if now == 0 or now < hub.checked then return false end
+	if now == hub.checked then return true end
+	mem.zero(&hub.scratch as *u8, sizeof(state.State))
+	defer mem.secure_zero(&hub.scratch as *u8, sizeof(state.State))
+	if not store.load(&hub.scratch, false) then return false end
+	if hub.scratch.road_id ~= hub.state.road_id or hub.scratch.version < hub.state.version then return false end
+	mem.copy(&hub.state as *u8, &hub.scratch as *const u8, sizeof(state.State))
+	hub.checked = now
+	_sync_slots(hub)
+	return true
+end
+
+function _tick_all(hub: *Hub, now: u64)
+	local i: usize = 0
+	while i < state.SLOTS do
+		local c = &hub.clients[i]
+		if c.active then
+			local n = peer.tick(&c.link, now, &hub.tx[0])
+			if c.link.expires == 0 and c.connected then
+				c.connected = false
+				mem.zero(&c.endpoint as *u8, sizeof(udp.UdpAddr))
+			end
+			if c.link.pending_until == 0 and c.has_pending then
+				c.has_pending = false
+				mem.zero(&c.pending_endpoint as *u8, sizeof(udp.UdpAddr))
+			end
+			if n > 0 and c.connected then
+				_send_raw(hub, &c.endpoint, &hub.tx[0], n)
+			end
+		end
+		i += 1
+	end
+end
+
+function _unbind_endpoint(hub: *Hub, ep: *const udp.UdpAddr, keep: usize)
+	local i: usize = 0
+	while i < state.SLOTS do
+		if i ~= keep then
+			local c = &hub.clients[i]
+			if c.connected and udp.addr_eq(&c.endpoint, ep) then
+				c.connected = false
+				mem.zero(&c.endpoint as *u8, sizeof(udp.UdpAddr))
+				mem.secure_zero(&c.link.current as *u8, sizeof(transport.Session))
+				c.link.expires = 0
+			end
+		end
+		i += 1
+	end
+end
+
+function _find_pending(hub: *const Hub, now: u64, origin: *const udp.UdpAddr, recv_idx: u32, hint: usize): usize
+	if hint < state.SLOTS then
+		local hc = &hub.clients[hint]
+		if hc.active and hc.has_pending and now < hc.link.pending_until and
+			hc.link.pending.local_index == recv_idx and udp.addr_eq(&hc.pending_endpoint, origin) then
+			return hint
+		end
+	end
+	local i: usize = 0
+	while i < state.SLOTS do
+		local c = &hub.clients[i]
+		if c.active and c.has_pending and now < c.link.pending_until and
+			c.link.pending.local_index == recv_idx and udp.addr_eq(&c.pending_endpoint, origin) then
+			return i
+		end
+		i += 1
+	end
+	return state.SLOTS
+end
+
+function _find_connected(hub: *const Hub, now: u64, origin: *const udp.UdpAddr): usize
+	local i: usize = 0
+	while i < state.SLOTS do
+		local c = &hub.clients[i]
+		if _is_connected(c, now) and udp.addr_eq(&c.endpoint, origin) then
+			return i
+		end
+		i += 1
+	end
+	return state.SLOTS
+end
+
+function _handle_map_request(hub: *Hub, now: u64, source: usize)
+	local target = hub.plain[1] as usize
+	local m: maps.Map
+	mem.zero(&m as *u8, sizeof(maps.Map))
+	local now_sec = clock.clock_realtime_ns() / 1000000000
+	if now_sec > 0 and now_sec >= hub.checked and now_sec + MAP_TTL > now_sec and target < state.SLOTS then
+		if state.issue_pair(&hub.state, source, target, now_sec + MAP_TTL, &m) == state.OK then
+			if _is_connected(&hub.clients[target], now) then
+				mem.copy(&m.endpoint as *u8, &hub.clients[target].endpoint as *const u8, sizeof(udp.UdpAddr))
+			end
+		else
+			mem.zero(&m as *u8, sizeof(maps.Map))
+		end
+	end
+	local resp: [MAP_REQ_SIZE + sizeof(maps.Map)]u8
+	mem.copy(&resp[0], &hub.plain[0], MAP_REQ_SIZE)
+	mem.copy(&resp[MAP_REQ_SIZE], &m as *const u8, sizeof(maps.Map))
+	local c = &hub.clients[source]
+	local sealed = transport.seal(&c.link.current, &resp[0], MAP_REQ_SIZE + sizeof(maps.Map), &hub.tx[0], transport.MTU)
+	if _send_raw(hub, &c.endpoint, &hub.tx[0], sealed) then
+		c.link.keepalive = now + KEEPALIVE_MS
+	end
+end
+
+function _handle_relay(hub: *Hub, now: u64, source: usize, plain_len: usize)
+	if plain_len <= 2 or plain_len > RELAY_MAX or plain_len > transport.MAX_PAYLOAD then return end
+	local target = hub.plain[1] as usize
+	if target >= state.SLOTS or target == source then return end
+	if not _is_connected(&hub.clients[target], now) then return end
+	local tmp: maps.Map
+	if state.issue_pair(&hub.state, source, target, 1, &tmp) ~= state.OK then return end
+	if state.issue_pair(&hub.state, target, source, 1, &tmp) ~= state.OK then return end
+	hub.plain[0] = MSG_RELAY
+	hub.plain[1] = source as u8
+	local dst = &hub.clients[target]
+	local sealed = transport.seal(&dst.link.current, &hub.plain[0], plain_len, &hub.tx[0], transport.MTU)
+	if _send_raw(hub, &dst.endpoint, &hub.tx[0], sealed) then
+		dst.link.keepalive = now + KEEPALIVE_MS
+	end
+end
+
+function _handle_control(hub: *Hub, now: u64, source: usize, plain_len: usize)
+	if plain_len == 0 then return end
+	if hub.plain[0] == MSG_MAP then
+		if plain_len == MAP_REQ_SIZE then
+			_handle_map_request(hub, now, source)
+		end
+	elseif hub.plain[0] == MSG_RELAY then
+		_handle_relay(hub, now, source, plain_len)
+	end
+end
+
+function _handle_handshake(hub: *Hub, now: u64, slot: usize, wire_len: usize, origin: *const udp.UdpAddr)
+	local c = &hub.clients[slot]
+	if not c.active then return end
+	local n = peer.negotiate(&c.link, now, &hub.rx[PREFIX_SIZE], wire_len, &hub.tx[0])
+	if n > 0 then
+		mem.copy(&c.pending_endpoint as *u8, origin as *const u8, sizeof(udp.UdpAddr))
+		c.has_pending = true
+		_send_raw(hub, origin, &hub.tx[0], n)
+	elseif c.link.pending_until == 0 and c.has_pending then
+		c.has_pending = false
+		mem.zero(&c.pending_endpoint as *u8, sizeof(udp.UdpAddr))
+	end
+end
+
+function _handle_transport(hub: *Hub, now: u64, slot_hint: usize, wire_len: usize, origin: *const udp.UdpAddr)
+	if wire_len < transport.HEADER_SIZE + transport.TAG_SIZE then return end
+	local wire = &hub.rx[PREFIX_SIZE]
+	if _rd32(wire, 0) ~= transport.MESSAGE_TYPE then return end
+	local recv_idx = _rd32(wire, 4)
+	// Bind authenticated endpoint only when fresh transport proves the pending handshake keys.
+	local pslot = _find_pending(hub, now, origin, recv_idx, slot_hint)
+	if pslot < state.SLOTS then
+		local c = &hub.clients[pslot]
+		local len = peer.receive(&c.link, now, wire, wire_len, &hub.plain[0])
+		if len < 0 then return end
+		_unbind_endpoint(hub, origin, pslot)
+		mem.copy(&c.endpoint as *u8, origin as *const u8, sizeof(udp.UdpAddr))
+		c.connected = true
+		c.has_pending = false
+		mem.zero(&c.pending_endpoint as *u8, sizeof(udp.UdpAddr))
+		if len > 0 then
+			_handle_control(hub, now, pslot, len as usize)
+		end
+		return
+	end
+	local slot = _find_connected(hub, now, origin)
+	if slot >= state.SLOTS then return end
+	local c = &hub.clients[slot]
+	if recv_idx ~= c.link.current.local_index then return end
+	local len = peer.receive(&c.link, now, wire, wire_len, &hub.plain[0])
+	if len <= 0 then return end
+	_handle_control(hub, now, slot, len as usize)
+end
+
+function _handle_datagram(hub: *Hub, now: u64, n: usize, origin: *const udp.UdpAddr)
+	if n <= PREFIX_SIZE or n > WIRE_MAX then return end
+	if hub.rx[0] ~= PREFIX_TAG then return end
+	local slot = hub.rx[1] as usize
+	if slot >= state.SLOTS then return end
+	local wire_len = n - PREFIX_SIZE
+	if hub.rx[PREFIX_SIZE] ~= 4 then
+		_handle_handshake(hub, now, slot, wire_len, origin)
+	else
+		_handle_transport(hub, now, slot, wire_len, origin)
+	end
+end
+
+function _drain_socket(hub: *Hub, now: u64)
+	local origin: udp.UdpAddr
+	local count: usize = 0
+	while count < DRAIN_BUDGET do
+		local n = udp.recv_from(&hub.socket, &hub.rx[0], WIRE_MAX + 1, &origin)
+		if n == (udp.ERR_AGAIN as isize) then break end
+		if n > 0 then
+			_handle_datagram(hub, now, n as usize, &origin)
+		end
+		count += 1
+	end
+end
+
+export function run(bind_text: *const u8): i64
+	if bind_text == nil then return cli.fail("invalid UDP bind address\n") end
+	local bind: udp.UdpAddr
+	if not udp.addr_parse(bind_text, strings.len(bind_text), &bind) or bind.port == 0 then
+		return cli.fail("invalid UDP bind address\n")
+	end
+	local hub: Hub
+	mem.zero(&hub as *u8, sizeof(Hub))
+	defer mem.secure_zero(&hub as *u8, sizeof(Hub))
+	local hub_pub: [32]u8
+	if not cli.read_key(&hub.private_key[0]) or not x25519.pubkey(&hub_pub[0], &hub.private_key[0]) then
+		return cli.fail("invalid hub private key on stdin\n")
+	end
+	local now_rt = clock.clock_realtime_ns() / 1000000000
+	if now_rt == 0 then return cli.fail("invalid system clock\n") end
+	if not store.load(&hub.state, false) then return cli.fail("cannot load road.db\n") end
+	hub.checked = now_rt
+	_sync_slots(&hub)
+	if udp.bind_addr(&hub.socket, &bind) < 0 then return cli.fail("UDP bind failed\n") end
+	defer udp.close(&hub.socket)
+	if udp.set_nonblock(&hub.socket, true) < 0 then return cli.fail("cannot set nonblocking UDP\n") end
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then return cli.fail("cannot open poller\n") end
+	defer poll.close(&loop)
+	if poll.add(&loop, hub.socket.fd as i64, poll.POLL_READ, 1) < 0 then return cli.fail("cannot watch UDP\n") end
+	local events: [1]poll.PollEvent
+	while true do
+		if not _reload(&hub) then return cli.fail("road.db missing, corrupt or rolled back\n") end
+		local now = clock.clock_monotonic_ns() / 1000000
+		_tick_all(&hub, now)
+		local count = poll.wait(&loop, &events[0], 1, POLL_TIMEOUT_MS)
+		if count == -4 then count = 0 end // EINTR
+		if count < 0 then return cli.fail("poll failed\n") end
+		if not _reload(&hub) then return cli.fail("road.db missing, corrupt or rolled back\n") end
+		now = clock.clock_monotonic_ns() / 1000000
+		if count > 0 and events[0].user_data == 1 then
+			_drain_socket(&hub, now)
+		end
+	end
+	return 0
+end
+
+end
