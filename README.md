@@ -2,7 +2,7 @@
 
 A self-hosted private mesh in Sapphire and Hydro. A **Road** is one private network. **Link** is the peer transport, usable without a Road or an account.
 
-**Status: experimental Linux x86-64 two-node tunnel with a local Road CLI.** Two nodes can carry IPv4 traffic between fixed addresses with WireGuard handshakes and encrypted UDP. A trusted Road directory can enroll, approve, grant, revoke and issue expiring maps for exactly two members, and a node can run from a map with `managed`. Tested against the Linux WireGuard driver in both roles. No relay, roaming, DNS or Tailscale control-plane compatibility yet. Not audited for production use.
+**Status: experimental Linux x86-64 IPv4 mesh.** A self-hosted hub handles remote enrollment, expiring peer maps, UDP hole punching and relay fallback. Each node uses one TUN and one UDP socket. Static two-host tunnels also interoperate with Linux WireGuard. The mesh protocol is specific to Silphroad, not Tailscale or DERP. Not audited for production use.
 
 ## Build
 
@@ -13,13 +13,67 @@ make road    # Road policy, maps and local storage
 make link    # DERP, transport and peer modules
 make node    # build/silphroad
 make test    # offline suite, no privileges needed
+make mesh-integration                       # hub, three nodes, NAT, relay, expiry and recovery
+make windows-test                           # Windows x64 Link tests; see tests/windows/README.md
 make integration                            # two static SilphRoad nodes
 MANAGED=1 make integration                  # renewal, expiry, rollback and withdrawal
 KERNEL_PEER=1 make integration              # Linux WireGuard responder
 KERNEL_PEER=1 KERNEL_DIAL=1 make integration # Linux WireGuard initiator
 ```
 
-Integration uses isolated user, mount and network namespaces, `/dev/net/tun`, `ip` and `ping`. Kernel peer runs also need `wg` and kernel WireGuard support. The executable needs no Go or C runtime.
+Integration uses isolated user, mount and network namespaces, `/dev/net/tun`, `ip` and `ping`. Mesh tests also need `nft`, `ss`, bridge and NAT support. Kernel peer runs need `wg` and kernel WireGuard support. The executable needs no Go or C runtime.
+
+## Run a managed mesh
+
+Use the same build everywhere. Choose an unused `10.10.0.0/24` on all hosts, synchronize clocks and allow inbound UDP to the hub. Use a **separate hub key per Road**, never a member key. In a new private directory on the coordinator:
+
+```sh
+umask 077
+bin=/absolute/path/to/build/silphroad
+road() { "$bin" road "$@"; }
+road init 42
+"$bin" genkey > hub.key
+"$bin" pubkey < hub.key
+for slot in 0 1 2; do road invite "$slot" > "invite.$slot"; done
+"$bin" hub 0.0.0.0:51800 < hub.key
+```
+
+Give each node its own invitation file over a confidential channel. Verify the hub public key independently. Set `HUB` to the reachable numeric IPv4 address and port (e.g. `192.0.2.1:51800`), `HUB_PUB` to the verified public key, `SLOT` to 0, 1 or 2, and `bin` to the local executable path. In each node's private directory:
+
+```sh
+umask 077
+"$bin" genkey > node.key
+"$bin" pubkey < node.key
+"$bin" join 0.0.0.0:0 "$HUB" "$HUB_PUB" 42 "$SLOT" "invite.$SLOT" < node.key
+```
+
+`join` sends the node public key in clear and the single-use invitation only inside a pinned encrypted session. A successful join does **not** approve the member. If the reply is lost after commit, check the enrolled key with `road approve` before retrying. In another shell on the coordinator, in the same Road directory, define `bin` and `road` as above, verify the three public keys and run:
+
+```sh
+road approve 0 "$A_PUBLIC"
+road approve 1 "$B_PUBLIC"
+road approve 2 "$C_PUBLIC"
+for a in 0 1 2; do
+    for b in 0 1 2; do
+        if [ "$a" != "$b" ]; then road grant "$a" "$b"; fi
+    done
+done
+road version
+```
+
+Distribute that version as `VERSION`. Start one foreground node on each host, listing the other slots explicitly (example for slot 0; use `1 0 2` or `2 0 1` on the others):
+
+```sh
+sudo "$bin" mesh sr0 0.0.0.0:51820 "$HUB" "$HUB_PUB" 42 "$VERSION" 0 1 2 < node.key
+# In another terminal on slot 0; change the last octet to SLOT + 1 elsewhere.
+sudo ip addr add 10.10.0.1/24 dev sr0
+sudo ip link set sr0 up
+ping 10.10.0.2
+```
+
+Apply local firewall rules before bringing the interface up. The peer list is a local allowlist, not authorization. Both nodes need approval and reciprocal grants. `road revoke 0 1` and `road revoke 1 0` withdraw the pair without stopping other routes. The hub reloads `road.db` every second. Nodes request maps every five seconds, drop denied routes and enforce 30-second leases even during a hub outage. Retain the highest trusted `VERSION` across restarts; runtime version tracking is in memory only.
+
+The hub observes the source of authenticated confirmations on the same UDP socket used for peer traffic. It forwards separately encrypted peer messages while both endpoints probe each other. A full-size authenticated round trip selects the direct path; six seconds without confirmation returns traffic to the relay. Mesh MTU is 1200 to fit both layers. The hub can see peer identities and traffic metadata and is trusted to authorize keys, but does not receive the inner session keys. **UDP to the hub is required**, even if direct UDP is blocked. This is not a TCP/TLS relay.
 
 ## Connect two hosts
 
@@ -56,7 +110,7 @@ Stop with Ctrl-C. Closing the nonpersistent TUN removes the interface and route.
 
 ## Road CLI
 
-Run `road` commands in a private directory per Road; `road.db` is created there and must stay there. Slot `0` listens, slot `1` dials. Invitations and private keys are secrets: use `umask 077` and exchange only public keys and invitation tokens over trusted channels.
+Run `road` commands in a private directory per Road; `road.db` is created there and must stay there. Slots `0` through `253` map to `10.10.0.1` through `10.10.0.254`; the higher slot dials. Existing two-slot databases are upgraded on the next mutation. Back up `road.db` before upgrading; older builds cannot read the new format. Invitations and private keys are secrets: use `umask 077` and exchange only public keys and invitation tokens over trusted channels.
 
 ```sh
 # On the coordinator, set A_PUBLIC and B_PUBLIC to the verified public keys.
@@ -76,7 +130,7 @@ road map 1 300 > map1.bin
 road version
 ```
 
-Commands: `road init ID` creates the Road and is rejected if `road.db` exists; `road version` prints the state version; `road invite SLOT` rotates an unused invitation; `road enroll SLOT PUBKEY ENDPOINT < INVITE` consumes the invitation and stores the key and UDP endpoint; `road approve SLOT PUBKEY` approves an enrolled slot only if `PUBKEY` matches the enrolled key; `road grant SLOT` and `road revoke SLOT` add or remove directed visibility for the peer slot (`1 - SLOT`), and both reject repeated/absent operations; `road map SLOT TTL_SECONDS` writes a binary map record to stdout and exits nonzero if approval or grant is missing. Each successful mutation advances the version; `map` does not.
+Commands: `road init ID` creates the Road and is rejected if `road.db` exists; `road version` prints the state version; `road invite SLOT` rotates an unused invitation; `road enroll SLOT PUBKEY ENDPOINT < INVITE` consumes the invitation and stores the key and UDP endpoint; `road approve SLOT PUBKEY` approves an enrolled slot only if `PUBKEY` matches the enrolled key; `road grant SLOT [PEER]` and `road revoke SLOT [PEER]` add or remove directed visibility and reject repeated/absent operations. Only slots 0 and 1 default to each other when `PEER` is omitted. `road map SLOT TTL_SECONDS [PEER]` writes a binary map record to stdout and exits nonzero if approval or grant is missing. Each successful mutation advances the version; `map` does not.
 
 Deliver each map and the version printed above to its host over a trusted channel. Set `VERSION` to that value on each host. Keep the highest accepted version across restarts; the node tracks it only in memory. Use these commands **instead of** `dial` and `listen`, then configure the interfaces with the same `ip` commands as above.
 
@@ -110,12 +164,12 @@ Exit codes on failure are distinct nonzero values: `1` invalid arguments, `2` bi
 
 ## Limitations
 
-- Two members only (slot 0 listen, slot 1 dial); no relay, STUN-driven roaming, NAT traversal, DNS, multi-peer Roads or service-level grants yet.
-- Road state is a trusted local file, not an authenticated coordinator. `road.db` is not encrypted and is protected only by directory permissions; maps are unsigned local records accepted because `managed` trusts the path passed to it.
+- `mesh` requires an explicit peer list, a reachable IPv4 UDP hub and synchronized clocks. No DNS, service-level grants, TCP fallback or Tailscale control-plane compatibility.
+- `road.db` is not encrypted and relies on directory permissions. Local `managed` maps remain unsigned trusted files; `mesh` authenticates the hub instead.
 - `managed` creates a TUN interface with `CAP_NET_ADMIN`; it sets MTU 1248 and does not configure addresses/routes.
 - Manual `dial`/`listen` cannot be combined with `managed`; choose one mode.
 - Tunnel traffic is IPv4 only, and addresses are pinned to the local/peer tunnel addresses in the map.
-- One platform: Linux x86-64. Not audited for production use.
+- The node runs on Linux x86-64. Windows 11 runtime coverage is limited to the [Link suites](tests/windows/README.md), not Wintun or the daemon.
 
 ## Boundaries
 
@@ -130,8 +184,8 @@ Keep Road's API independent of Tailscale's hosted control protocol. Target inter
 ## Delivery plan
 
 1. **Two local peers (available).** Static configuration, direct UDP, [WireGuard](https://www.wireguard.com/protocol/) packet exchange, replay rejection, rekey and Linux TUN.
-2. **One managed Road (local CLI available).** Replace trusted file delivery with authenticated remote enrollment and map distribution. Keep platform-specific interface handling out of Link.
-3. **Reachability.** Exercise a self-hosted DERP relay with UDP blocked. Add STUN and authenticated discovery, then prove direct upgrade and fallback without losing peer identity. Do not depend on public relay infrastructure.
+2. **Managed Roads (available).** Local administration, authenticated remote enrollment and per-pair map distribution.
+3. **Reachability (UDP available).** Hub-assisted discovery, direct upgrade and encrypted relay fallback. TCP/TLS relay support for networks that block all UDP remains future work.
 4. **Standalone streams.** Add Tailcat address parsing, rendezvous and userspace IPv6/TCP. Check listen and dial in both directions against a pinned Tailcat release without a coordinator, TUN or root. Userspace TCP is a substantial separate dependency; packet parsing alone does not supply it.
 
 ## Sapphire upstream split
