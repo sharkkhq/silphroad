@@ -25,6 +25,7 @@ export struct Route
 	endpoint: udp.UdpAddr
 	tunnel: udp.UdpAddr
 	expires: u64
+	deadline: u64
 	direct_until: u64
 	next_probe: u64
 	probe: [16]u8
@@ -42,6 +43,7 @@ export struct Mesh
 	slot: usize
 	checked: u64
 	next_map: u64
+	map_timeout: u64
 	routes: [state.SLOTS]Route
 	socket: *udp.UdpSocket
 	device: *tun.Tun
@@ -92,7 +94,7 @@ function send_hub(m: *Mesh, n: i64): bool
 	m.outer[0] = 250
 	m.outer[1] = m.slot as u8
 	local sent = udp.send_to(m.socket, &m.hub, &m.outer[0], (n as usize) + 2)
-	return sent == ((n + 2) as isize) or sent == (udp.ERR_AGAIN as isize)
+	return sent == ((n + 2) as isize) or sent == (udp.ERR_AGAIN as isize) or sent == (udp.ERR_IO as isize)
 end
 
 function control(m: *Mesh, data: *const u8, size: usize): bool
@@ -129,13 +131,15 @@ function withdraw(r: *Route)
 	r.probe[0] = 0
 end
 
-function update(m: *Mesh, slot: usize, size: usize)
+function update(m: *Mesh, slot: usize, size: usize, now: u64)
 	local r = &m.routes[slot]
 	if not r.wanted or size ~= ((16 + sizeof(maps.Map) + 15) / 16) * 16 or not mem.eq(&r.request[0], &m.plain[0], 16) then return end
 	r.request[0] = 0
+	m.map_timeout = now + 11000
 	local lease: maps.Map
 	mem.copy(&lease as *u8, &m.plain[16], sizeof(maps.Map))
-	if not maps.valid(&lease, m.road, &m.public_key[0], m.checked, m.floor) or lease.expires > m.checked + 30 or lease.dial ~= (m.slot > slot) or not udp.addr_eq(&lease.ours, &m.ours) or not udp.addr_eq(&lease.theirs, &r.tunnel) or lease.endpoint.family ~= udp.AF_IPV4 or mem.eq(&lease.peer_key[0], &m.control.public_peer[0], 32) then
+	if lease.version ~= 0 and lease.version < m.floor then return end
+	if not maps.valid(&lease, m.road, &m.public_key[0], m.checked, m.floor) or lease.expires > m.checked + 35 or lease.dial ~= (m.slot > slot) or not udp.addr_eq(&lease.ours, &m.ours) or not udp.addr_eq(&lease.theirs, &r.tunnel) or lease.endpoint.family ~= udp.AF_IPV4 or mem.eq(&lease.peer_key[0], &m.control.public_peer[0], 32) then
 		withdraw(r)
 		return
 	end
@@ -153,9 +157,15 @@ function update(m: *Mesh, slot: usize, size: usize)
 		r.probe[0] = 0
 	end
 	r.expires = lease.expires
+	r.deadline = now + 30000
 end
 
 function tick(m: *Mesh, now: u64): bool
+	// A NAT rebind needs a fresh confirmation before the 30-second leases lapse.
+	if m.map_timeout ~= 0 and now >= m.map_timeout then
+		m.control.retry = 0
+		m.map_timeout = 0
+	end
 	if not send_hub(m, peer.tick(&m.control, now, &m.outer[2])) then return false end
 	local refresh = now >= m.next_map and now < m.control.expires
 	if refresh then m.next_map = now + 5000 end
@@ -163,19 +173,25 @@ function tick(m: *Mesh, now: u64): bool
 	while i < state.SLOTS do
 		local r = &m.routes[i]
 		if r.wanted then
-			if r.expires ~= 0 and m.checked >= r.expires then withdraw(r) end
+			if r.expires ~= 0 and (m.checked >= r.expires or now >= r.deadline) then withdraw(r) end
 			if refresh then
 				r.request[0] = 1
 				r.request[1] = i as u8
 				if random.fill_bytes(&r.request[2], 14) ~= 0 or not control(m, &r.request[0], 16) then return false end
 			end
 			if r.expires ~= 0 then
+				// Recover promptly if only the listening peer lost its session.
+				if r.link.dial and r.link.quiet_until ~= 0 and now + 40000 >= r.link.quiet_until then r.link.retry = 0 end
+				if r.link.keepalive > now + 5000 then r.link.keepalive = now + 5000 end
 				if not transmit(m, i, now, peer.tick(&r.link, now, &m.inner[4]), false) then return false end
 				if now < r.link.expires and now >= r.next_probe then
 					r.next_probe = now + 2000
 					r.probe[0] = 3
 					if random.fill_bytes(&r.probe[1], 15) ~= 0 then return false end
-					local n = transport.seal(&r.link.current, &r.probe[0], 16, &m.inner[4], INNER)
+					local challenge: [MTU]u8
+					mem.zero(&challenge[0], MTU)
+					mem.copy(&challenge[0], &r.probe[0], 16)
+					local n = transport.seal(&r.link.current, &challenge[0], MTU, &m.inner[4], INNER)
 					if not transmit(m, i, now, n, true) then return false end
 				end
 			end
@@ -187,17 +203,17 @@ end
 
 function receive(m: *Mesh, slot: usize, now: u64, wire: *const u8, n: usize, direct: bool): bool
 	local r = &m.routes[slot]
-	if m.checked >= r.expires or n == 0 or n > INNER then return true end
+	if m.checked >= r.expires or now >= r.deadline or n == 0 or n > INNER then return true end
 	if wire[0] ~= 4 then
 		return transmit(m, slot, now, peer.negotiate(&r.link, now, wire, n, &m.inner[4]), false)
 	end
 	local data: [transport.MAX_PAYLOAD]u8
 	local len = peer.receive(&r.link, now, wire, n, &data[0])
 	if len <= 0 then return true end
-	if direct and len == 16 then
+	if direct and len == (MTU as i64) and (data[0] == 3 or data[0] == 4) then
 		if data[0] == 3 then
 			data[0] = 4
-			local reply = transport.seal(&r.link.current, &data[0], 16, &m.inner[4], INNER)
+			local reply = transport.seal(&r.link.current, &data[0], MTU, &m.inner[4], INNER)
 			return transmit(m, slot, now, reply, true)
 		end
 		if data[0] == 4 and r.probe[0] == 3 and mem.eq(&data[1], &r.probe[1], 15) then
@@ -225,14 +241,17 @@ function incoming(m: *Mesh, now: u64, buf: *u8): bool
 	if not udp.addr_eq(&origin, &m.hub) then return true end
 	if buf[0] ~= 4 then
 		local reply = peer.negotiate(&m.control, now, buf, n as usize, &m.outer[2])
-		if reply > 0 then m.next_map = 0 end
+		if reply > 0 then
+			m.next_map = 0
+			m.map_timeout = now + 11000
+		end
 		return send_hub(m, reply)
 	end
 	local len = peer.receive(&m.control, now, buf, n as usize, &m.plain[0])
 	if len < 16 then return true end
 	local slot = m.plain[1] as usize
 	if slot >= state.SLOTS then return true end
-	if m.plain[0] == 1 then update(m, slot, len as usize) end
+	if m.plain[0] == 1 then update(m, slot, len as usize, now) end
 	if m.plain[0] == 2 then
 		local size = (m.plain[2] as usize) | ((m.plain[3] as usize) << 8)
 		if (size + 19) / 16 * 16 == (len as usize) then return receive(m, slot, now, &m.plain[4], size, false) end
@@ -246,7 +265,7 @@ function outgoing(m: *Mesh, now: u64, buf: *u8): bool
 	if n < 20 or n > (MTU as isize) or buf[19] == 0 or buf[19] == 255 then return true end
 	local slot = (buf[19] as usize) - 1
 	local r = &m.routes[slot]
-	if m.checked >= r.expires or now >= r.link.expires or packet(buf, n as usize, &m.ours, &r.tunnel) ~= (n as usize) then return true end
+	if m.checked >= r.expires or now >= r.deadline or now >= r.link.expires or packet(buf, n as usize, &m.ours, &r.tunnel) ~= (n as usize) then return true end
 	local sealed = transport.seal(&r.link.current, buf, n as usize, &m.inner[4], INNER)
 	return transmit(m, slot, now, sealed, false)
 end

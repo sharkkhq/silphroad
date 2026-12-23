@@ -268,7 +268,7 @@ export function run(argv: **const u8): i64
 		not udp.addr_parse(hub_text, strings.len(hub_text), &hub_addr) then
 		return cli.fail("invalid UDP bind or hub address\n")
 	end
-	if hub_addr.port == 0 or bind.family ~= hub_addr.family then
+	if hub_addr.port == 0 or bind.family ~= hub_addr.family or bind.family ~= udp.AF_IPV4 then
 		return cli.fail("invalid UDP bind or hub address\n")
 	end
 	local hub_key: [32]u8
@@ -423,14 +423,7 @@ export function run(argv: **const u8): i64
 						return cli.fail("join send failed\n")
 					end
 					established = true
-					local sealed = transport.seal(&link.current, &request[0], REQUEST_SIZE, &packet[PREFIX_SIZE], transport.MTU)
-					if sealed <= 0 then
-						return cli.fail("join request failed\n")
-					end
-					if not _send_join(&socket, &hub_addr, &packet[0], PREFIX_SIZE + (sealed as usize)) then
-						return cli.fail("join send failed\n")
-					end
-					next_request = now + RETRY_MS
+					break
 				end
 			else
 				if not established then

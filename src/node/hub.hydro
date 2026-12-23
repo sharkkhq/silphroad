@@ -28,7 +28,7 @@ const WIRE_MAX: usize = PREFIX_SIZE + transport.MTU
 const JOIN_PREFIX_SIZE: usize = join.PREFIX_SIZE
 const JOIN_WIRE_MAX: usize = JOIN_PREFIX_SIZE + transport.MTU
 const RX_MAX: usize = JOIN_WIRE_MAX
-const JOIN_SLOTS: usize = 8
+const JOIN_SLOTS: usize = state.SLOTS
 const JOIN_TTL_MS: u64 = 10000
 const KEEPALIVE_MS: u64 = 25000
 const POLL_TIMEOUT_MS: i32 = 250
@@ -226,7 +226,7 @@ function _find_join_active(hub: *const Hub, key: *const u8): usize
 	local i: usize = 0
 	while i < JOIN_SLOTS do
 		local js = &hub.join[i]
-		if js.active and not js.done and mem.eq(&js.node_key[0], key, 32) then
+		if js.active and mem.eq(&js.node_key[0], key, 32) then
 			return i
 		end
 		i += 1
@@ -235,29 +235,19 @@ function _find_join_active(hub: *const Hub, key: *const u8): usize
 end
 
 function _alloc_join(hub: *Hub, key: *const u8, now: u64): usize
-	local i = _find_join_active(hub, key)
-	if i < JOIN_SLOTS then
-		return i
-	end
-	i = 0
+	local i: usize = 0
+	local oldest = JOIN_SLOTS
 	while i < JOIN_SLOTS do
 		local js = &hub.join[i]
-		if js.active and js.done and mem.eq(&js.node_key[0], key, 32) then
+		if not js.active or now >= js.expires then
 			_start_join(hub, js, key, now)
 			return i
 		end
+		if js.done and (oldest == JOIN_SLOTS or js.expires < hub.join[oldest].expires) then oldest = i end
 		i += 1
 	end
-	i = 0
-	while i < JOIN_SLOTS do
-		local js = &hub.join[i]
-		if not js.active or js.done or now >= js.expires then
-			_start_join(hub, js, key, now)
-			return i
-		end
-		i += 1
-	end
-	return JOIN_SLOTS
+	if oldest < JOIN_SLOTS then _start_join(hub, &hub.join[oldest], key, now) end
+	return oldest
 end
 
 function _status_from_state(result: i64): u8
@@ -573,7 +563,7 @@ end
 export function run(bind_text: *const u8): i64
 	if bind_text == nil then return cli.fail("invalid UDP bind address\n") end
 	local bind: udp.UdpAddr
-	if not udp.addr_parse(bind_text, strings.len(bind_text), &bind) or bind.port == 0 then
+	if not udp.addr_parse(bind_text, strings.len(bind_text), &bind) or bind.port == 0 or bind.family ~= udp.AF_IPV4 then
 		return cli.fail("invalid UDP bind address\n")
 	end
 	local hub: Hub
