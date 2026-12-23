@@ -1,6 +1,6 @@
 // src/link/transport.hydro — WireGuard transport data messages and bounded replay window.
 // Wire framing (little endian): kind u32 = 4, receiver index u32, counter u64, padded
-// ciphertext, 16-byte Poly1305 tag. The 16-byte header is the AEAD additional data, the
+// ciphertext, 16-byte Poly1305 tag. WireGuard uses empty AEAD additional data, the
 // plaintext is zero-padded to a multiple of 16 bytes and the nonce is 4 zero bytes followed
 // by the counter. A 1024-counter sliding window rejects replays and counters older than the
 // window. seal only advances the send counter and open only records the counter after
@@ -29,7 +29,7 @@ export const ERR_AUTH: i64 = -7
 export const ERR_COUNTER: i64 = -8
 
 const WINDOW_WORDS: usize = REPLAY_WINDOW / 64
-const MAX_COUNTER: u64 = 0xFFFFFFFFFFFFFFFF
+const MAX_COUNTER: u64 = 0xFFFFFFFFFFFFDFFF // WireGuard REJECT_AFTER_MESSAGES
 
 // Transport session. tx seals outbound packets under remote_index, rx opens inbound packets
 // addressed to local_index. tx_counter, rx_top, rx_seen and rx_window are replay state and
@@ -211,7 +211,7 @@ export function seal(s: *Session, src: *const u8, n: usize, dst: *u8, cap: usize
 		return ERR_TOO_LARGE
 	end
 	local counter: u64 = s.tx_counter
-	if counter == MAX_COUNTER then
+	if counter >= MAX_COUNTER then
 		return ERR_COUNTER
 	end
 	local padded: usize = ((n + PADDING - 1) / PADDING) * PADDING
@@ -234,8 +234,8 @@ export function seal(s: *Session, src: *const u8, n: usize, dst: *u8, cap: usize
 	local ap: cc.AeadParams
 	ap.key = (&s.tx[0]) as u64
 	ap.nonce = (&nonce[0]) as u64
-	ap.aad = dst as u64
-	ap.aad_len = HEADER_SIZE as u64
+	ap.aad = 0
+	ap.aad_len = 0
 	ap.src = body as u64
 	ap.dst = body as u64
 	ap.len = padded as u64
@@ -275,7 +275,7 @@ export function open(s: *Session, src: *const u8, n: usize, dst: *u8, cap: usize
 		return ERR_INDEX
 	end
 	local counter: u64 = _rd64(src, 8)
-	if counter == MAX_COUNTER then
+	if counter >= MAX_COUNTER then
 		return ERR_COUNTER
 	end
 	if cap < padded then
@@ -289,8 +289,8 @@ export function open(s: *Session, src: *const u8, n: usize, dst: *u8, cap: usize
 	local ap: cc.AeadParams
 	ap.key = (&s.rx[0]) as u64
 	ap.nonce = (&nonce[0]) as u64
-	ap.aad = src as u64
-	ap.aad_len = HEADER_SIZE as u64
+	ap.aad = 0
+	ap.aad_len = 0
 	ap.src = _cadd(src, HEADER_SIZE) as u64
 	ap.dst = dst as u64
 	ap.len = padded as u64
