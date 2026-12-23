@@ -38,7 +38,7 @@ mkdir -p "$ASM_DIR"
 
 echo "== Cross-build win64_x64 modules =="
 compile() {
-	"$HYDRO" compile -t win64_x64 "$ROOT/$1" -I "$SAPPHIRE_ROOT" -I "$ASM_DIR" -o "$ASM_DIR/$2"
+	"$HYDRO" compile --reproducible -t win64_x64 "$ROOT/$1" -I "$SAPPHIRE_ROOT" -I "$ASM_DIR" -o "$ASM_DIR/$2"
 }
 compile src/link/transport.hydro transport.asm
 compile src/link/peer.hydro peer.asm
@@ -84,7 +84,7 @@ run_wine() {
 		timeout 300 wine "$EXE" >"$log" 2>&1
 	rc=$?
 	set -e
-	WINEPREFIX="$prefix/wine" wineserver -w >/dev/null 2>&1 || true
+	WINEPREFIX="$prefix/wine" timeout 30 wineserver -w || rc=1
 	rm -rf "$prefix"
 	cat "$log"
 	if [ "$rc" -ne 0 ]; then
@@ -103,7 +103,7 @@ run_wine() {
 
 vm_available() {
 	lab=${SILPHROAD_WINDOWS_LAB:-$HOME/.local/share/sapphire/windows}
-	[ -f "$lab/guest.py" ] && [ -S "$lab/storage/qga.sock" ] || return 1
+	[ -x "$lab/guest.py" ] && [ -d "$lab/shared" ] && [ -S "$lab/storage/qga.sock" ] || return 1
 	command -v podman >/dev/null 2>&1 || return 1
 	podman ps --format '{{.Names}} {{.Status}}' 2>/dev/null | grep -q '^sapphire-windows Up'
 }
