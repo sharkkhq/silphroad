@@ -1,0 +1,86 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/fmt.asm" as fmt
+import "std/net/udp.asm" as udp
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as clock
+import "cli.asm" as cli
+import "state.asm" as state
+import "store.asm" as store
+import "map.asm" as maps
+
+region text
+
+function usage(): i64
+	return cli.fail("usage: silphroad road init ID | version | invite SLOT | enroll SLOT PUBKEY ENDPOINT < INVITE | approve SLOT PUBKEY | grant SLOT | revoke SLOT | map SLOT TTL_SECONDS\n")
+end
+
+export function run(argc: u64, argv: **const u8): i64
+	if argc < 3 then return usage() end
+	local cmd = argv[2]
+	local creating = strings.eq(cmd, "init")
+	// The invitation producer may need the same directory lock.
+	local token: [32]u8
+	defer mem.secure_zero(&token[0], 32)
+	if strings.eq(cmd, "enroll") then
+		if argc ~= 6 then return usage() end
+		if not cli.read_key(&token[0]) then return cli.fail("invalid invitation on stdin\n") end
+	end
+	local dir = osfs.open_ro(".")
+	if dir < 0 then return cli.fail("cannot open Road directory\n") end
+	defer osfs.close(dir)
+	if osfs.flock(dir, osfs.LOCK_EX) ~= 0 then return cli.fail("cannot lock Road directory\n") end
+	local s: state.State
+	defer mem.secure_zero(&s as *u8, sizeof(state.State))
+	if not store.load(&s, creating) then return cli.fail("cannot open Road (already exists, missing or corrupt)\n") end
+	if argc == 3 and strings.eq(cmd, "version") then
+		local buf: [21]u8
+		local n, ok = fmt.u64_dec(&buf[0], 20, s.version)
+		if not ok then return cli.fail("cannot format version\n") end
+		buf[n] = 10
+		if osfs.write(1, &buf[0], n + 1) ~= ((n + 1) as isize) then return cli.fail("cannot write version\n") end
+		return 0
+	end
+	if argc < 4 then return usage() end
+	local slot: usize = 0
+	if not creating then
+		if strings.eq(argv[3], "1") then slot = 1
+		elseif not strings.eq(argv[3], "0") then return cli.fail("expected slot 0 or 1\n") end
+	end
+	local key: [32]u8
+	local result: i64 = state.ERR_INVALID
+	if creating and argc == 4 then
+		result = state.init(&s, cli.number(argv[3]))
+	elseif strings.eq(cmd, "invite") and argc == 4 then
+		result = state.invite(&s, slot)
+	elseif strings.eq(cmd, "enroll") and argc == 6 then
+		local ep: udp.UdpAddr
+		if strings.len(argv[4]) ~= 44 or not cli.decode(argv[4], &key[0]) or not udp.addr_parse(argv[5], strings.len(argv[5]), &ep) then return cli.fail("invalid public key or endpoint\n") end
+		result = state.enroll(&s, slot, &token[0], &key[0], &ep)
+	elseif strings.eq(cmd, "approve") and argc == 5 then
+		if strings.len(argv[4]) ~= 44 or not cli.decode(argv[4], &key[0]) or not mem.eq(&key[0], &s.slots[slot].public_key[0], 32) then return cli.fail("enrolled public key mismatch\n") end
+		result = state.approve(&s, slot)
+	elseif strings.eq(cmd, "grant") and argc == 4 then
+		result = state.grant(&s, slot, 1 - slot)
+	elseif strings.eq(cmd, "revoke") and argc == 4 then
+		result = state.revoke(&s, slot, 1 - slot)
+	elseif strings.eq(cmd, "map") and argc == 5 then
+		local m: maps.Map
+		local now = clock.clock_realtime_ns() / 1000000000
+		local ttl = cli.number(argv[4])
+		if now == 0 or ttl == 0 or now + ttl <= now then return cli.fail("invalid lifetime or system clock\n") end
+		if state.issue(&s, slot, now + ttl, &m) ~= state.OK then return cli.fail("map denied: check approvals and grant\n") end
+		if not store.print_map(&m) then return cli.fail("cannot write map\n") end
+		return 0
+	else
+		return usage()
+	end
+	if result ~= state.OK then return cli.fail("Road rejected operation: check arguments, invitation and membership state\n") end
+	if not store.save(dir, &s) then return cli.fail("cannot commit Road state; check directory and version before retrying\n") end
+	if strings.eq(cmd, "invite") then return cli.print_key(&s.slots[slot].invitation[0]) end
+	return 0
+end
+
+end

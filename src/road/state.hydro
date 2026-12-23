@@ -158,6 +158,7 @@ export function invite(s: *State, slot: usize): i64
 	end
 	local was_valid = s.slots[slot].invite_valid
 	local saved: [32]u8
+	defer mem.secure_zero(&saved[0], 32)
 	if was_valid then
 		mem.copy(&saved[0], &s.slots[slot].invitation[0], 32)
 	end

@@ -16,6 +16,13 @@ import "std/crypto/chacha20_poly1305.asm" as cc
 import "std/crypto/noise_ikpsk2.asm" as noise
 import "transport.asm" as transport
 import "peer.asm" as peer
+import "std/fmt.asm" as fmt
+import "road.asm" as membership
+import "state.asm" as state
+import "map.asm" as maps
+import "store.asm" as store
+import "cli.asm" as cli
+import "admin.asm" as admin
 import "node.asm" as node
 import "std/net/stun.asm" as stun
 import "std/hash/crc32.asm" as crc32
@@ -42,6 +49,16 @@ emit cc.text
 emit noise.text
 emit transport.text
 emit peer.text
+emit fmt.text
+emit membership.text
+emit state.text
+emit maps.text
+emit store.text
+emit store.rodata
+emit cli.text
+emit cli.rodata
+emit admin.text
+emit admin.rodata
 emit node.text
 emit node.rodata
 emit stun.text

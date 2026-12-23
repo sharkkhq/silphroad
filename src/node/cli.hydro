@@ -1,0 +1,54 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/os/fs.asm" as osfs
+import "std/enc/codec.asm" as codec
+import "std/fmt.asm" as fmt
+
+region text
+
+export function fail(msg: *const u8): i64
+	osfs.write(2, msg, strings.len(msg))
+	return 1
+end
+
+export function print_key(key: *const u8): i64
+	local text: [45]u8
+	defer mem.secure_zero(&text[0], 45)
+	local n, ok = codec.base64_encode(key, 32, &text[0], 44)
+	if not ok or n ~= 44 then return fail("cannot encode key\n") end
+	text[44] = 10
+	if osfs.write(1, &text[0], 45) ~= 45 then return fail("cannot write key\n") end
+	return 0
+end
+
+export function decode(text: *const u8, key: *u8): bool
+	local n, ok = codec.base64_decode(text, 44, key, 32)
+	if not ok or n ~= 32 then return false end
+	local zero: [32]u8
+	mem.zero(&zero[0], 32)
+	return not mem.ct_eq(key, &zero[0], 32)
+end
+
+export function read_key(key: *u8): bool
+	local text: [46]u8
+	defer mem.secure_zero(&text[0], 46)
+	local used: usize = 0
+	while used < 46 do
+		local n = osfs.read(0, &text[used], 46 - used)
+		if n < 0 then return false end
+		if n == 0 then break end
+		used += n as usize
+	end
+	if used ~= 44 and (used ~= 45 or text[44] ~= 10) then return false end
+	return decode(&text[0], key)
+end
+
+export function number(text: *const u8): u64
+	local n, ok = fmt.parse_u64(text, strings.len(text))
+	if not ok then return 0 end
+	return n
+end
+
+end

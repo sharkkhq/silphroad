@@ -5,7 +5,7 @@ SAPPHIRE := $(SAPPHIRE_ROOT)/sapphire
 .PHONY: all road link test node integration
 all: road link node
 node: build/silphroad
-road: build/state.asm
+road: build/store.asm
 link: build/link.asm build/peer.asm build/discover.asm
 
 build:
@@ -18,7 +18,10 @@ build/discover.asm: src/link/discover.hydro
 build/link.asm: src/link/derp.hydro
 build/transport.asm: src/link/transport.hydro
 build/peer.asm: src/link/peer.hydro build/transport.asm
-build/node.asm: src/node/main.hydro build/peer.asm build/discover.asm
+build/store.asm: src/road/store.hydro build/state.asm
+build/cli.asm: src/node/cli.hydro
+build/admin.asm: src/node/admin.hydro build/store.asm build/cli.asm
+build/node.asm: src/node/main.hydro build/peer.asm build/discover.asm build/admin.asm
 
 build/transport_tests.asm: tests/transport.hydro build/transport.asm
 build/peer_tests.asm: tests/peer.hydro build/peer.asm
@@ -37,6 +40,7 @@ build/silphroad build/tests: $(SAPPHIRE)
 
 test: build/tests node
 	./build/tests
+	sh tests/road.sh
 	sh tests/discover.sh
 
 integration: node

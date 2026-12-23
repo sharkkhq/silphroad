@@ -1,0 +1,63 @@
+module_version 0, 1, 0
+
+import "std/os/fs.asm" as osfs
+import "std/hash/crc32.asm" as crc
+import "state.asm" as state
+import "map.asm" as maps
+
+// Local, same-build snapshots in a trusted directory. CRC detects accidental
+// corruption, not forgery. The directory lock survives replacement of the file.
+const STATE_V1: u32 = 0x31535253
+const MAP_V1: u32 = 0x314D5253
+
+struct Header
+	kind: u32
+	checksum: u32
+end
+
+region text
+
+function read_record(fd: i64, kind: u32, data: *u8, size: usize): bool
+	local h: Header
+	if osfs.handle_size(fd) ~= ((sizeof(Header) + size) as i64) then return false end
+	if osfs.read(fd, &h as *u8, sizeof(Header)) ~= (sizeof(Header) as isize) or h.kind ~= kind then return false end
+	return osfs.read(fd, data, size) == (size as isize) and h.checksum == crc.hash(data, size)
+end
+
+function write_record(fd: i64, kind: u32, data: *const u8, size: usize): bool
+	local h: Header
+	h.kind = kind
+	h.checksum = crc.hash(data, size)
+	return osfs.write(fd, &h as *const u8, sizeof(Header)) == (sizeof(Header) as isize) and osfs.write(fd, data, size) == (size as isize)
+end
+
+export function read_map(path: *const u8, out: *maps.Map): bool
+	local fd = osfs.open_ro(path)
+	if fd < 0 then return false end
+	defer osfs.close(fd)
+	return read_record(fd, MAP_V1, out as *u8, sizeof(maps.Map))
+end
+
+export function print_map(m: *const maps.Map): bool
+	return write_record(1, MAP_V1, m as *const u8, sizeof(maps.Map))
+end
+
+export function load(s: *state.State, creating: bool): bool
+	local fd = osfs.open_ro("road.db")
+	if fd < 0 then return creating and fd == -2 end
+	defer osfs.close(fd)
+	return not creating and read_record(fd, STATE_V1, s as *u8, sizeof(state.State)) and s.road_id ~= 0 and s.version ~= 0
+end
+
+export function save(dir: i64, s: *const state.State): bool
+	// Discard an unpublished snapshot left by a crashed writer.
+	local removed = osfs.unlink(".road.db.new")
+	if removed < 0 and removed ~= -2 then return false end
+	local fd = osfs.open_excl_temp(".road.db.new")
+	if fd < 0 then return false end
+	local ok = write_record(fd, STATE_V1, s as *const u8, sizeof(state.State)) and osfs.flush(fd) == 0
+	if osfs.close(fd) ~= 0 or not ok then return false end
+	return osfs.rename(".road.db.new", "road.db") == 0 and osfs.flush(dir) == 0
+end
+
+end
