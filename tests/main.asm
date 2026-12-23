@@ -1,5 +1,12 @@
 import "std/host_exe.asm" as host
 import "road.asm" as road
+import "map.asm" as maps
+import "state.asm" as state
+import "map_tests.asm" as map_tests
+import "state_tests.asm" as state_tests
+import "std/net/udp.asm" as udp
+import "std/os/net.asm" as net
+import "std/os/poll.asm" as poll
 import "link.asm" as link
 import "std/crypto/chacha20_poly1305.asm" as cc
 import "std/mem.asm" as mem
@@ -19,6 +26,13 @@ org host.ORG_BASE
 emit host.header_wx(entry=host._start, text_end=text_end, mem_end=mem_end)
 emit host.start_main(entry_fn=suite.main)
 emit road.text
+emit maps.text
+emit state.text
+emit map_tests.text
+emit state_tests.text
+emit udp.text
+emit net.text
+emit poll.text
 emit link.text
 emit mem.text
 emit clock.text

@@ -1,6 +1,8 @@
 module_version 0, 1, 0
 
 import "road.asm" as road
+import "map_tests.asm" as map_tests
+import "state_tests.asm" as state_tests
 import "link.asm" as link
 import "transport_tests.asm" as checks
 import "peer_tests.asm" as sessions
@@ -8,6 +10,10 @@ import "peer_tests.asm" as sessions
 region text
 
 export function main(): i64
+	local map_result = map_tests.run()
+	if map_result ~= 0 then return map_result end
+	local state_result = state_tests.run()
+	if state_result ~= 0 then return state_result end
 	local viewer: road.Member
 	viewer.road_id = 1
 	viewer.node_id = 1

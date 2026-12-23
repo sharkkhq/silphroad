@@ -1,0 +1,307 @@
+// src/road/state.hydro — Pure caller-owned two-peer Road coordinator state.
+//
+// A coordinator owns two member slots (0 listens, 1 dials). Each slot has one
+// random 32-byte single-use invitation. Redeeming an invitation enrolls a
+// nonzero public key and a unicast IPv4 UDP endpoint; the invitation is then
+// erased. Approval and explicit directed visibility grants use membership.visible
+// before a per-peer network map is issued. Every successful mutation advances
+// the monotonic version; map issuance itself is read-only. No clock or network
+// I/O is performed: the caller supplies map expiry Unix seconds.
+
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/crypto/random.asm" as random
+import "std/net/udp.asm" as udp
+import "road.asm" as membership
+import "map.asm" as maps
+
+export const SLOTS: usize = 2
+export const LISTEN_SLOT: usize = 0
+export const DIAL_SLOT: usize = 1
+
+export const OK: i64 = 0
+export const ERR_INVALID: i64 = -1
+export const ERR_STATE: i64 = -2
+export const ERR_INVITE: i64 = -3
+export const ERR_KEY: i64 = -4
+export const ERR_ENDPOINT: i64 = -5
+export const ERR_VERSION: i64 = -6
+export const ERR_RANDOM: i64 = -7
+export const ERR_VISIBLE: i64 = -8
+
+const TUNNEL_A: u8 = 10
+const TUNNEL_B: u8 = 10
+const TUNNEL_C: u8 = 0
+const VERSION_MAX: u64 = 0xFFFFFFFFFFFFFFFF
+
+export struct Slot
+	invitation: [32]u8
+	public_key: [32]u8
+	endpoint: udp.UdpAddr
+	invite_valid: bool
+	enrolled: bool
+	approved: bool
+end
+
+// grants bit 0 permits viewer slot 0 to see peer slot 1; bit 1 permits the reverse.
+export struct State
+	road_id: u64
+	version: u64
+	grants: u8
+	slots: [SLOTS]Slot
+end
+
+region text
+
+function _bump(s: *State): bool
+	if s.version == VERSION_MAX then
+		return false
+	end
+	s.version += 1
+	return true
+end
+
+function _grant_mask(viewer: usize, peer: usize): u8
+	if viewer == 0 and peer == 1 then
+		return 1
+	end
+	if viewer == 1 and peer == 0 then
+		return 2
+	end
+	return 0
+end
+
+function _valid_endpoint(endpoint: *const udp.UdpAddr): bool
+	if endpoint.family ~= udp.AF_IPV4 then
+		return false
+	end
+	if endpoint.port == 0 then
+		return false
+	end
+	local first = endpoint.ip[0]
+	return first > 0 and first < 224
+end
+
+function _valid_key(key: *const u8): bool
+	local zero: [32]u8
+	mem.zero(&zero[0], 32)
+	return not mem.ct_eq(key, &zero[0], 32)
+end
+
+function _fill_invitation(s: *State, slot: usize): bool
+	local attempts: usize = 0
+	while attempts < 4 do
+		if random.fill_bytes(&s.slots[slot].invitation[0], 32) ~= 0 then
+			return false
+		end
+		local nonzero: bool = false
+		local i: usize = 0
+		while i < 32 do
+			if s.slots[slot].invitation[i] ~= 0 then
+				nonzero = true
+			end
+			i += 1
+		end
+		if nonzero then
+			local other: usize = 1 - slot
+			if not s.slots[other].invite_valid or
+				not mem.ct_eq(&s.slots[slot].invitation[0], &s.slots[other].invitation[0], 32) then
+				return true
+			end
+		end
+		attempts += 1
+	end
+	return false
+end
+
+function _consume_invitation(s: *State, slot: usize)
+	mem.secure_zero(&s.slots[slot].invitation[0], 32)
+	s.slots[slot].invite_valid = false
+end
+
+// Initialize an empty Road with road_id ~= 0 and fresh invitations in both slots.
+// Version starts at 1. A zero State is uninitialized and rejected everywhere else.
+export function init(s: *State, road_id: u64): i64
+	if s == nil or road_id == 0 then
+		return ERR_INVALID
+	end
+	mem.zero(s as *u8, sizeof(State))
+	s.road_id = road_id
+	s.version = 1
+	local i: usize = 0
+	while i < SLOTS do
+		if not _fill_invitation(s, i) then
+			mem.secure_zero(s as *u8, sizeof(State))
+			return ERR_RANDOM
+		end
+		s.slots[i].invite_valid = true
+		i += 1
+	end
+	return OK
+end
+
+// Replace a slot's unused invitation with fresh random bytes. Enrolled slots
+// cannot be re-invited; the previous invitation stops being redeemable.
+export function invite(s: *State, slot: usize): i64
+	if s == nil or slot >= SLOTS then
+		return ERR_INVALID
+	end
+	if s.road_id == 0 then
+		return ERR_STATE
+	end
+	if s.slots[slot].enrolled then
+		return ERR_STATE
+	end
+	if not _bump(s) then
+		return ERR_VERSION
+	end
+	local was_valid = s.slots[slot].invite_valid
+	local saved: [32]u8
+	if was_valid then
+		mem.copy(&saved[0], &s.slots[slot].invitation[0], 32)
+	end
+	if not _fill_invitation(s, slot) then
+		if was_valid then
+			mem.copy(&s.slots[slot].invitation[0], &saved[0], 32)
+		end
+		s.version -= 1
+		return ERR_RANDOM
+	end
+	s.slots[slot].invite_valid = true
+	return OK
+end
+
+// Redeem the slot's single-use invitation, storing public key and UDP endpoint.
+// The member remains unapproved until explicitly approved.
+export function enroll(s: *State, slot: usize, invitation: *const u8, public_key: *const u8, endpoint: *const udp.UdpAddr): i64
+	if s == nil or invitation == nil or public_key == nil or endpoint == nil then
+		return ERR_INVALID
+	end
+	if slot >= SLOTS then
+		return ERR_INVALID
+	end
+	if s.road_id == 0 then
+		return ERR_STATE
+	end
+	if s.slots[slot].enrolled or not s.slots[slot].invite_valid then
+		return ERR_INVITE
+	end
+	if not mem.ct_eq(&s.slots[slot].invitation[0], invitation, 32) then
+		return ERR_INVITE
+	end
+	if not _valid_key(public_key) then
+		return ERR_KEY
+	end
+	local other: usize = 1 - slot
+	if s.slots[other].enrolled and mem.eq(&s.slots[other].public_key[0], public_key, 32) then
+		return ERR_KEY
+	end
+	if not _valid_endpoint(endpoint) then
+		return ERR_ENDPOINT
+	end
+	if not _bump(s) then
+		return ERR_VERSION
+	end
+	mem.copy(&s.slots[slot].public_key[0], public_key, 32)
+	mem.copy(&s.slots[slot].endpoint as *u8, endpoint as *const u8, sizeof(udp.UdpAddr))
+	_consume_invitation(s, slot)
+	s.slots[slot].enrolled = true
+	s.slots[slot].approved = false
+	return OK
+end
+
+// Approve one enrolled member. A second approval is an error.
+export function approve(s: *State, slot: usize): i64
+	if s == nil or slot >= SLOTS then
+		return ERR_INVALID
+	end
+	if s.road_id == 0 or not s.slots[slot].enrolled or s.slots[slot].approved then
+		return ERR_STATE
+	end
+	if not _bump(s) then
+		return ERR_VERSION
+	end
+	s.slots[slot].approved = true
+	return OK
+end
+
+// Grant directed map visibility from viewer slot to distinct peer slot.
+export function grant(s: *State, viewer: usize, peer: usize): i64
+	if s == nil or viewer >= SLOTS or peer >= SLOTS or viewer == peer then
+		return ERR_INVALID
+	end
+	if s.road_id == 0 or not s.slots[viewer].enrolled or not s.slots[peer].enrolled then
+		return ERR_STATE
+	end
+	local mask = _grant_mask(viewer, peer)
+	if (s.grants & mask) ~= 0 then
+		return ERR_STATE
+	end
+	if not _bump(s) then
+		return ERR_VERSION
+	end
+	s.grants |= mask
+	return OK
+end
+
+// Revoke a directed visibility grant. Revoking an absent grant is an error.
+export function revoke(s: *State, viewer: usize, peer: usize): i64
+	if s == nil or viewer >= SLOTS or peer >= SLOTS or viewer == peer then
+		return ERR_INVALID
+	end
+	if s.road_id == 0 or not s.slots[viewer].enrolled or not s.slots[peer].enrolled then
+		return ERR_STATE
+	end
+	local mask = _grant_mask(viewer, peer)
+	if (s.grants & mask) == 0 then
+		return ERR_STATE
+	end
+	if not _bump(s) then
+		return ERR_VERSION
+	end
+	s.grants &= (mask ^ 0xFF) as u8
+	return OK
+end
+
+// Issue the network map for one viewer slot when membership.visible permits the
+// peer with the current directed grant. expires is Unix seconds and must be nonzero.
+// Slot 0 listens and slot 1 dials; tunnel IPv4 addresses are 10.10.0.1 and 10.10.0.2.
+// The output map is zeroed on every failure.
+export function issue(s: *State, viewer: usize, expires: u64, out: *maps.Map): i64
+	if s == nil or out == nil or viewer >= SLOTS or expires == 0 then
+		return ERR_INVALID
+	end
+	mem.zero(out as *u8, sizeof(maps.Map))
+	if s.road_id == 0 then
+		return ERR_STATE
+	end
+	local peer: usize = 1 - viewer
+	local viewer_member: membership.Member
+	viewer_member.road_id = s.road_id
+	viewer_member.node_id = (viewer + 1) as u64
+	viewer_member.approved = s.slots[viewer].approved
+	local peer_member: membership.Member
+	peer_member.road_id = s.road_id
+	peer_member.node_id = (peer + 1) as u64
+	peer_member.approved = s.slots[peer].approved
+	local granted = (s.grants & _grant_mask(viewer, peer)) ~= 0
+	if not membership.visible(&viewer_member, &peer_member, granted) then
+		return ERR_VISIBLE
+	end
+	if not s.slots[viewer].enrolled or not s.slots[peer].enrolled then
+		return ERR_STATE
+	end
+	out.road_id = s.road_id
+	out.version = s.version
+	out.expires = expires
+	out.dial = viewer == DIAL_SLOT
+	mem.copy(&out.local_key[0], &s.slots[viewer].public_key[0], 32)
+	mem.copy(&out.peer_key[0], &s.slots[peer].public_key[0], 32)
+	mem.copy(&out.endpoint as *u8, &s.slots[peer].endpoint as *const u8, sizeof(udp.UdpAddr))
+	udp.addr_ipv4(TUNNEL_A, TUNNEL_B, TUNNEL_C, (viewer + 1) as u8, 0, &out.ours)
+	udp.addr_ipv4(TUNNEL_A, TUNNEL_B, TUNNEL_C, (peer + 1) as u8, 0, &out.theirs)
+	return OK
+end
+
+end

@@ -17,6 +17,9 @@ import "std/crypto/noise_ikpsk2.asm" as noise
 import "transport.asm" as transport
 import "peer.asm" as peer
 import "node.asm" as node
+import "std/net/stun.asm" as stun
+import "std/hash/crc32.asm" as crc32
+import "discover.asm" as discovery
 
 org host.ORG_BASE
 emit host.header_wx(entry=host._start, text_end=text_end, mem_end=mem_end)
@@ -41,6 +44,11 @@ emit transport.text
 emit peer.text
 emit node.text
 emit node.rodata
+emit stun.text
+emit crc32.text
+emit crc32.rodata
+emit discovery.text
+emit discovery.rodata
 align host.PAGE_SIZE
 text_end:
 emit host.footer

@@ -1,0 +1,196 @@
+module_version 0, 1, 0
+
+import "std/str.asm" as strings
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as clock
+import "std/os/poll.asm" as poll
+import "std/crypto/random.asm" as random
+import "std/net/udp.asm" as udp
+import "std/net/stun.asm" as stun
+
+export const OK: i64 = 0
+export const ERR_INVALID: i64 = 1
+export const ERR_BIND: i64 = 2
+export const ERR_SEND: i64 = 3
+export const ERR_RECEIVE: i64 = 4
+export const ERR_TIMEOUT: i64 = 5
+export const ERR_RESPONSE: i64 = 6
+export const ERR_RANDOM: i64 = 7
+export const ERR_WRITE: i64 = 8
+
+export const TIMEOUT_MS: u64 = 3000
+export const RETRY_MS: u64 = 500
+const MAX_MESSAGE: usize = 65535
+export const MAX_ADDRESS_TEXT: usize = 64
+
+region text
+
+function _write_all(fd: i64, data: *const u8, length: usize): bool
+	local off: usize = 0
+	while off < length do
+		local n = osfs.write(fd, &data[off], length - off)
+		if n == -4 then
+			continue
+		end
+		if n <= 0 then
+			return false
+		end
+		off += n as usize
+	end
+	return true
+end
+
+function _fail(code: i64, msg: *const u8): i64
+	_write_all(2, msg, strings.len(msg))
+	return code
+end
+
+function _print_endpoint(endpoint: *const udp.UdpAddr): bool
+	local text: [MAX_ADDRESS_TEXT]u8
+	local n = udp.addr_format(endpoint, &text[0], MAX_ADDRESS_TEXT - 1)
+	if n <= 0 or n >= (MAX_ADDRESS_TEXT as isize) then
+		return false
+	end
+	text[n as usize] = 10
+	return _write_all(1, &text[0], (n as usize) + 1)
+end
+
+// Perform one STUN Binding transaction.
+//
+// bind_text and server_text are numeric endpoints: "a.b.c.d:port" or "[addr]:port".
+// The bind port may be zero (ephemeral); the server port must be nonzero and both endpoints
+// must use the same address family. On success the mapped endpoint is written to stdout as
+// "ip:port\n" (or "[ipv6]:port\n") and OK is returned. On failure a diagnostic is written
+// to stderr and a distinct nonzero error code is returned.
+export function discover(bind_text: *const u8, server_text: *const u8): i64
+	if bind_text == nil or server_text == nil then
+		return _fail(ERR_INVALID, "invalid UDP endpoints\n")
+	end
+	local bind: udp.UdpAddr
+	local server: udp.UdpAddr
+	if not udp.addr_parse(bind_text, strings.len(bind_text), &bind) or
+		not udp.addr_parse(server_text, strings.len(server_text), &server) then
+		return _fail(ERR_INVALID, "invalid UDP endpoints\n")
+	end
+	if server.port == 0 or bind.family ~= server.family then
+		return _fail(ERR_INVALID, "invalid UDP endpoints\n")
+	end
+
+	local socket: udp.UdpSocket
+	if udp.bind_addr(&socket, &bind) < 0 then
+		return _fail(ERR_BIND, "UDP bind failed\n")
+	end
+	defer udp.close(&socket)
+	if udp.set_nonblock(&socket, true) < 0 then
+		return _fail(ERR_BIND, "cannot set nonblocking UDP\n")
+	end
+
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then
+		return _fail(ERR_BIND, "cannot open poller\n")
+	end
+	defer poll.close(&loop)
+	if poll.add(&loop, socket.fd as i64, poll.POLL_READ, 1) < 0 then
+		return _fail(ERR_BIND, "cannot watch UDP\n")
+	end
+
+	local txid: [stun.TXID_SIZE]u8
+	if random.fill_bytes(&txid[0], stun.TXID_SIZE) ~= 0 then
+		return _fail(ERR_RANDOM, "randomness unavailable\n")
+	end
+	local request: [stun.HEADER_SIZE]u8
+	local request_len = stun.encode_binding_request(&request[0], stun.HEADER_SIZE, &txid[0])
+	if request_len ~= (stun.HEADER_SIZE as isize) then
+		return _fail(ERR_RESPONSE, "cannot encode STUN request\n")
+	end
+
+	local started = clock.clock_monotonic_ns() / 1000000
+	local deadline = started + TIMEOUT_MS
+	local next_send = started
+	local events: [1]poll.PollEvent
+	local buf: [MAX_MESSAGE]u8
+
+	while true do
+		local now = clock.clock_monotonic_ns() / 1000000
+		if now >= deadline then
+			return _fail(ERR_TIMEOUT, "STUN binding timed out\n")
+		end
+		if now >= next_send then
+			local sent = udp.send_to(&socket, &server, &request[0], request_len as usize)
+			if sent < 0 and sent ~= (udp.ERR_AGAIN as isize) then
+				return _fail(ERR_SEND, "UDP send failed\n")
+			end
+			next_send = now + RETRY_MS
+		end
+
+		now = clock.clock_monotonic_ns() / 1000000
+		if now >= deadline then
+			return _fail(ERR_TIMEOUT, "STUN binding timed out\n")
+		end
+		local wait_until = next_send
+		if wait_until > deadline then
+			wait_until = deadline
+		end
+		if wait_until <= now then continue end
+		local wait_ms = wait_until - now
+
+		local count = poll.wait(&loop, &events[0], 1, wait_ms as i32)
+		if count == -4 then
+			continue
+		end
+		if count < 0 then
+			return _fail(ERR_RECEIVE, "poll failed\n")
+		end
+		if count == 0 or events[0].user_data ~= 1 then
+			continue
+		end
+
+		local origin: udp.UdpAddr
+		local n = udp.recv_from(&socket, &buf[0], MAX_MESSAGE, &origin)
+		if n == (udp.ERR_AGAIN as isize) then
+			continue
+		end
+		if n < 0 then
+			return _fail(ERR_RECEIVE, "UDP receive failed\n")
+		end
+		// Ignore empty datagrams, spoofed origins and unrelated transactions.
+		if n == 0 or not udp.addr_eq(&origin, &server) then
+			continue
+		end
+		if not stun.matches_transaction(&buf[0], n as usize, &txid[0]) then
+			continue
+		end
+
+		local msg: stun.Message
+		if stun.decode(&buf[0], n as usize, &msg) ~= stun.OK then
+			return _fail(ERR_RESPONSE, "invalid STUN response\n")
+		end
+		if msg.header.message_type == stun.MSG_BINDING_ERROR then
+			return _fail(ERR_RESPONSE, "STUN binding error response\n")
+		end
+		if msg.header.message_type ~= stun.MSG_BINDING_SUCCESS then
+			return _fail(ERR_RESPONSE, "unexpected STUN response type\n")
+		end
+		if msg.has_error or msg.unknown_required or not msg.has_address then
+			return _fail(ERR_RESPONSE, "incomplete STUN response\n")
+		end
+
+		local mapped: udp.UdpAddr
+		if msg.address.family == stun.FAMILY_IPV4 then
+			udp.addr_ipv4(msg.address.addr[0], msg.address.addr[1], msg.address.addr[2], msg.address.addr[3], msg.address.port, &mapped)
+		elseif msg.address.family == stun.FAMILY_IPV6 then
+			udp.addr_ipv6(&msg.address.addr[0], msg.address.port, &mapped)
+		else
+			return _fail(ERR_RESPONSE, "invalid STUN mapped address\n")
+		end
+		if mapped.port == 0 then
+			return _fail(ERR_RESPONSE, "invalid STUN mapped address\n")
+		end
+		if not _print_endpoint(&mapped) then
+			return _fail(ERR_WRITE, "cannot write mapped endpoint\n")
+		end
+		return OK
+	end
+end
+
+end

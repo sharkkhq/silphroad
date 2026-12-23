@@ -1,0 +1,233 @@
+module_version 0, 1, 0
+
+import "std/net/udp.asm" as udp
+import "map.asm" as maps
+
+region text
+
+function _zero(p: *u8, n: usize)
+	local i: usize = 0
+	while i < n do
+		p[i] = 0
+		i += 1
+	end
+end
+
+function _set_v4(dst: *udp.UdpAddr, a: u8, b: u8, c: u8, d: u8, port: u16)
+	_zero(dst as *u8, sizeof(udp.UdpAddr))
+	dst.ip[0] = a
+	dst.ip[1] = b
+	dst.ip[2] = c
+	dst.ip[3] = d
+	dst.port = port
+	dst.family = udp.AF_IPV4
+end
+
+function _set_v6_doc(dst: *udp.UdpAddr, last: u8, port: u16)
+	_zero(dst as *u8, sizeof(udp.UdpAddr))
+	dst.ip[0] = 0x20
+	dst.ip[1] = 0x01
+	dst.ip[2] = 0x0d
+	dst.ip[3] = 0xb8
+	dst.ip[15] = last
+	dst.port = port
+	dst.family = udp.AF_IPV6
+end
+
+function _set_v6_mapped(dst: *udp.UdpAddr, a: u8, b: u8, c: u8, d: u8, port: u16)
+	_zero(dst as *u8, sizeof(udp.UdpAddr))
+	dst.ip[10] = 0xFF
+	dst.ip[11] = 0xFF
+	dst.ip[12] = a
+	dst.ip[13] = b
+	dst.ip[14] = c
+	dst.ip[15] = d
+	dst.port = port
+	dst.family = udp.AF_IPV6
+end
+
+function _fill_key(dst: *u8, seed: u8)
+	local i: usize = 0
+	while i < 32 do
+		dst[i] = seed + (i as u8)
+		i += 1
+	end
+end
+
+function _baseline(m: *maps.Map, local_key: *u8)
+	_zero(m as *u8, sizeof(maps.Map))
+	m.road_id = 7
+	m.version = 3
+	m.expires = 1700000300
+	m.dial = true
+	_set_v4(&m.ours, 10, 10, 0, 1, 0)
+	_set_v4(&m.theirs, 10, 10, 0, 2, 0)
+	_set_v4(&m.endpoint, 192, 0, 2, 2, 51820)
+	_fill_key(&m.local_key[0], 0x10)
+	_fill_key(&m.peer_key[0], 0x50)
+	_fill_key(local_key, 0x10)
+end
+
+export function run(): i64
+	local m: maps.Map
+	local key: [32]u8
+	local zero_key: [32]u8
+	_zero(&zero_key[0], 32)
+	local now: u64 = 1700000000
+
+	// Baseline valid cases.
+	_baseline(&m, &key[0])
+	if not maps.valid(&m, 7, &key[0], now, 3) then return 1 end
+	m.dial = false
+	if not maps.valid(&m, 7, &key[0], now, 3) then return 2 end
+	if not maps.valid(&m, 7, &key[0], now, 0) then return 3 end
+	if not maps.valid(&m, 7, &key[0], now, 1) then return 4 end
+	if not maps.valid(&m, 7, &key[0], m.expires - 1, 3) then return 5 end
+	m.expires = 1
+	if not maps.valid(&m, 7, &key[0], 0, 3) then return 6 end
+
+	// Valid IPv6, loopback, IPv4-mapped endpoints and CGNAT tunnel boundary octets.
+	_baseline(&m, &key[0])
+	_set_v6_doc(&m.endpoint, 2, 51820)
+	if not maps.valid(&m, 7, &key[0], now, 3) then return 7 end
+	_zero(&m.endpoint as *u8, sizeof(udp.UdpAddr))
+	m.endpoint.family = udp.AF_IPV6
+	m.endpoint.port = 51820
+	m.endpoint.ip[15] = 1
+	if not maps.valid(&m, 7, &key[0], now, 3) then return 8 end
+	_set_v4(&m.endpoint, 127, 0, 0, 1, 51820)
+	if not maps.valid(&m, 7, &key[0], now, 3) then return 9 end
+	_set_v6_mapped(&m.endpoint, 192, 0, 2, 2, 51820)
+	if not maps.valid(&m, 7, &key[0], now, 3) then return 10 end
+	_set_v4(&m.ours, 100, 64, 1, 0, 0)
+	_set_v4(&m.theirs, 100, 64, 0, 255, 0)
+	if not maps.valid(&m, 7, &key[0], now, 3) then return 11 end
+
+	// Keys differing only in the final byte must be accepted as distinct.
+	_baseline(&m, &key[0])
+	_fill_key(&m.peer_key[0], 0x10)
+	m.peer_key[31] ^= 1
+	if not maps.valid(&m, 7, &key[0], now, 3) then return 12 end
+
+	// Null pointers and zeroed Map.
+	_baseline(&m, &key[0])
+	if maps.valid(nil, 7, &key[0], now, 3) then return 13 end
+	if maps.valid(&m, 7, nil, now, 3) then return 14 end
+	local empty: maps.Map
+	_zero(&empty as *u8, sizeof(maps.Map))
+	if maps.valid(&empty, 0, &zero_key[0], 0, 0) then return 15 end
+
+	// Road ID checks and cross-Road isolation.
+	_baseline(&m, &key[0])
+	m.road_id = 0
+	if maps.valid(&m, 0, &key[0], now, 3) then return 16 end
+	if maps.valid(&m, 7, &key[0], now, 3) then return 17 end
+	m.road_id = 8
+	if maps.valid(&m, 7, &key[0], now, 3) then return 18 end
+
+	// Version checks (zero and rollback).
+	_baseline(&m, &key[0])
+	m.version = 0
+	if maps.valid(&m, 7, &key[0], now, 0) then return 19 end
+	m.version = 2
+	if maps.valid(&m, 7, &key[0], now, 3) then return 20 end
+
+	// Expiry checks (zero, exact boundary, past).
+	_baseline(&m, &key[0])
+	m.expires = 0
+	if maps.valid(&m, 7, &key[0], 0, 3) then return 21 end
+	m.expires = now
+	if maps.valid(&m, 7, &key[0], now, 3) then return 22 end
+	m.expires = now - 1
+	if maps.valid(&m, 7, &key[0], now, 3) then return 23 end
+
+	// Key checks (zero local/peer, mismatch at byte 0 and 31, self-peer).
+	_baseline(&m, &key[0])
+	_zero(&m.local_key[0], 32)
+	if maps.valid(&m, 7, &zero_key[0], now, 3) then return 24 end
+	_baseline(&m, &key[0])
+	key[0] ^= 1
+	if maps.valid(&m, 7, &key[0], now, 3) then return 25 end
+	key[0] ^= 1
+	key[31] ^= 1
+	if maps.valid(&m, 7, &key[0], now, 3) then return 26 end
+	_baseline(&m, &key[0])
+	_zero(&m.peer_key[0], 32)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 27 end
+	_baseline(&m, &key[0])
+	_fill_key(&m.peer_key[0], 0x10)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 28 end
+
+	// Tunnel address checks (family, non-zero port, 0/8, 127/8, 224+, identical).
+	_baseline(&m, &key[0])
+	m.ours.family = 0
+	if maps.valid(&m, 7, &key[0], now, 3) then return 29 end
+	_set_v6_doc(&m.ours, 1, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 30 end
+	_set_v4(&m.ours, 10, 10, 0, 1, 51820)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 31 end
+	_set_v4(&m.ours, 0, 10, 0, 1, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 32 end
+	_set_v4(&m.ours, 127, 0, 0, 1, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 33 end
+	_set_v4(&m.ours, 224, 0, 0, 1, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 34 end
+	_set_v4(&m.ours, 255, 255, 255, 255, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 35 end
+
+	_baseline(&m, &key[0])
+	m.theirs.family = 0
+	if maps.valid(&m, 7, &key[0], now, 3) then return 36 end
+	_set_v6_doc(&m.theirs, 2, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 37 end
+	_set_v4(&m.theirs, 10, 10, 0, 2, 1)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 38 end
+	_set_v4(&m.theirs, 0, 0, 0, 0, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 39 end
+	_set_v4(&m.theirs, 127, 0, 0, 2, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 40 end
+	_set_v4(&m.theirs, 224, 0, 0, 2, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 41 end
+	_set_v4(&m.theirs, 240, 0, 0, 2, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 42 end
+	_set_v4(&m.theirs, 10, 10, 0, 1, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 43 end
+
+	// Endpoint checks (zero port, bad family, unspecified, multicast, broadcast, mapped invalid).
+	_baseline(&m, &key[0])
+	m.endpoint.port = 0
+	if maps.valid(&m, 7, &key[0], now, 3) then return 44 end
+	_set_v6_doc(&m.endpoint, 2, 0)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 45 end
+	_set_v4(&m.endpoint, 192, 0, 2, 2, 51820)
+	m.endpoint.family = 0
+	if maps.valid(&m, 7, &key[0], now, 3) then return 46 end
+	m.endpoint.family = 99
+	if maps.valid(&m, 7, &key[0], now, 3) then return 47 end
+	_set_v4(&m.endpoint, 0, 0, 0, 0, 51820)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 48 end
+	_set_v4(&m.endpoint, 0, 1, 2, 3, 51820)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 49 end
+	_set_v4(&m.endpoint, 224, 0, 0, 1, 51820)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 50 end
+	_set_v4(&m.endpoint, 255, 255, 255, 255, 51820)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 51 end
+	_zero(&m.endpoint as *u8, sizeof(udp.UdpAddr))
+	m.endpoint.family = udp.AF_IPV6
+	m.endpoint.port = 51820
+	if maps.valid(&m, 7, &key[0], now, 3) then return 52 end
+	m.endpoint.ip[0] = 0xFF
+	m.endpoint.ip[1] = 0x02
+	m.endpoint.ip[15] = 1
+	if maps.valid(&m, 7, &key[0], now, 3) then return 53 end
+	_set_v6_mapped(&m.endpoint, 0, 0, 0, 0, 51820)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 54 end
+	_set_v6_mapped(&m.endpoint, 224, 0, 0, 1, 51820)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 55 end
+	_set_v6_mapped(&m.endpoint, 255, 255, 255, 255, 51820)
+	if maps.valid(&m, 7, &key[0], now, 3) then return 56 end
+
+	return 0
+end
+
+end

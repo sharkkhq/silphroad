@@ -11,6 +11,7 @@ import "std/crypto/random.asm" as random
 import "std/crypto/x25519.asm" as x25519
 import "std/enc/codec.asm" as codec
 import "peer.asm" as peer
+import "discover.asm" as discovery
 import "transport.asm" as transport
 
 struct Node
@@ -143,6 +144,7 @@ function run(node: *Node): i64
 end
 
 export function main(argc: u64, argv: **const u8, envp: **const u8): i64
+	if argc == 4 and strings.eq(argv[1], "discover") then return discovery.discover(argv[2], argv[3]) end
 	local node: Node
 	mem.zero(&node as *u8, sizeof(Node))
 	defer mem.secure_zero(&node as *u8, sizeof(Node))
