@@ -18,8 +18,11 @@ build/peer.asm: src/link/peer.hydro build/transport.asm
 build/node.asm: src/node/main.hydro build/peer.asm
 
 build/transport_tests.asm: tests/transport.hydro build/transport.asm
-build/tests.asm: tests/main.hydro build/road.asm build/link.asm build/transport_tests.asm
-build/road.asm build/link.asm build/transport.asm build/peer.asm build/node.asm build/tests.asm build/transport_tests.asm: $(HYDRO) | build
+build/peer_tests.asm: tests/peer.hydro build/peer.asm
+build/tests.asm: tests/main.hydro build/road.asm build/link.asm build/transport_tests.asm build/peer_tests.asm
+
+build/road.asm build/link.asm build/transport.asm build/peer.asm build/node.asm \
+  build/tests.asm build/transport_tests.asm build/peer_tests.asm: $(HYDRO) | build
 	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build --reproducible -o $@
 
 build/silphroad: src/node/main.asm build/node.asm
