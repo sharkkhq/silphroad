@@ -1,0 +1,42 @@
+module_version 0, 1, 0
+
+import "road.asm" as road
+import "link.asm" as link
+
+region text
+
+export function main(): i64
+	local viewer: road.Member
+	viewer.road_id = 1
+	viewer.node_id = 1
+	viewer.approved = true
+	local peer: road.Member
+	peer.road_id = 1
+	peer.node_id = 2
+	peer.approved = true
+	if not road.visible(&viewer, &peer, true) then return 1 end
+	if road.visible(&viewer, &peer, false) then return 2 end
+	if road.visible(&viewer, &viewer, true) then return 3 end
+	peer.road_id = 2
+	if road.visible(&viewer, &peer, true) then return 4 end
+	peer.road_id = 1
+	peer.approved = false
+	if road.visible(&viewer, &peer, true) then return 5 end
+
+	local data: [5]u8
+	data[0] = 1
+	data[1] = 0x80
+	data[2] = 2
+	data[3] = 3
+	data[4] = 4
+	local header: link.Header
+	header.kind = 9
+	header.payload_length = 7
+	if link.read_header(&data[0], 4, &header) then return 6 end
+	if header.kind ~= 9 or header.payload_length ~= 7 then return 7 end
+	if not link.read_header(&data[0], 5, &header) then return 8 end
+	if header.kind ~= 1 or header.payload_length ~= 0x80020304 then return 9 end
+	return 0
+end
+
+end

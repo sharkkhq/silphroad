@@ -1,0 +1,22 @@
+module_version 0, 1, 0
+
+export const HEADER_SIZE: usize = 5
+
+export struct Header
+	kind: u8
+	payload_length: u32
+end
+
+region text
+
+// Inspect the length before buffering the body. A partial header leaves out untouched.
+export function read_header(data: *const u8, length: usize, out: *Header): bool
+	if length < HEADER_SIZE then
+		return false
+	end
+	out.kind = data[0]
+	out.payload_length = ((data[1] as u32) << 24) | ((data[2] as u32) << 16) | ((data[3] as u32) << 8) | (data[4] as u32)
+	return true
+end
+
+end

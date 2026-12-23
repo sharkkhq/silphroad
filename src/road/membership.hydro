@@ -1,0 +1,18 @@
+module_version 0, 1, 0
+
+export struct Member
+	road_id: u64
+	node_id: u64
+	approved: bool
+end
+
+region text
+
+// Map visibility only. Service grants still need enforcement at the node.
+export function visible(viewer: *const Member, peer: *const Member, granted: bool): bool
+	return granted and viewer.approved and peer.approved and
+		viewer.road_id ~= 0 and viewer.road_id == peer.road_id and
+		viewer.node_id ~= 0 and peer.node_id ~= 0 and viewer.node_id ~= peer.node_id
+end
+
+end
