@@ -68,6 +68,7 @@ end
 // no enrollment, exactly as a fresh Road would leave them.
 function _migrate(s: *state.State, fd: i64): bool
 	local v1: StateV1
+	defer mem.secure_zero(&v1 as *u8, sizeof(StateV1))
 	if not read_record(fd, STATE_V1, &v1 as *u8, sizeof(StateV1)) then return false end
 	if v1.road_id == 0 or v1.version == 0 then return false end
 	mem.zero(s as *u8, sizeof(state.State))

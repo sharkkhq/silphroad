@@ -189,6 +189,8 @@ export function invite(s: *State, slot: usize): i64
 	if not _fill_invitation(s, slot) then
 		if was_valid then
 			mem.copy(&s.slots[slot].invitation[0], &saved[0], 32)
+		else
+			_consume_invitation(s, slot)
 		end
 		s.version -= 1
 		return ERR_RANDOM
@@ -322,10 +324,11 @@ end
 // 10.10.0.1..254; a slot dials every lower-numbered peer and listens for higher
 // ones. The output map is zeroed on every failure.
 export function issue_pair(s: *State, viewer: usize, peer: usize, expires: u64, out: *maps.Map): i64
-	if s == nil or out == nil or viewer >= SLOTS or peer >= SLOTS or viewer == peer or expires == 0 then
+	if out == nil then return ERR_INVALID end
+	mem.zero(out as *u8, sizeof(maps.Map))
+	if s == nil or viewer >= SLOTS or peer >= SLOTS or viewer == peer or expires == 0 then
 		return ERR_INVALID
 	end
-	mem.zero(out as *u8, sizeof(maps.Map))
 	if s.road_id == 0 then
 		return ERR_STATE
 	end
