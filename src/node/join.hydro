@@ -1,0 +1,457 @@
+// src/node/join.hydro — Remote invitation redemption over a separate pinned Hub channel.
+//
+// The joining node runs a dedicated peer.Peer handshake pinned to the Hub public key.
+// Its public key travels in clear in the join datagram prefix so the Hub can bind a
+// pinned responder session; the invitation is sent only inside authenticated transport,
+// bound to Road ID, node public key and slot. The Hub answers with an authenticated
+// status inside the same transport session.
+
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/fmt.asm" as fmt
+import "std/os/fs.asm" as osfs
+import "std/os/poll.asm" as poll
+import "std/os/time.asm" as clock
+import "std/net/udp.asm" as udp
+import "std/crypto/x25519.asm" as x25519
+import "cli.asm" as cli
+import "state.asm" as state
+import "peer.asm" as peer
+import "transport.asm" as transport
+
+// Datagram prefix: [tag][node public key 32]. The Hub response is raw Link wire,
+// matching the Hub's existing response framing.
+export const PREFIX_TAG: u8 = 251
+export const KEY_SIZE: usize = 32
+export const PREFIX_SIZE: usize = 1 + KEY_SIZE
+
+export const REQUEST_KIND: u8 = 1
+export const RESULT_KIND: u8 = 2
+// Request: kind, slot, 2 reserved zero bytes, road_id u64 LE, public key, invitation.
+export const REQUEST_SIZE: usize = 76
+export const REQUEST_PADDED: usize = 80
+// Result: kind, status byte; the transport pads the rest to 16 bytes.
+export const RESULT_SIZE: usize = 2
+export const RESULT_PADDED: usize = 16
+export const TIMEOUT_MS: u64 = 6000
+export const RETRY_MS: u64 = 1000
+
+export const STATUS_OK: u8 = 0
+export const STATUS_DENIED: u8 = 1
+export const STATUS_INVITE: u8 = 2
+export const STATUS_KEY: u8 = 3
+export const STATUS_ENDPOINT: u8 = 4
+export const STATUS_STATE: u8 = 5
+export const STATUS_IO: u8 = 6
+
+const assert(REQUEST_PADDED == ((REQUEST_SIZE + transport.PADDING - 1) / transport.PADDING) * transport.PADDING)
+const assert(RESULT_PADDED == ((RESULT_SIZE + transport.PADDING - 1) / transport.PADDING) * transport.PADDING)
+
+region text
+
+function _put_u64(dst: *u8, off: usize, v: u64)
+	local i: usize = 0
+	while i < 8 do
+		dst[off + i] = ((v >> ((i * 8) as u64)) & 0xFF) as u8
+		i += 1
+	end
+end
+
+function _get_u64(src: *const u8, off: usize): u64
+	local v: u64 = 0
+	local i: usize = 0
+	while i < 8 do
+		v |= (src[off + i] as u64) << ((i * 8) as u64)
+		i += 1
+	end
+	return v
+end
+
+function _zero_tail(src: *const u8, start: usize, stop: usize): bool
+	local i: usize = start
+	while i < stop do
+		if src[i] ~= 0 then
+			return false
+		end
+		i += 1
+	end
+	return true
+end
+
+function _copy_bytes(dst: *u8, src: *const u8, n: usize)
+	local i: usize = 0
+	while i < n do
+		dst[i] = src[i]
+		i += 1
+	end
+end
+
+export function write_prefix(dst: *u8, public_key: *const u8)
+	if dst == nil or public_key == nil then
+		return
+	end
+	dst[0] = PREFIX_TAG
+	_copy_bytes(&dst[1], public_key, KEY_SIZE)
+end
+
+export function read_prefix(src: *const u8, public_key: *u8): bool
+	if src == nil or public_key == nil then
+		return false
+	end
+	if src[0] ~= PREFIX_TAG then
+		return false
+	end
+	_copy_bytes(public_key, &src[1], KEY_SIZE)
+	return true
+end
+
+export function encode_request(dst: *u8, road_id: u64, slot: usize, public_key: *const u8, invitation: *const u8): bool
+	if dst == nil or public_key == nil or invitation == nil then
+		return false
+	end
+	if slot >= state.SLOTS then
+		return false
+	end
+	dst[0] = REQUEST_KIND
+	dst[1] = slot as u8
+	dst[2] = 0
+	dst[3] = 0
+	_put_u64(dst, 4, road_id)
+	_copy_bytes(&dst[12], public_key, 32)
+	_copy_bytes(&dst[44], invitation, 32)
+	return true
+end
+
+export function decode_request(src: *const u8, n: usize, road_id: *u64, slot: *usize, public_key: *u8, invitation: *u8): bool
+	if src == nil or road_id == nil or slot == nil or public_key == nil or invitation == nil then
+		return false
+	end
+	if n ~= REQUEST_PADDED then
+		return false
+	end
+	if src[0] ~= REQUEST_KIND or src[2] ~= 0 or src[3] ~= 0 then
+		return false
+	end
+	if not _zero_tail(src, REQUEST_SIZE, REQUEST_PADDED) then
+		return false
+	end
+	local index = src[1] as usize
+	if index >= state.SLOTS then
+		return false
+	end
+	road_id.* = _get_u64(src, 4)
+	slot.* = index
+	_copy_bytes(public_key, &src[12], 32)
+	_copy_bytes(invitation, &src[44], 32)
+	return true
+end
+
+export function encode_result(dst: *u8, status: u8)
+	if dst == nil then
+		return
+	end
+	dst[0] = RESULT_KIND
+	dst[1] = status
+end
+
+export function decode_result(src: *const u8, n: usize, status: *u8): bool
+	if src == nil or status == nil then
+		return false
+	end
+	if n ~= RESULT_PADDED then
+		return false
+	end
+	if src[0] ~= RESULT_KIND or src[1] > STATUS_IO then
+		return false
+	end
+	if not _zero_tail(src, RESULT_SIZE, RESULT_PADDED) then
+		return false
+	end
+	status.* = src[1]
+	return true
+end
+
+function _read_bytes(fd: i64, dst: *u8, n: usize): bool
+	local off: usize = 0
+	while off < n do
+		local got = osfs.read(fd, &dst[off], n - off)
+		if got == -4 then
+			continue
+		end
+		if got <= 0 then
+			return false
+		end
+		off += got as usize
+	end
+	return true
+end
+
+// Accept either the raw 32-byte token or the base64 text emitted by `road invite`
+// (44 bytes, optionally followed by one newline).
+function _read_invitation(path: *const u8, out: *u8): bool
+	local fd = osfs.open_ro(path)
+	if fd < 0 then
+		return false
+	end
+	defer osfs.close(fd)
+	local size = osfs.handle_size(fd)
+	if size == 32 then
+		return _read_bytes(fd, out, 32)
+	end
+	if size ~= 44 and size ~= 45 then
+		return false
+	end
+	local text: [45]u8
+	defer mem.secure_zero(&text[0], 45)
+	local used: usize = size as usize
+	if not _read_bytes(fd, &text[0], used) then
+		return false
+	end
+	if used == 45 then
+		if text[44] ~= 10 then
+			return false
+		end
+		used = 44
+	end
+	return cli.decode(&text[0], out)
+end
+
+function _send_join(socket: *const udp.UdpSocket, dst: *const udp.UdpAddr, data: *const u8, n: usize): bool
+	if n == 0 then
+		return false
+	end
+	return udp.send_to(socket, dst, data, n) == (n as isize)
+end
+
+function _finish(status: u8): i64
+	if status == STATUS_OK then
+		return 0
+	end
+	if status == STATUS_INVITE then
+		return cli.fail("join rejected: invitation invalid or already used\n")
+	end
+	if status == STATUS_KEY then
+		return cli.fail("join rejected: public key refused\n")
+	end
+	if status == STATUS_ENDPOINT then
+		return cli.fail("join rejected: endpoint not acceptable\n")
+	end
+	if status == STATUS_STATE then
+		return cli.fail("join rejected: Road state refused enrollment\n")
+	end
+	if status == STATUS_IO then
+		return cli.fail("join rejected: coordinator could not commit Road state\n")
+	end
+	return cli.fail("join rejected: request denied\n")
+end
+
+// argv: join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE < node.key (argc 8).
+export function run(argv: **const u8): i64
+	if argv == nil then
+		return cli.fail("invalid join arguments\n")
+	end
+	local bind_text = argv[2]
+	local hub_text = argv[3]
+	local hub_key_text = argv[4]
+	local road_text = argv[5]
+	local slot_text = argv[6]
+	local invite_path = argv[7]
+	if bind_text == nil or hub_text == nil or hub_key_text == nil or
+		road_text == nil or slot_text == nil or invite_path == nil then
+		return cli.fail("usage: silphroad join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE < node.key\n")
+	end
+	local bind: udp.UdpAddr
+	local hub_addr: udp.UdpAddr
+	if not udp.addr_parse(bind_text, strings.len(bind_text), &bind) or
+		not udp.addr_parse(hub_text, strings.len(hub_text), &hub_addr) then
+		return cli.fail("invalid UDP bind or hub address\n")
+	end
+	if hub_addr.port == 0 or bind.family ~= hub_addr.family then
+		return cli.fail("invalid UDP bind or hub address\n")
+	end
+	local hub_key: [32]u8
+	defer mem.secure_zero(&hub_key[0], 32)
+	if strings.len(hub_key_text) ~= 44 or not cli.decode(hub_key_text, &hub_key[0]) then
+		return cli.fail("invalid hub public key\n")
+	end
+	local road_id = cli.number(road_text)
+	if road_id == 0 then
+		return cli.fail("invalid Road ID\n")
+	end
+	local slot_num, slot_ok = fmt.parse_u64(slot_text, strings.len(slot_text))
+	if not slot_ok or slot_num >= (state.SLOTS as u64) then
+		return cli.fail("expected slot 0 to 253\n")
+	end
+	local slot = slot_num as usize
+	local invitation: [32]u8
+	defer mem.secure_zero(&invitation[0], 32)
+	if not _read_invitation(invite_path, &invitation[0]) then
+		return cli.fail("invalid invitation file\n")
+	end
+	local private_key: [32]u8
+	defer mem.secure_zero(&private_key[0], 32)
+	if not cli.read_key(&private_key[0]) then
+		return cli.fail("invalid node private key on stdin\n")
+	end
+	local public_key: [32]u8
+	if not x25519.pubkey(&public_key[0], &private_key[0]) then
+		return cli.fail("invalid node private key on stdin\n")
+	end
+	local request: [REQUEST_SIZE]u8
+	defer mem.secure_zero(&request[0], REQUEST_SIZE)
+	if not encode_request(&request[0], road_id, slot, &public_key[0], &invitation[0]) then
+		return cli.fail("invalid join request\n")
+	end
+	mem.secure_zero(&invitation[0], 32)
+
+	local socket: udp.UdpSocket
+	if udp.bind_addr(&socket, &bind) < 0 then
+		return cli.fail("UDP bind failed\n")
+	end
+	defer udp.close(&socket)
+	if udp.set_nonblock(&socket, true) < 0 then
+		return cli.fail("cannot set nonblocking UDP\n")
+	end
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then
+		return cli.fail("cannot open poller\n")
+	end
+	defer poll.close(&loop)
+	if poll.add(&loop, socket.fd as i64, poll.POLL_READ, 1) < 0 then
+		return cli.fail("cannot watch UDP\n")
+	end
+
+	local link: peer.Peer
+	mem.zero(&link as *u8, sizeof(peer.Peer))
+	defer mem.secure_zero(&link as *u8, sizeof(peer.Peer))
+	link.dial = true
+	mem.copy(&link.private_key[0], &private_key[0], 32)
+	mem.copy(&link.public_peer[0], &hub_key[0], 32)
+	mem.secure_zero(&private_key[0], 32)
+
+	local packet: [PREFIX_SIZE + transport.MTU]u8
+	defer mem.secure_zero(&packet[0], PREFIX_SIZE + transport.MTU)
+	write_prefix(&packet[0], &public_key[0])
+	local rx: [transport.MTU + 1]u8
+	local plain: [transport.MAX_PAYLOAD]u8
+	defer mem.secure_zero(&plain[0], transport.MAX_PAYLOAD)
+	local events: [1]poll.PollEvent
+
+	local started = clock.clock_monotonic_ns() / 1000000
+	local deadline = started + TIMEOUT_MS
+	local next_request = started
+	local established: bool = false
+	while true do
+		local now = clock.clock_monotonic_ns() / 1000000
+		if now >= deadline then
+			return cli.fail("join timed out\n")
+		end
+		if not established then
+			local n = peer.tick(&link, now, &packet[PREFIX_SIZE])
+			if n < 0 then
+				return cli.fail("join handshake failed\n")
+			end
+			if n > 0 then
+				if not _send_join(&socket, &hub_addr, &packet[0], PREFIX_SIZE + (n as usize)) then
+					return cli.fail("join send failed\n")
+				end
+			end
+		elseif now >= next_request then
+			local sealed = transport.seal(&link.current, &request[0], REQUEST_SIZE, &packet[PREFIX_SIZE], transport.MTU)
+			if sealed <= 0 then
+				return cli.fail("join request failed\n")
+			end
+			if not _send_join(&socket, &hub_addr, &packet[0], PREFIX_SIZE + (sealed as usize)) then
+				return cli.fail("join send failed\n")
+			end
+			next_request = now + RETRY_MS
+		end
+
+		now = clock.clock_monotonic_ns() / 1000000
+		if now >= deadline then
+			return cli.fail("join timed out\n")
+		end
+		local remaining = deadline - now
+		local wait_ms: u64 = 100
+		if remaining < wait_ms then
+			wait_ms = remaining
+		end
+		if wait_ms == 0 then
+			continue
+		end
+		local count = poll.wait(&loop, &events[0], 1, wait_ms as i32)
+		if count == -4 then
+			continue
+		end
+		if count < 0 then
+			return cli.fail("join poll failed\n")
+		end
+		if count == 0 then
+			continue
+		end
+
+		local drains: usize = 0
+		while drains < 16 do
+			drains += 1
+			local origin: udp.UdpAddr
+			local n = udp.recv_from(&socket, &rx[0], transport.MTU + 1, &origin)
+			if n == (udp.ERR_AGAIN as isize) then
+				break
+			end
+			if n < 0 then
+				return cli.fail("join receive failed\n")
+			end
+			if n == 0 then
+				continue
+			end
+			if not udp.addr_eq(&origin, &hub_addr) or n > (transport.MTU as isize) then
+				continue
+			end
+			now = clock.clock_monotonic_ns() / 1000000
+			if rx[0] ~= 4 then
+				if established then
+					continue
+				end
+				local res = peer.negotiate(&link, now, &rx[0], n as usize, &packet[PREFIX_SIZE])
+				if res < 0 then
+					return cli.fail("join handshake failed\n")
+				end
+				if res > 0 then
+					if not _send_join(&socket, &hub_addr, &packet[0], PREFIX_SIZE + (res as usize)) then
+						return cli.fail("join send failed\n")
+					end
+					established = true
+					local sealed = transport.seal(&link.current, &request[0], REQUEST_SIZE, &packet[PREFIX_SIZE], transport.MTU)
+					if sealed <= 0 then
+						return cli.fail("join request failed\n")
+					end
+					if not _send_join(&socket, &hub_addr, &packet[0], PREFIX_SIZE + (sealed as usize)) then
+						return cli.fail("join send failed\n")
+					end
+					next_request = now + RETRY_MS
+				end
+			else
+				if not established then
+					continue
+				end
+				local len = peer.receive(&link, now, &rx[0], n as usize, &plain[0])
+				if len < 0 then
+					continue
+				end
+				if len == 0 then
+					continue
+				end
+				local status: u8 = STATUS_DENIED
+				if not decode_result(&plain[0], len as usize, &status) then
+					return cli.fail("invalid join response\n")
+				end
+				return _finish(status)
+			end
+		end
+	end
+	return 0
+end
+
+end

@@ -2,6 +2,7 @@ module_version 0, 1, 0
 
 import "std/mem.asm" as mem
 import "std/str.asm" as strings
+import "std/os/fs.asm" as osfs
 import "std/os/poll.asm" as poll
 import "std/os/time.asm" as clock
 import "std/net/udp.asm" as udp
@@ -12,6 +13,7 @@ import "state.asm" as state
 import "store.asm" as store
 import "peer.asm" as peer
 import "transport.asm" as transport
+import "join.asm" as join
 
 const PREFIX_TAG: u8 = 250
 const PREFIX_SIZE: usize = 2
@@ -19,12 +21,20 @@ const MSG_MAP: u8 = 1
 const MSG_RELAY: u8 = 2
 const MAP_REQ_SIZE: usize = 16
 const MAP_TTL: u64 = 30
-const INNER_MTU: usize = 1280
-const RELAY_MAX: usize = ((2 + INNER_MTU + transport.PADDING - 1) / transport.PADDING) * transport.PADDING
+const INNER_MTU: usize = 1232
+const RELAY_HEADER: usize = 4
+const RELAY_MAX: usize = ((RELAY_HEADER + INNER_MTU + transport.PADDING - 1) / transport.PADDING) * transport.PADDING
 const WIRE_MAX: usize = PREFIX_SIZE + transport.MTU
+const JOIN_PREFIX_SIZE: usize = join.PREFIX_SIZE
+const JOIN_WIRE_MAX: usize = JOIN_PREFIX_SIZE + transport.MTU
+const RX_MAX: usize = JOIN_WIRE_MAX
+const JOIN_SLOTS: usize = 8
+const JOIN_TTL_MS: u64 = 10000
 const KEEPALIVE_MS: u64 = 25000
 const POLL_TIMEOUT_MS: i32 = 250
 const DRAIN_BUDGET: usize = 64
+const assert(RELAY_MAX == 1248)
+const assert(RELAY_MAX <= transport.MAX_PAYLOAD)
 
 struct Client
 	link: peer.Peer
@@ -35,6 +45,16 @@ struct Client
 	has_pending: bool
 end
 
+struct JoinSession
+	link: peer.Peer
+	endpoint: udp.UdpAddr
+	node_key: [32]u8
+	expires: u64
+	active: bool
+	done: bool
+	status: u8
+end
+
 struct Hub
 	private_key: [32]u8
 	socket: udp.UdpSocket
@@ -42,7 +62,8 @@ struct Hub
 	state: state.State
 	scratch: state.State
 	clients: [state.SLOTS]Client
-	rx: [WIRE_MAX + 1]u8
+	join: [JOIN_SLOTS]JoinSession
+	rx: [RX_MAX + 1]u8
 	plain: [transport.MAX_PAYLOAD]u8
 	tx: [transport.MTU]u8
 end
@@ -185,6 +206,234 @@ function _find_connected(hub: *const Hub, now: u64, origin: *const udp.UdpAddr):
 	return state.SLOTS
 end
 
+function _reset_join(js: *JoinSession)
+	mem.secure_zero(js as *u8, sizeof(JoinSession))
+end
+
+function _start_join(hub: *const Hub, js: *JoinSession, key: *const u8, now: u64)
+	_reset_join(js)
+	js.active = true
+	js.done = false
+	js.status = join.STATUS_DENIED
+	js.expires = now + JOIN_TTL_MS
+	mem.copy(&js.node_key[0], key, 32)
+	js.link.dial = false
+	mem.copy(&js.link.private_key[0], &hub.private_key[0], 32)
+	mem.copy(&js.link.public_peer[0], key, 32)
+end
+
+function _find_join_active(hub: *const Hub, key: *const u8): usize
+	local i: usize = 0
+	while i < JOIN_SLOTS do
+		local js = &hub.join[i]
+		if js.active and not js.done and mem.eq(&js.node_key[0], key, 32) then
+			return i
+		end
+		i += 1
+	end
+	return JOIN_SLOTS
+end
+
+function _alloc_join(hub: *Hub, key: *const u8, now: u64): usize
+	local i = _find_join_active(hub, key)
+	if i < JOIN_SLOTS then
+		return i
+	end
+	i = 0
+	while i < JOIN_SLOTS do
+		local js = &hub.join[i]
+		if js.active and js.done and mem.eq(&js.node_key[0], key, 32) then
+			_start_join(hub, js, key, now)
+			return i
+		end
+		i += 1
+	end
+	i = 0
+	while i < JOIN_SLOTS do
+		local js = &hub.join[i]
+		if not js.active or js.done or now >= js.expires then
+			_start_join(hub, js, key, now)
+			return i
+		end
+		i += 1
+	end
+	return JOIN_SLOTS
+end
+
+function _status_from_state(result: i64): u8
+	if result == state.OK then return join.STATUS_OK end
+	if result == state.ERR_INVITE then return join.STATUS_INVITE end
+	if result == state.ERR_KEY then return join.STATUS_KEY end
+	if result == state.ERR_ENDPOINT then return join.STATUS_ENDPOINT end
+	if result == state.ERR_STATE or result == state.ERR_VERSION then return join.STATUS_STATE end
+	return join.STATUS_DENIED
+end
+
+// Serialize join redemption with the local Road CLI: lock the directory, reload
+// under the lock, enroll at most once, save, and never auto-approve the member.
+function _perform_join(hub: *Hub, road_id: u64, slot: usize, key: *const u8, invitation: *const u8, endpoint: *const udp.UdpAddr): u8
+	if road_id == 0 or road_id ~= hub.state.road_id or slot >= state.SLOTS or
+		key == nil or invitation == nil or endpoint == nil then
+		return join.STATUS_DENIED
+	end
+	local now_sec = clock.clock_realtime_ns() / 1000000000
+	if now_sec == 0 or now_sec < hub.checked then
+		return join.STATUS_STATE
+	end
+	local dir = osfs.open_ro(".")
+	if dir < 0 then
+		return join.STATUS_IO
+	end
+	defer osfs.close(dir)
+	if osfs.flock(dir, osfs.LOCK_EX) ~= 0 then
+		return join.STATUS_IO
+	end
+	local s: state.State
+	mem.zero(&s as *u8, sizeof(state.State))
+	defer mem.secure_zero(&s as *u8, sizeof(state.State))
+	if not store.load(&s, false) then
+		return join.STATUS_STATE
+	end
+	if s.road_id ~= hub.state.road_id or s.version < hub.state.version then
+		return join.STATUS_STATE
+	end
+	local result = state.enroll(&s, slot, invitation, key, endpoint)
+	local status = _status_from_state(result)
+	if result == state.OK then
+		if not store.save(dir, &s) then
+			return join.STATUS_IO
+		end
+	end
+	mem.copy(&hub.state as *u8, &s as *const u8, sizeof(state.State))
+	hub.checked = now_sec
+	_sync_slots(hub)
+	return status
+end
+
+function _send_join_result(hub: *Hub, js: *JoinSession, origin: *const udp.UdpAddr, status: u8)
+	local res: [join.RESULT_SIZE]u8
+	join.encode_result(&res[0], status)
+	local sealed = transport.seal(&js.link.current, &res[0], join.RESULT_SIZE, &hub.tx[0], transport.MTU)
+	if sealed > 0 then
+		_send_raw(hub, origin, &hub.tx[0], sealed)
+	end
+end
+
+function _handle_join_control(hub: *Hub, js: *JoinSession, origin: *const udp.UdpAddr, plain_len: usize)
+	if js.done then
+		mem.secure_zero(&hub.plain[0], transport.MAX_PAYLOAD)
+		_send_join_result(hub, js, origin, js.status)
+		return
+	end
+	local road_id: u64 = 0
+	local slot: usize = 0
+	local public_key: [32]u8
+	local invitation: [32]u8
+	defer mem.secure_zero(&invitation[0], 32)
+	local status: u8 = join.STATUS_DENIED
+	if not join.decode_request(&hub.plain[0], plain_len, &road_id, &slot, &public_key[0], &invitation[0]) then
+		status = join.STATUS_DENIED
+	elseif _is_zero_key(&public_key[0]) or
+		not mem.ct_eq(&public_key[0], &js.node_key[0], 32) or
+		not mem.ct_eq(&public_key[0], &js.link.public_peer[0], 32) then
+		status = join.STATUS_KEY
+	else
+		status = _perform_join(hub, road_id, slot, &public_key[0], &invitation[0], origin)
+	end
+	mem.secure_zero(&hub.plain[0], transport.MAX_PAYLOAD)
+	js.done = true
+	js.status = status
+	_send_join_result(hub, js, origin, status)
+end
+
+function _handle_join_handshake(hub: *Hub, now: u64, key: *const u8, wire_len: usize, origin: *const udp.UdpAddr)
+	local fresh: bool = false
+	local si = _find_join_active(hub, key)
+	if si >= JOIN_SLOTS then
+		si = _alloc_join(hub, key, now)
+		if si >= JOIN_SLOTS then return end
+		fresh = true
+	end
+	local js = &hub.join[si]
+	local n = peer.negotiate(&js.link, now, &hub.rx[JOIN_PREFIX_SIZE], wire_len, &hub.tx[0])
+	if n > 0 then
+		if _send_raw(hub, origin, &hub.tx[0], n) then
+			mem.copy(&js.endpoint as *u8, origin as *const u8, sizeof(udp.UdpAddr))
+			js.expires = now + JOIN_TTL_MS
+		end
+	elseif n < 0 then
+		_reset_join(js)
+	elseif fresh and js.link.pending_until == 0 then
+		_reset_join(js)
+	end
+end
+
+function _find_join_transport(hub: *const Hub, key: *const u8, origin: *const udp.UdpAddr): usize
+	local i: usize = 0
+	while i < JOIN_SLOTS do
+		local js = &hub.join[i]
+		if js.active and mem.eq(&js.node_key[0], key, 32) and udp.addr_eq(&js.endpoint, origin) then
+			return i
+		end
+		i += 1
+	end
+	return JOIN_SLOTS
+end
+
+function _handle_join_transport(hub: *Hub, now: u64, key: *const u8, wire_len: usize, origin: *const udp.UdpAddr)
+	if wire_len < transport.HEADER_SIZE + transport.TAG_SIZE or wire_len > transport.MTU then return end
+	local wire = &hub.rx[JOIN_PREFIX_SIZE]
+	if _rd32(wire, 0) ~= transport.MESSAGE_TYPE then return end
+	local si = _find_join_transport(hub, key, origin)
+	if si >= JOIN_SLOTS then return end
+	local js = &hub.join[si]
+	local recv_idx = _rd32(wire, 4)
+	if js.link.pending_until ~= 0 and now < js.link.pending_until and js.link.pending.local_index == recv_idx then
+		local len = peer.receive(&js.link, now, wire, wire_len, &hub.plain[0])
+		if len < 0 then return end
+		if len > 0 then
+			_handle_join_control(hub, js, origin, len as usize)
+		end
+		return
+	end
+	if js.link.expires == 0 or now >= js.link.expires then return end
+	if recv_idx ~= js.link.current.local_index then return end
+	local len = peer.receive(&js.link, now, wire, wire_len, &hub.plain[0])
+	if len <= 0 then return end
+	_handle_join_control(hub, js, origin, len as usize)
+end
+
+function _handle_join_datagram(hub: *Hub, now: u64, n: usize, origin: *const udp.UdpAddr)
+	if n <= join.PREFIX_SIZE or n > JOIN_WIRE_MAX then return end
+	local key: [32]u8
+	defer mem.secure_zero(&key[0], 32)
+	if not join.read_prefix(&hub.rx[0], &key[0]) or _is_zero_key(&key[0]) then return end
+	local wire_len = n - join.PREFIX_SIZE
+	if hub.rx[join.PREFIX_SIZE] ~= 4 then
+		_handle_join_handshake(hub, now, &key[0], wire_len, origin)
+	else
+		_handle_join_transport(hub, now, &key[0], wire_len, origin)
+	end
+end
+
+function _tick_join(hub: *Hub, now: u64)
+	local i: usize = 0
+	while i < JOIN_SLOTS do
+		local js = &hub.join[i]
+		if js.active then
+			if now >= js.expires then
+				_reset_join(js)
+			else
+				local n = peer.tick(&js.link, now, &hub.tx[0])
+				if n > 0 then
+					_send_raw(hub, &js.endpoint, &hub.tx[0], n)
+				end
+			end
+		end
+		i += 1
+	end
+end
+
 function _handle_map_request(hub: *Hub, now: u64, source: usize)
 	local target = hub.plain[1] as usize
 	local m: maps.Map
@@ -210,9 +459,20 @@ function _handle_map_request(hub: *Hub, now: u64, source: usize)
 end
 
 function _handle_relay(hub: *Hub, now: u64, source: usize, plain_len: usize)
-	if plain_len <= 2 or plain_len > RELAY_MAX or plain_len > transport.MAX_PAYLOAD then return end
+	// Relay plaintext: [2, target, len_lo, len_hi, inner...]. The Hub rewrites
+	// target to the authenticated source slot before forwarding to the target.
+	if plain_len < RELAY_HEADER or plain_len > RELAY_MAX then return end
 	local target = hub.plain[1] as usize
 	if target >= state.SLOTS or target == source then return end
+	local inner_len = (hub.plain[2] as usize) | ((hub.plain[3] as usize) << 8)
+	if inner_len == 0 or inner_len > INNER_MTU then return end
+	local expected = ((RELAY_HEADER + inner_len + transport.PADDING - 1) / transport.PADDING) * transport.PADDING
+	if plain_len ~= expected then return end
+	local pad: usize = RELAY_HEADER + inner_len
+	while pad < plain_len do
+		if hub.plain[pad] ~= 0 then return end
+		pad += 1
+	end
 	if not _is_connected(&hub.clients[target], now) then return end
 	local tmp: maps.Map
 	if state.issue_pair(&hub.state, source, target, 1, &tmp) ~= state.OK then return end
@@ -220,8 +480,8 @@ function _handle_relay(hub: *Hub, now: u64, source: usize, plain_len: usize)
 	hub.plain[0] = MSG_RELAY
 	hub.plain[1] = source as u8
 	local dst = &hub.clients[target]
-	local sealed = transport.seal(&dst.link.current, &hub.plain[0], plain_len, &hub.tx[0], transport.MTU)
-	if _send_raw(hub, &dst.endpoint, &hub.tx[0], sealed) then
+	local sealed = transport.seal(&dst.link.current, &hub.plain[0], RELAY_HEADER + inner_len, &hub.tx[0], transport.MTU)
+	if sealed > 0 and _send_raw(hub, &dst.endpoint, &hub.tx[0], sealed) then
 		dst.link.keepalive = now + KEEPALIVE_MS
 	end
 end
@@ -282,6 +542,11 @@ function _handle_transport(hub: *Hub, now: u64, slot_hint: usize, wire_len: usiz
 end
 
 function _handle_datagram(hub: *Hub, now: u64, n: usize, origin: *const udp.UdpAddr)
+	if n < 1 then return end
+	if hub.rx[0] == join.PREFIX_TAG then
+		_handle_join_datagram(hub, now, n, origin)
+		return
+	end
 	if n <= PREFIX_SIZE or n > WIRE_MAX then return end
 	if hub.rx[0] ~= PREFIX_TAG then return end
 	local slot = hub.rx[1] as usize
@@ -298,7 +563,7 @@ function _drain_socket(hub: *Hub, now: u64)
 	local origin: udp.UdpAddr
 	local count: usize = 0
 	while count < DRAIN_BUDGET do
-		local n = udp.recv_from(&hub.socket, &hub.rx[0], WIRE_MAX + 1, &origin)
+		local n = udp.recv_from(&hub.socket, &hub.rx[0], RX_MAX + 1, &origin)
 		if n == (udp.ERR_AGAIN as isize) then break end
 		if n > 0 then
 			_handle_datagram(hub, now, n as usize, &origin)
@@ -337,6 +602,7 @@ export function run(bind_text: *const u8): i64
 		if not _reload(&hub) then return cli.fail("road.db missing, corrupt or rolled back\n") end
 		local now = clock.clock_monotonic_ns() / 1000000
 		_tick_all(&hub, now)
+		_tick_join(&hub, now)
 		local count = poll.wait(&loop, &events[0], 1, POLL_TIMEOUT_MS)
 		if count == -4 then count = 0 end // EINTR
 		if count < 0 then return cli.fail("poll failed\n") end
