@@ -198,16 +198,6 @@ h3 {
   color: var(--ink);
 }
 
-.subheading {
-  margin: 1.1rem 0 0.5rem;
-  font-family: var(--font-sans);
-  font-size: 0.78rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--ink-muted);
-}
-
 .mono {
   font-family: var(--font-mono);
 }
@@ -268,22 +258,6 @@ h3 {
   margin-bottom: 0.9rem;
 }
 
-.state-disclaimer {
-  margin: 0;
-  font-size: 0.8rem;
-  color: var(--ink-muted);
-  max-width: 34rem;
-}
-
-.field-note {
-  margin: 0 0 0.95rem;
-  padding: 0.65rem 0.8rem;
-  background: var(--card-alt);
-  border-radius: var(--radius-sm);
-  font-size: 0.86rem;
-  color: var(--ink-muted);
-}
-
 .field-hint {
   margin: 0.35rem 0 0;
   font-size: 0.8rem;
@@ -300,9 +274,9 @@ h3 {
 
 /* Overview Grid */
 .overview-grid {
-  margin: 0;
+  margin: 1rem 0 0;
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.75rem;
 }
 
@@ -314,11 +288,11 @@ h3 {
 }
 
 .stat-card-wide {
-  grid-column: span 3;
+  grid-column: span 2;
 }
 
 .stat-card-full {
-  grid-column: span 3;
+  grid-column: span 2;
 }
 
 .stat-card dt {
@@ -337,14 +311,6 @@ h3 {
   color: var(--ink);
 }
 
-.counts-line {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.35rem 0.65rem;
-  font-size: 0.84rem;
-  font-weight: 500;
-}
-
 .copyable-row {
   display: flex;
   align-items: center;
@@ -361,14 +327,6 @@ h3 {
 
 .key-value {
   letter-spacing: 0.02em;
-}
-
-/* Two-Column Band */
-.two-column-band {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1.15rem;
-  align-items: start;
 }
 
 /* Buttons */
@@ -391,7 +349,6 @@ h3 {
 
 .btn:focus-visible,
 input:focus-visible,
-select:focus-visible,
 summary:focus-visible {
   outline: 2px solid var(--gold);
   outline-offset: 2px;
@@ -409,17 +366,6 @@ summary:focus-visible {
 
 .btn-primary:hover:not(:disabled) {
   background: var(--gold-hover);
-}
-
-.btn-secondary {
-  background: var(--card-alt);
-  color: var(--gold);
-  border-color: var(--rule-strong);
-}
-
-.btn-secondary:hover:not(:disabled) {
-  background: var(--charcoal);
-  border-color: var(--gold);
 }
 
 .btn-outline {
@@ -478,12 +424,6 @@ summary:focus-visible {
   border: 1px solid transparent;
 }
 
-.badge-approved {
-  background: var(--sage-soft);
-  color: var(--sage);
-  border-color: var(--sage-border);
-}
-
 .badge-pending {
   background: var(--ochre-soft);
   color: var(--ochre);
@@ -496,11 +436,6 @@ summary:focus-visible {
   border-color: var(--rule);
 }
 
-.badge-red {
-  background: var(--red-soft);
-  color: var(--red);
-  border-color: var(--red-border);
-}
 
 /* Invite Form & Issued Card */
 .invite-form {
@@ -531,8 +466,7 @@ summary:focus-visible {
 }
 
 input[type="number"],
-.search-input,
-.select-input {
+.search-input {
   font-family: var(--font-sans);
   font-size: 0.9rem;
   color: var(--ink);
@@ -554,10 +488,6 @@ input[type="number"] {
   border: 1px solid var(--rule);
   border-radius: var(--radius-sm);
   padding: 0.42rem 0.6rem;
-}
-
-.invite-form .btn-primary {
-  margin-top: 1.48rem;
 }
 
 .issued-card {
@@ -586,18 +516,14 @@ input[type="number"] {
   margin-top: 0.75rem;
 }
 
-.secret-block-header {
+.secret-block-header,
+.connection {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
   margin-bottom: 0.3rem;
-}
-
-.secret-label {
-  font-size: 0.76rem;
-  font-weight: 700;
-  color: var(--ink);
 }
 
 .code-box {
@@ -739,40 +665,53 @@ input[type="number"] {
   accent-color: var(--gold);
 }
 
-/* Roster & Callouts */
-.roster-controls {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
+
+summary {
+  cursor: pointer;
+  color: var(--gold);
+  font-weight: 600;
+}
+
+#setup, #pending {
+  margin-bottom: 1.25rem;
+  padding: 1rem;
+  background: var(--canvas);
+  border-radius: var(--radius);
+}
+
+#setup p, #pending p, .secret-block {
+  font-size: 0.92rem;
+  color: var(--ink-muted);
+}
+
+.invite-form, .chip-list, .member-meta-grid, details > pre.code-box {
+  margin-top: 0.75rem;
+}
+
+#unused {
+  margin-top: 1rem;
+}
+
+.secret-block-header > span {
+  flex: 1 1 18rem;
+}
+
+.connection {
+  padding: 0.65rem;
+  background: var(--card);
+  border-radius: var(--radius-sm);
+}
+
+.roster-list + .field-hint {
+  margin-top: 1rem;
 }
 
 .search-input {
   min-width: 15rem;
 }
 
-.callout-strip {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.75rem;
-  margin-bottom: 1rem;
-}
-
-.callout-item {
-  padding: 0.65rem 0.8rem;
-  background: var(--card-alt);
-  border: 1px solid var(--rule);
-  border-radius: var(--radius-sm);
-  font-size: 0.83rem;
-  color: var(--ink-muted);
-}
-
-.callout-item strong {
-  color: var(--ink);
-}
-
-/* Matrix */
 .matrix-details {
-  margin-bottom: 1rem;
+  margin-top: 1rem;
   border: 1px solid var(--rule);
   border-radius: var(--radius-sm);
   background: var(--canvas);
@@ -984,40 +923,6 @@ input[type="number"] {
   margin-bottom: 0.2rem;
 }
 
-.grants-section-title {
-  margin: 0 0 0.45rem;
-  font-size: 0.76rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--ink-muted);
-}
-
-.peer-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: 0.84rem;
-}
-
-.peer-table th,
-.peer-table td {
-  padding: 0.45rem 0.55rem;
-  text-align: left;
-  vertical-align: middle;
-}
-
-.peer-table th {
-  font-size: 0.72rem;
-  text-transform: uppercase;
-  letter-spacing: 0.07em;
-  color: var(--ink-muted);
-  background: var(--card-alt);
-}
-
-.peer-table tbody tr:nth-child(even) {
-  background: var(--card-alt);
-}
-
 .peer-actions {
   display: flex;
   flex-wrap: wrap;
@@ -1025,30 +930,7 @@ input[type="number"] {
   justify-content: flex-end;
 }
 
-.relation-note {
-  display: block;
-  font-size: 0.76rem;
-  color: var(--ink-muted);
-  margin-top: 0.12rem;
-}
-
-/* Footer */
-.ledger-footer {
-  margin-top: 1.5rem;
-  padding-top: 0.85rem;
-  font-size: 0.8rem;
-  color: var(--ink-muted);
-  text-align: center;
-}
-
-.ledger-footer p {
-  margin: 0;
-}
-
-/* Responsive */
 @media (max-width: 900px) {
-  .two-column-band,
-  .callout-strip,
   .member-meta-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1103,39 +985,5 @@ input[type="number"] {
   .search-input {
     min-width: 0;
     width: 100%;
-  }
-
-  .roster-controls {
-    width: 100%;
-  }
-
-  .select-input {
-    width: 100%;
-  }
-
-  .peer-table,
-  .peer-table thead,
-  .peer-table tbody,
-  .peer-table th,
-  .peer-table td,
-  .peer-table tr {
-    display: block;
-  }
-
-  .peer-table thead {
-    display: none;
-  }
-
-  .peer-table tr {
-    padding: 0.55rem;
-  }
-
-  .peer-table td {
-    padding: 0.2rem 0;
-  }
-
-  .peer-actions {
-    justify-content: flex-start;
-    margin-top: 0.3rem;
   }
 }

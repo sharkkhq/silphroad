@@ -12,8 +12,7 @@
     verifiedKeys: new Map(), // slot -> public_key string checked by operator
     slotEditedByUser: false,
     filterText: "",
-    filterStatus: "all",
-    matrixTouched: false,
+    savingAccess: false,
     expanded: new Set(),
     request: 0
   };
@@ -45,10 +44,12 @@
     copyCommandBtn: document.getElementById("copy-command-btn"),
     copyInvitationBtn: document.getElementById("copy-invitation-btn"),
     invitedSlotsList: document.getElementById("invited-slots-list"),
-    pendingBadge: document.getElementById("pending-badge"),
+    addDevice: document.getElementById("add-device"),
+    setup: document.getElementById("setup"),
+    unused: document.getElementById("unused"),
+    pending: document.getElementById("pending"),
     pendingList: document.getElementById("pending-list"),
     rosterSearch: document.getElementById("roster-search"),
-    rosterFilter: document.getElementById("roster-filter"),
     matrixDetails: document.getElementById("matrix-details"),
     matrixContainer: document.getElementById("matrix-container"),
     rosterList: document.getElementById("roster-list")
@@ -175,7 +176,7 @@
     try {
       response = await fetch(path, options);
     } catch (_err) {
-      throw new Error("Network request failed. Check that the coordinator dashboard server is reachable.");
+      throw new Error("Check your network connection and try refreshing the page.");
     }
 
     const rawText = await response.text();
@@ -189,11 +190,10 @@
     }
 
     if (!response.ok) {
+      if (response.status === 401) throw new Error("Reload this page and sign in again.");
+      if (response.status === 409) throw new Error("The device or its permissions may have changed. Refresh and check before trying again.");
       if (data && typeof data.error === "string" && data.error.trim()) {
         throw new Error(data.error.trim());
-      }
-      if (response.status === 401) {
-        throw new Error("Authentication required (HTTP 401). Reload or enter HTTP Basic credentials.");
       }
       throw new Error("Request failed (HTTP " + response.status + (response.statusText ? " " + response.statusText : "") + ").");
     }
@@ -258,20 +258,8 @@
     return Boolean(member && member.grants.includes(peerSlot));
   }
 
-  function countMutualPairs(members) {
-    const bySlot = new Map(members.map((m) => [m.slot, m]));
-    let count = 0;
-    for (const a of members) {
-      for (const peerSlot of a.grants) {
-        if (peerSlot > a.slot) {
-          const b = bySlot.get(peerSlot);
-          if (b && hasGrant(b, a.slot)) {
-            count += 1;
-          }
-        }
-      }
-    }
-    return count;
+  function device(slot) {
+    return "Device " + (slot + 1);
   }
 
   function nextAvailableSlot(road) {
@@ -285,12 +273,7 @@
         return s;
       }
     }
-    for (let s = 0; s <= MAX_SLOT; s += 1) {
-      if (!used.has(s)) {
-        return s;
-      }
-    }
-    return 0;
+    return null;
   }
 
   function pruneVerifiedKeys(road) {
@@ -311,42 +294,32 @@
     }
   }
 
+  function resetAddress() {
+    state.slotEditedByUser = false;
+    document.getElementById("address-options").open = false;
+    els.unused.open = false;
+  }
+
   function updateInviteSlotHint() {
     const raw = els.inviteSlot.value.trim();
     const slot = raw === "" ? NaN : Number(raw);
     els.inviteSlotHint.classList.remove("is-warn", "is-error");
 
-    if (!isValidSlot(slot)) {
-      els.inviteSlotPreview.textContent = "Invalid slot";
-      els.inviteSlotHint.textContent = "Enter an integer slot between 0 and 253.";
-      els.inviteSlotHint.classList.add("is-error");
-      els.inviteSubmit.disabled = true;
-      return;
-    }
-
-    els.inviteSlotPreview.textContent = tunnelIp(slot);
-
     const road = state.road;
-    const busy = state.busyKeys.has("invite");
-    if (road) {
-      const enrolled = road.members.some((m) => m.slot === slot);
-      const alreadyInvited = road.invited.includes(slot);
-      if (enrolled) {
-        els.inviteSlotHint.textContent = "Slot " + slot + " is already enrolled and cannot be re-invited.";
-        els.inviteSlotHint.classList.add("is-error");
-        els.inviteSubmit.disabled = true;
-        return;
-      }
-      if (alreadyInvited) {
-        els.inviteSlotHint.textContent = "Slot " + slot + " already has an unused invitation. Issuing again replaces and invalidates the previous one.";
-        els.inviteSlotHint.classList.add("is-warn");
-        els.inviteSubmit.disabled = busy;
-        return;
-      }
+    const taken = road?.members.some(m => m.slot === slot);
+    const replacing = road?.invited.includes(slot);
+    els.inviteSlotPreview.textContent = tunnelIp(slot);
+    els.inviteSubmit.disabled = !road || !isValidSlot(slot) || taken || state.busyKeys.has("invite");
+    els.inviteSubmit.textContent = replacing ? "Replace invitation" : "Create invitation";
+    if (!isValidSlot(slot) || taken) {
+      els.inviteSlotHint.textContent = taken ? "That address is already in use. Choose another." : "Choose an address number from 0 to 253.";
+      els.inviteSlotHint.classList.add("is-error");
+    } else if (replacing) {
+      els.inviteSlotHint.textContent = "The previous code for " + device(slot) + " will stop working.";
+      els.inviteSlotHint.classList.add("is-warn");
+    } else {
+      els.inviteSlotHint.textContent = "This computer will appear as " + device(slot) + " (" + tunnelIp(slot) + ").";
     }
-
-    els.inviteSlotHint.textContent = "Available slot. Single-use invitation will be bound to slot " + slot + " (" + tunnelIp(slot) + ").";
-    els.inviteSubmit.disabled = busy;
   }
 
   function renderHeader() {
@@ -375,18 +348,8 @@
 
     const approvedCount = road.members.filter((m) => m.approved).length;
     const pendingCount = road.members.length - approvedCount;
-    const mutualPairs = countMutualPairs(road.members);
-
-    clearNode(els.roadCounts);
-    const items = [
-      approvedCount + " approved",
-      pendingCount + " pending",
-      road.invited.length + " invited",
-      mutualPairs + " mutual " + (mutualPairs === 1 ? "pair" : "pairs")
-    ];
-    for (const text of items) {
-      els.roadCounts.appendChild(el("span", null, text));
-    }
+    const invitations = road.invited.length;
+    els.roadCounts.textContent = `${approvedCount} approved · ${pendingCount} waiting for approval · ${invitations} unused invitation${invitations === 1 ? "" : "s"}`;
 
     if (road.hub) {
       els.hubEndpoint.textContent = road.hub;
@@ -408,36 +371,35 @@
   function renderInvitePanel() {
     const road = state.road;
 
-    if (!state.slotEditedByUser && road) {
-      els.inviteSlot.value = String(nextAvailableSlot(road));
-    }
+    if (!road) return;
+    const next = nextAvailableSlot(road);
+    const full = road.members.length > MAX_SLOT;
+    els.addDevice.disabled = full;
+    els.addDevice.textContent = full ? "Network full" : els.setup.hidden ? "Add device" : "Close setup";
+    els.addDevice.setAttribute("aria-expanded", String(!els.setup.hidden));
+    els.inviteForm.hidden = !!state.issuedInvite || (next === null && !state.slotEditedByUser);
+    if (next === null && !full) els.unused.open = true;
+    els.unused.hidden = !!state.issuedInvite || !road.invited.length;
+    if (!state.slotEditedByUser) els.inviteSlot.value = next ?? "";
     updateInviteSlotHint();
-
+    els.issuedCard.hidden = !state.issuedInvite;
+    els.issuedCommand.textContent = state.issuedInvite?.command ?? "";
+    els.issuedInvitation.textContent = state.issuedInvite?.invitation ?? "";
     if (state.issuedInvite) {
-      els.issuedCard.hidden = false;
-      els.issuedCardTitle.textContent =
-        "Slot " + state.issuedInvite.slot + " (" + tunnelIp(state.issuedInvite.slot) + ") Invitation Ready";
-      els.issuedCommand.textContent = state.issuedInvite.command || "";
-      els.issuedInvitation.textContent = state.issuedInvite.invitation || "";
+      els.issuedCardTitle.textContent = "Set up " + device(state.issuedInvite.slot);
     } else {
-      els.issuedCard.hidden = true;
-      els.issuedCommand.textContent = "";
-      els.issuedInvitation.textContent = "";
+      for (const details of els.issuedCard.querySelectorAll("details")) details.open = false;
     }
-
     clearNode(els.invitedSlotsList);
-    if (!road || road.invited.length === 0) {
-      els.invitedSlotsList.appendChild(el("span", "empty-inline", "No unused invitations."));
-      return;
-    }
-
     for (const slot of road.invited) {
       const chip = el("span", "slot-chip");
-      chip.appendChild(el("span", "mono", "Slot " + slot + " · " + tunnelIp(slot)));
+      chip.appendChild(el("span", "mono", device(slot) + " · " + tunnelIp(slot)));
       const reissueBtn = el("button", "slot-chip-btn", "Select");
       reissueBtn.type = "button";
       reissueBtn.addEventListener("click", () => {
         state.slotEditedByUser = true;
+        els.inviteForm.hidden = false;
+        document.getElementById("address-options").open = true;
         els.inviteSlot.value = String(slot);
         updateInviteSlotHint();
         els.inviteSlot.focus();
@@ -451,36 +413,22 @@
     const road = state.road;
     clearNode(els.pendingList);
 
-    if (!road) {
-      els.pendingBadge.textContent = "—";
-      els.pendingBadge.className = "badge badge-neutral";
-      els.pendingList.appendChild(el("p", "empty-state", "Loading pending enrollments…"));
-      return;
-    }
-
-    const pending = road.members.filter((m) => !m.approved);
-    els.pendingBadge.textContent = pending.length + " pending";
-    els.pendingBadge.className = pending.length > 0 ? "badge badge-pending" : "badge badge-approved";
-
-    if (pending.length === 0) {
-      els.pendingList.appendChild(el("p", "empty-state", "No enrolled members awaiting approval."));
-      return;
-    }
+    const pending = road ? road.members.filter(m => !m.approved) : [];
+    els.pending.hidden = !pending.length;
 
     for (const member of pending) {
       const card = el("article", "pending-card");
 
       const top = el("div", "pending-card-top");
       const title = el("div", "slot-title");
-      title.appendChild(el("span", "slot-tag", "Slot " + member.slot));
+      title.appendChild(el("span", "slot-tag", device(member.slot)));
       title.appendChild(el("span", "mono", tunnelIp(member.slot)));
       top.appendChild(title);
-      top.appendChild(el("span", "mono-value", member.endpoint || "No endpoint recorded"));
       card.appendChild(top);
 
       const keyBox = el("div", "key-box");
       const keyLabelRow = el("div", "key-box-label");
-      keyLabelRow.appendChild(el("span", null, "Enrolled Public Key (verify out of band)"));
+      keyLabelRow.appendChild(el("span", null, "Public key"));
       const copyBtn = el("button", "btn btn-ghost btn-xs", "Copy key");
       copyBtn.type = "button";
       copyBtn.addEventListener("click", () => copyText(member.public_key, copyBtn));
@@ -498,7 +446,7 @@
       const approveKey = "approve:" + member.slot;
       const isBusy = state.busyKeys.has(approveKey);
 
-      const approveBtn = el("button", "btn btn-primary btn-sm", isBusy ? "Approving…" : "Approve Slot " + member.slot);
+      const approveBtn = el("button", "btn btn-primary btn-sm", isBusy ? "Approving…" : "Approve device");
       approveBtn.type = "button";
       approveBtn.disabled = isBusy || !checkbox.checked || !member.public_key;
 
@@ -514,7 +462,7 @@
       approveBtn.addEventListener("click", () => handleApprove(member.slot, member.public_key));
 
       checkLabel.appendChild(checkbox);
-      checkLabel.appendChild(el("span", null, "I verified this public key out of band"));
+      checkLabel.appendChild(el("span", null, "I checked the entire key and it matches."));
       verifyRow.appendChild(checkLabel);
       verifyRow.appendChild(approveBtn);
       card.appendChild(verifyRow);
@@ -533,10 +481,6 @@
     }
 
     els.matrixDetails.hidden = false;
-    if (!state.matrixTouched) {
-      els.matrixDetails.open = road.members.length <= 16;
-    }
-
     if (!els.matrixDetails.open) return;
     const table = el("table", "matrix-table");
     const thead = document.createElement("thead");
@@ -566,8 +510,7 @@
         } else {
           const forward = hasGrant(viewer, peer.slot);
           const reverse = hasGrant(peer, viewer.slot);
-          const actionKey = "grant:" + viewer.slot + ":" + peer.slot;
-          const isBusy = state.busyKeys.has(actionKey);
+          const isBusy = state.savingAccess;
 
           const btn = document.createElement("button");
           btn.type = "button";
@@ -585,7 +528,7 @@
             btn.textContent = isBusy ? "…" : "·";
             btn.title = "No grant from Slot " + viewer.slot + " to Slot " + peer.slot + ". Click to grant.";
           }
-          btn.addEventListener("click", () => handleGrantToggle(viewer.slot, peer.slot, !forward));
+          btn.addEventListener("click", () => changeAccess([[viewer, peer]], !forward));
           td.appendChild(btn);
         }
         tr.appendChild(td);
@@ -598,18 +541,12 @@
   }
 
   function matchesFilter(member) {
-    if (state.filterStatus === "approved" && !member.approved) {
-      return false;
-    }
-    if (state.filterStatus === "pending" && member.approved) {
-      return false;
-    }
     const q = state.filterText.trim().toLowerCase();
     if (!q) {
       return true;
     }
     const haystack = [
-      String(member.slot),
+      device(member.slot),
       "slot " + member.slot,
       tunnelIp(member.slot),
       member.public_key,
@@ -625,20 +562,21 @@
     clearNode(els.rosterList);
 
     if (!road) {
-      els.rosterList.appendChild(el("p", "empty-state", "Loading coordinator ledger…"));
+      els.rosterList.appendChild(el("p", "empty-state", "Loading devices…"));
       return;
     }
 
-    if (road.members.length === 0) {
-      els.rosterList.appendChild(
-        el("p", "empty-state", "No members enrolled yet. Issue an invitation above to enroll the first host.")
-      );
+    const approved = road.members.filter(m => m.approved);
+    els.rosterSearch.hidden = !approved.length;
+    if (!approved.length) {
+      els.rosterList.appendChild(el("p", "empty-state", road.members.length
+        ? "Approve a device above to get started."
+        : "Choose Add device to invite your first Linux computer."));
       return;
     }
-
-    const filtered = road.members.filter(matchesFilter);
-    if (filtered.length === 0) {
-      els.rosterList.appendChild(el("p", "empty-state", "No enrolled members match the current filter."));
+    const filtered = approved.filter(matchesFilter);
+    if (!filtered.length) {
+      els.rosterList.appendChild(el("p", "empty-state", "No devices match your search."));
       return;
     }
 
@@ -649,37 +587,62 @@
 
       const header = el("div", "member-card-header");
       const ident = el("div", "member-ident");
-      ident.appendChild(el("span", "slot-tag", "Slot " + member.slot));
+      ident.appendChild(el("span", "slot-tag", device(member.slot)));
       ident.appendChild(el("span", "mono", tunnelIp(member.slot)));
-      ident.appendChild(
-        el(
-          "span",
-          member.approved ? "badge badge-approved" : "badge badge-pending",
-          member.approved ? "Approved" : "Pending Approval"
-        )
-      );
-      header.appendChild(ident);
-
-      const mutualCount = member.grants.filter((peerSlot) => {
-        const peer = bySlot.get(peerSlot);
-        return peer && hasGrant(peer, member.slot);
+      const count = member.grants.filter(slot => {
+        const peer = bySlot.get(slot);
+        return peer?.approved && hasGrant(peer, member.slot);
       }).length;
-      header.appendChild(
-        el(
-          "span",
-          "badge badge-neutral",
-          member.grants.length + " outgoing · " + mutualCount + " mutual"
-        )
-      );
+      ident.appendChild(el("span", "badge badge-neutral", count + (count === 1 ? " allowed connection" : " allowed connections")));
+      const expanded = state.expanded.has(member.slot);
+      const toggle = el("button", "btn btn-outline", expanded ? "Close" : "Manage");
+      toggle.setAttribute("aria-expanded", String(expanded));
+      toggle.setAttribute("aria-label", toggle.textContent + " " + device(member.slot));
+      toggle.addEventListener("click", () => {
+        if (expanded) state.expanded.delete(member.slot);
+        else state.expanded.add(member.slot);
+        renderRoster();
+        els.rosterList.children[filtered.indexOf(member)].querySelector("button").focus();
+      });
+      header.append(ident, toggle);
       card.appendChild(header);
+      els.rosterList.appendChild(card);
+      if (!expanded) continue;
 
       const body = el("div", "member-body");
-
+      card.appendChild(body);
+      body.appendChild(el("h3", null, "Which devices can connect to " + device(member.slot) + "?"));
+      if (approved.length === 1) {
+        body.appendChild(el("p", "empty-inline", "Add and approve another device to allow a connection."));
+      }
+      for (const peer of approved) {
+        if (peer === member) continue;
+        const forward = hasGrant(member, peer.slot);
+        const reverse = hasGrant(peer, member.slot);
+        const row = el("div", "connection");
+        row.appendChild(el("span", null, device(peer.slot) + " · " + tunnelIp(peer.slot)));
+        const actions = el("div", "peer-actions");
+        if (forward !== reverse) actions.appendChild(el("span", "badge badge-pending", "Incomplete permission"));
+        const action = enable => {
+          const button = el("button", enable ? "btn btn-outline" : "btn btn-danger-outline",
+            enable ? "Allow connection" : "Remove access");
+          button.disabled = state.savingAccess;
+          button.addEventListener("click", () => changeAccess([[member, peer], [peer, member]], enable));
+          actions.appendChild(button);
+        };
+        if (!forward || !reverse) action(true);
+        if (forward || reverse) action(false);
+        row.appendChild(actions);
+        body.appendChild(row);
+      }
+      const details = el("details");
+      details.appendChild(el("summary", null, "Device details"));
+      body.appendChild(details);
       const metaGrid = el("div", "member-meta-grid");
 
       const epBox = el("div", "meta-box");
       const epLabel = el("div", "meta-box-label");
-      epLabel.appendChild(el("span", null, "Recorded Endpoint"));
+      epLabel.appendChild(el("span", null, "Registered address · slot " + member.slot));
       epBox.appendChild(epLabel);
       epBox.appendChild(el("code", "mono-value", member.endpoint || "None recorded"));
       metaGrid.appendChild(epBox);
@@ -697,144 +660,7 @@
       keyBox.appendChild(el("code", "mono-value key-value", member.public_key || "—"));
       metaGrid.appendChild(keyBox);
 
-      body.appendChild(metaGrid);
-
-      if (road.members.length > 2) {
-        const expanded = state.expanded.has(member.slot);
-        const toggle = el("button", "btn btn-outline btn-sm", expanded ? "Hide grants" : "Manage grants");
-        toggle.type = "button";
-        toggle.setAttribute("aria-expanded", String(expanded));
-        toggle.addEventListener("click", () => {
-          if (expanded) state.expanded.delete(member.slot);
-          else state.expanded.add(member.slot);
-          renderRoster();
-        });
-        body.appendChild(toggle);
-        if (!expanded) {
-          card.appendChild(body);
-          els.rosterList.appendChild(card);
-          continue;
-        }
-      }
-      const otherMembers = road.members.filter((other) => other.slot !== member.slot);
-      const grantsTitle = el("h3", "grants-section-title", "Directed Visibility from Slot " + member.slot);
-      body.appendChild(grantsTitle);
-
-      if (otherMembers.length === 0) {
-        body.appendChild(el("p", "empty-inline", "Enroll another member to configure mutual peer grants."));
-      } else {
-        const table = el("table", "peer-table");
-        const thead = document.createElement("thead");
-        const htr = document.createElement("tr");
-        htr.appendChild(el("th", null, "Peer"));
-        htr.appendChild(el("th", null, "Visibility State"));
-        htr.appendChild(el("th", null, "Directed Action"));
-        thead.appendChild(htr);
-        table.appendChild(thead);
-
-        const tbody = document.createElement("tbody");
-        for (const peer of otherMembers) {
-          const forward = hasGrant(member, peer.slot);
-          const reverse = hasGrant(peer, member.slot);
-          const tr = document.createElement("tr");
-
-          const peerTd = document.createElement("td");
-          peerTd.appendChild(el("strong", "mono", "Slot " + peer.slot));
-          peerTd.appendChild(el("span", "relation-note mono", tunnelIp(peer.slot) + (peer.approved ? "" : " · pending approval")));
-          tr.appendChild(peerTd);
-
-          const statusTd = document.createElement("td");
-          if (forward && reverse) {
-            const bothApproved = member.approved && peer.approved;
-            statusTd.appendChild(el("span", "badge badge-approved", "Mutual (↔)"));
-            statusTd.appendChild(
-              el(
-                "span",
-                "relation-note",
-                bothApproved
-                  ? "Both directions granted and both slots approved."
-                  : "Both directions granted; waits until both slots are approved."
-              )
-            );
-          } else if (forward && !reverse) {
-            statusTd.appendChild(el("span", "badge badge-pending", "One-way (" + member.slot + " → " + peer.slot + ")"));
-            statusTd.appendChild(
-              el(
-                "span",
-                "relation-note",
-                "Slot " + peer.slot + " does not grant Slot " + member.slot + " yet."
-              )
-            );
-          } else if (!forward && reverse) {
-            statusTd.appendChild(el("span", "badge badge-pending", "One-way (" + peer.slot + " → " + member.slot + ")"));
-            statusTd.appendChild(
-              el(
-                "span",
-                "relation-note",
-                "Peer grants this slot; grant " + member.slot + " → " + peer.slot + " to complete mutual link."
-              )
-            );
-          } else {
-            statusTd.appendChild(el("span", "badge badge-neutral", "No grant"));
-          }
-          tr.appendChild(statusTd);
-
-          const actionsTd = document.createElement("td");
-          const actionsWrap = el("div", "peer-actions");
-
-          const fwdBusyKey = "grant:" + member.slot + ":" + peer.slot;
-          const fwdBusy = state.busyKeys.has(fwdBusyKey);
-
-          if (forward) {
-            const revokeBtn = el(
-              "button",
-              "btn btn-danger-outline btn-xs",
-              fwdBusy ? "Revoking…" : "Revoke " + member.slot + " → " + peer.slot
-            );
-            revokeBtn.type = "button";
-            revokeBtn.disabled = fwdBusy;
-            revokeBtn.addEventListener("click", () => handleGrantToggle(member.slot, peer.slot, false));
-            actionsWrap.appendChild(revokeBtn);
-
-            if (!reverse) {
-              const revBusyKey = "grant:" + peer.slot + ":" + member.slot;
-              const revBusy = state.busyKeys.has(revBusyKey);
-              const revBtn = el(
-                "button",
-                "btn btn-outline btn-xs",
-                revBusy ? "Granting…" : "Grant reverse (" + peer.slot + " → " + member.slot + ")"
-              );
-              revBtn.type = "button";
-              revBtn.disabled = revBusy;
-              revBtn.addEventListener("click", () => handleGrantToggle(peer.slot, member.slot, true));
-              actionsWrap.appendChild(revBtn);
-            }
-          } else {
-            const grantBtn = el(
-              "button",
-              reverse ? "btn btn-primary btn-xs" : "btn btn-outline btn-xs",
-              fwdBusy
-                ? "Granting…"
-                : reverse
-                  ? "Grant " + member.slot + " → " + peer.slot + " (complete mutual)"
-                  : "Grant " + member.slot + " → " + peer.slot
-            );
-            grantBtn.type = "button";
-            grantBtn.disabled = fwdBusy;
-            grantBtn.addEventListener("click", () => handleGrantToggle(member.slot, peer.slot, true));
-            actionsWrap.appendChild(grantBtn);
-          }
-
-          actionsTd.appendChild(actionsWrap);
-          tr.appendChild(actionsTd);
-          tbody.appendChild(tr);
-        }
-        table.appendChild(tbody);
-        body.appendChild(table);
-      }
-
-      card.appendChild(body);
-      els.rosterList.appendChild(card);
+      details.appendChild(metaGrid);
     }
   }
 
@@ -857,14 +683,18 @@
       const raw = await apiRequest("/api/road", "GET");
       if (request !== state.request) return;
       state.road = normalizeRoad(raw);
-      if (state.issuedInvite && !state.road.invited.includes(state.issuedInvite.slot)) state.issuedInvite = null;
+      if (state.issuedInvite && !state.road.invited.includes(state.issuedInvite.slot)) {
+        state.issuedInvite = null;
+        els.setup.hidden = true;
+      }
+      if (state.road.members.length > MAX_SLOT) els.setup.hidden = true;
       state.lastRefreshed = new Date();
       pruneVerifiedKeys(state.road);
       if (!silentNotice) {
         clearNotice();
       }
     } catch (err) {
-      if (request === state.request) showNotice("error", "Unable to load coordinator state", err.message);
+      if (request === state.request) showNotice("error", "Could not refresh devices", err.message);
     } finally {
       if (request === state.request) {
         state.loading = false;
@@ -897,12 +727,8 @@
         command: typeof data.command === "string" ? data.command : "",
         invitation: typeof data.invitation === "string" ? data.invitation : ""
       };
-      state.slotEditedByUser = false;
-      showNotice(
-        "success",
-        "Invitation issued for Slot " + slot,
-        "Copy the join command and single-use invitation separately; paste the invitation only when the TTY prompts for it."
-      );
+      resetAddress();
+      clearNotice();
       await loadRoad({ keepNotice: true });
     } catch (err) {
       showNotice("error", "Invite failed", err.message);
@@ -929,8 +755,8 @@
       state.verifiedKeys.delete(slot);
       showNotice(
         "success",
-        "Slot " + slot + " approved",
-        "Key verified and slot approved. Remember to configure mutual grants before expecting peer tunnels."
+        device(slot) + " approved",
+        "Choose Manage to allow connections to other approved devices."
       );
       await loadRoad({ keepNotice: true });
     } catch (err) {
@@ -941,34 +767,43 @@
     }
   }
 
-  async function handleGrantToggle(slot, peer, enable) {
-    const busyKey = "grant:" + slot + ":" + peer;
-    if (state.busyKeys.has(busyKey)) {
-      return;
-    }
-
-    state.busyKeys.add(busyKey);
+  async function changeAccess(directions, enable) {
+    if (state.savingAccess) return;
+    state.savingAccess = true;
     renderMatrix();
     renderRoster();
-
+    let completed = 0;
     try {
-      const endpoint = enable ? "/api/grant" : "/api/revoke";
-      await apiRequest(endpoint, "POST", { slot, peer });
-      showNotice(
-        "success",
-        enable ? "Grant added" : "Grant revoked",
-        (enable ? "Granted " : "Revoked ") + "directed visibility Slot " + slot + " → Slot " + peer + "."
-      );
-      await loadRoad({ keepNotice: true });
+      for (const [from, to] of directions) {
+        if (hasGrant(from, to.slot) === enable) continue;
+        await apiRequest(enable ? "/api/grant" : "/api/revoke", "POST", { slot: from.slot, peer: to.slot });
+        completed++;
+      }
+      const [from, to] = directions[0];
+      showNotice("success", directions.length === 1 ? "Permission updated" : enable ? "Connection allowed" : "Access removed",
+        device(from.slot) + " and " + device(to.slot));
     } catch (err) {
-      showNotice("error", enable ? "Grant failed" : "Revoke failed", err.message);
+      showNotice("error", completed ? "Only one permission was updated" : "Couldn't confirm the change", err.message);
     } finally {
-      state.busyKeys.delete(busyKey);
-      renderAll();
+      await loadRoad({ keepNotice: true });
+      state.savingAccess = false;
+      renderMatrix();
+      renderRoster();
     }
   }
 
   function bindEvents() {
+    els.addDevice.addEventListener("click", () => {
+      els.setup.hidden = !els.setup.hidden;
+      if (els.setup.hidden) resetAddress();
+      renderInvitePanel();
+    });
+    document.getElementById("check-device").addEventListener("click", async () => {
+      await loadRoad();
+      if (state.issuedInvite && els.alertBanner.hidden) {
+        showNotice("success", "Still waiting for the device", "Finish setup in Terminal, then refresh again.");
+      }
+    });
     els.refreshBtn.addEventListener("click", () => loadRoad());
     els.alertDismiss.addEventListener("click", clearNotice);
 
@@ -1013,15 +848,7 @@
       renderRoster();
     });
 
-    els.rosterFilter.addEventListener("change", () => {
-      state.filterStatus = els.rosterFilter.value;
-      renderRoster();
-    });
-
-    els.matrixDetails.addEventListener("toggle", () => {
-      state.matrixTouched = true;
-      renderMatrix();
-    });
+    els.matrixDetails.addEventListener("toggle", renderMatrix);
   }
 
   bindEvents();

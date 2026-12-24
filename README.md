@@ -1,8 +1,8 @@
-# Silphroad
+# Silph Road
 
 A self-hosted private mesh in Sapphire and Hydro. A **Road** is one private network. **Link** is the peer transport, usable without a Road or an account.
 
-**Status: experimental Linux x86-64 IPv4 mesh.** A self-hosted hub handles remote enrollment, expiring peer maps, UDP hole punching and relay fallback. Each node uses one TUN and one UDP socket. Static two-host tunnels also interoperate with Linux WireGuard. The mesh protocol is specific to Silphroad, not Tailscale or DERP. Not audited for production use.
+**Status: experimental Linux x86-64 IPv4 mesh.** A self-hosted hub handles remote enrollment, expiring peer maps, UDP hole punching and relay fallback. Each node uses one TUN and one UDP socket. Static two-host tunnels also interoperate with Linux WireGuard. The mesh protocol is specific to Silph Road, not Tailscale or DERP. Not audited for production use.
 
 ## Build
 
@@ -17,7 +17,7 @@ make dashboard-test       # HTTP API with real Road state (Node.js 22+)
 make install-integration  # isolated installer, hub and TUN; requires systemd-analyze, curl, script, ss
 make mesh-integration                       # hub, three nodes, NAT, relay, expiry and recovery
 make windows-test                           # Windows x64 Link tests; see tests/windows/README.md
-make integration                            # two static SilphRoad nodes
+make integration                            # two static Silph Road nodes
 MANAGED=1 make integration                  # renewal, expiry, rollback and withdrawal
 KERNEL_PEER=1 make integration              # Linux WireGuard responder
 KERNEL_PEER=1 KERNEL_DIAL=1 make integration # Linux WireGuard initiator
@@ -27,7 +27,7 @@ Integration uses isolated user, mount and network namespaces, `/dev/net/tun`, `i
 
 ## Dashboard and one-command installation
 
-The field ledger manages **one existing Road**. Initialize it and start the UDP hub as below; skip manually creating invitations if using the dashboard. Run the dashboard as the Road owner (not root) in that same private directory. The dependency-free Node.js 22+ server calls the Hydro CLI, never parses `road.db`, and needs only the hub **public** key. Use a dedicated HTTPS hostname, not a URL subdirectory.
+The dashboard manages **one existing Road**. Initialize it and start the UDP hub as below; skip manually creating invitations if using the dashboard. Run the dashboard as the Road owner (not root) in that same private directory. The dependency-free Node.js 22+ server calls the Hydro CLI, never parses `road.db`, and needs only the hub **public** key. Use a dedicated HTTPS hostname, not a URL subdirectory.
 
 ```sh
 umask 077
@@ -48,11 +48,11 @@ road.example.com {
 
 Do not expose the Road directory, enable CORS or log request/response bodies or Authorization headers. Restrict admin access at the proxy where possible. Only `GET /install.sh` and `GET /silphroad-linux-x86_64` are public. Restart the dashboard after rebuilding; downloads are pinned at startup. Login with HTTP Basic (`admin` and the generated password); use a private browser window and close it to clear cached credentials. A dashboard administrator controls the whole Road.
 
-1. Issue an invitation. Reissuing invalidates the old token. Fresh Roads already reserve invitations for slots 0 and 1; select either to rotate it. Give the recipient the command and separate secret privately. Verify the command's hub public key independently.
+1. Choose **Add device** → **Create invitation**. The dashboard picks a free address. Device numbers match the last part of the address (Device 1 is `10.10.0.1`, slot 0). Fresh Roads reserve invitations for slots 0 and 1. Replacing an unused invitation invalidates its old code. Give the recipient the command and separate secret privately. Verify the command's hub public key independently.
 2. On a Linux x86-64 host with systemd, TUN, Bash, sudo, curl, coreutils and iproute2, reserve UDP 51820, `sr0` and `10.10.0.0/24`. Apply firewall policy first. Review the command before running it as root. It verifies both SHA-256 digests, generates the private key locally, prompts without echo and installs `silphroad-mesh.service`. The hashes protect against changed downloads, not a compromised dashboard.
-3. Refresh the ledger and compare the **entire** public key printed by the client before approving. Grant both directions for each intended pair. The service requests maps for every other slot every five seconds; the hub still enforces approval and directed grants. This costs more traffic than a manual short peer list. The roster reports stored state, not live reachability. The startup version floor is pinned at invitation time; newer floors are memory-only. Raise the version in the unit before restarting if required.
+3. Choose **Refresh devices** and compare the **entire** public key printed by the client before approving. Choose **Manage** → **Allow connection** for each intended pair. **Remove access** reverses this. Each direction is saved separately; if interrupted, refresh and finish or remove the incomplete permission. Individual directions are under **Advanced network settings**. The service requests maps for every other slot every five seconds; the hub still enforces approval and directed grants. This costs more traffic than a manual short peer list. The roster reports stored state, not live reachability. The startup version floor is pinned at invitation time; newer floors are memory-only. Raise the version in the unit before restarting if required.
 
-Inspect `systemctl status silphroad-mesh` and `journalctl -u silphroad-mesh`. A lost join reply may mean the hub already committed. Never delete `/opt/silphroad/node.key` or reissue blindly. Compare `/opt/silphroad/silphroad pubkey < /opt/silphroad/node.key` with the ledger. If enrolled, review and install `/opt/silphroad/mesh.service` as `/etc/systemd/system/silphroad-mesh.service` if missing, then `systemctl daemon-reload && systemctl enable --now silphroad-mesh`. If not enrolled, retry the manual `join` below using that same key and a valid invitation. To stop the client, `systemctl disable --now silphroad-mesh`; revoke both grants independently on the Road.
+Inspect `systemctl status silphroad-mesh` and `journalctl -u silphroad-mesh`. A lost join reply may mean the hub already committed. Never delete `/opt/silphroad/node.key` or reissue blindly. Compare `/opt/silphroad/silphroad pubkey < /opt/silphroad/node.key` with the dashboard. If enrolled, review and install `/opt/silphroad/mesh.service` as `/etc/systemd/system/silphroad-mesh.service` if missing, then `systemctl daemon-reload && systemctl enable --now silphroad-mesh`. If not enrolled, retry the manual `join` below using that same key and a valid invitation. To stop the client, `systemctl disable --now silphroad-mesh`; revoke both grants independently on the Road.
 
 ### Management API
 

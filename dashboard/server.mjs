@@ -120,7 +120,7 @@ const server = createServer(async (req, res) => {
     if (req.headers.origin !== undefined && req.headers.origin !== origin) throw new RequestError(403, 'Unexpected origin');
     if (path !== '/install.sh' && path !== '/silphroad-linux-x86_64' &&
         !timingSafeEqual(auth, Buffer.from(digest(req.headers.authorization || '')))) {
-      res.setHeader('WWW-Authenticate', 'Basic realm="Silphroad"');
+      res.setHeader('WWW-Authenticate', 'Basic realm="Silph Road"');
       return send(401, { error: 'Admin login required' });
     }
     if (req.method === 'GET' && assets.has(path)) {

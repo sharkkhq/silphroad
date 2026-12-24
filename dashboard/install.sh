@@ -45,7 +45,7 @@ for ((i=0; i<254; i++)); do
 done
 cat > mesh.service <<EOF
 [Unit]
-Description=Silphroad mesh client (Road $road slot $slot)
+Description=Silph Road mesh client (Road $road slot $slot)
 After=network-online.target
 Wants=network-online.target
 
@@ -78,4 +78,4 @@ rm -f invitation
 chmod 644 "$unit"
 systemctl daemon-reload
 systemctl enable --now "$service"
-echo "Installed 10.10.0.$((slot+1)) on sr0. Verify and approve the key, then grant both directions in the dashboard."
+echo "Silph Road installed on Device $((slot+1)) (10.10.0.$((slot+1))). Refresh the dashboard, compare the public key above, then approve the device and choose its connections."

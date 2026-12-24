@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Silphroad — Coordinator Field Ledger</title>
+  <title>Devices | Silph Road</title>
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
 </head>
@@ -11,7 +11,7 @@
   <div class="page-shell">
     <header class="masthead">
       <div class="masthead-brand">
-        <svg class="insignia" viewBox="0 0 64 64" width="52" height="52" role="img" aria-label="Silphroad expedition insignia">
+        <svg class="insignia" viewBox="0 0 64 64" width="52" height="52" aria-hidden="true">
           <circle class="insignia-ring-outer" cx="32" cy="32" r="30" />
           <circle class="insignia-ring-inner" cx="32" cy="32" r="24" />
           <path class="insignia-ticks" d="M32 3v5M32 56v5M3 32h5M56 32h5M11.5 11.5l3.5 3.5M49 49l3.5 3.5M52.5 11.5L49 15M15 49l-3.5 3.5" />
@@ -23,16 +23,16 @@
           <circle class="insignia-center" cx="32" cy="32" r="3.2" />
         </svg>
         <div class="masthead-titles">
-          <h1>Silphroad Field Ledger</h1>
+          <h1>Silph Road</h1>
         </div>
       </div>
 
       <div class="masthead-controls">
         <div class="refresh-meta">
-          <span class="meta-label">State Snapshot</span>
+          <span class="meta-label">Last updated</span>
           <span id="last-refreshed" class="meta-value" aria-live="polite">Not yet loaded</span>
         </div>
-        <button id="refresh-btn" type="button" class="btn btn-primary">Refresh</button>
+        <button id="refresh-btn" type="button" class="btn btn-outline">Refresh</button>
       </div>
     </header>
 
@@ -45,140 +45,108 @@
     </div>
 
     <main class="ledger-main">
-      <section class="panel overview-panel" aria-labelledby="overview-heading">
+      <section class="panel" aria-labelledby="devices-heading">
         <div class="panel-header">
-          <h2 id="overview-heading">Road Overview</h2>
-          <p class="state-disclaimer">Coordinator state only — no live peer telemetry or reachability is inferred.</p>
+          <div>
+            <h2 id="devices-heading">Your devices</h2>
+            <p id="road-counts" class="field-hint" aria-live="polite">Loading devices…</p>
+          </div>
+          <button id="add-device" class="btn btn-primary" type="button" aria-controls="setup" aria-expanded="false" disabled>Add device</button>
         </div>
 
+        <div id="setup" hidden>
+          <h3>Add a Linux device</h3>
+          <p>You'll need administrator access on the new computer. Silph Road starts automatically after installation.</p>
+          <details>
+            <summary>System requirements</summary>
+            <p>Linux x86-64 with systemd, TUN, Bash, sudo, curl, coreutils and iproute2. Check your firewall first. Leave sr0, UDP port 51820 and 10.10.0.0/24 free.</p>
+          </details>
+          <form id="invite-form" class="invite-form" novalidate>
+            <div class="field-group">
+              <details id="address-options">
+                <summary>Choose a different address</summary>
+                <label for="invite-slot">Address number (slot 0–253)</label>
+                <div class="input-inline">
+                  <input id="invite-slot" name="slot" type="number" min="0" max="253" step="1" required inputmode="numeric">
+                  <span id="invite-slot-preview" class="slot-preview mono"></span>
+                </div>
+              </details>
+              <p id="invite-slot-hint" class="field-hint" aria-live="polite"></p>
+            </div>
+            <button id="invite-submit" type="submit" class="btn btn-primary">Create invitation</button>
+          </form>
+          <details id="unused">
+            <summary>Replace an unused invitation</summary>
+            <div id="invited-slots-list" class="chip-list"></div>
+          </details>
+          <div id="issued-card" class="issued-card" hidden>
+            <div class="issued-card-header">
+              <h3 id="issued-card-title"></h3>
+              <button id="issued-dismiss" type="button" class="btn btn-ghost btn-sm">Clear invitation</button>
+            </div>
+            <p class="issued-warning">Keep this code private. Once you clear it or leave this page, you can't see it again.</p>
+            <div class="secret-block">
+              <div class="secret-block-header">
+                <span>1. Open Terminal on the new computer. Paste this command and press Enter.</span>
+                <button id="copy-command-btn" type="button" class="btn btn-primary btn-sm">Copy command</button>
+              </div>
+              <details><summary>Review command</summary><pre id="issued-command" class="code-box"></pre></details>
+            </div>
+            <div class="secret-block">
+              <div class="secret-block-header">
+                <span>2. When asked for the invitation, paste this code and press Enter. It won't appear as you type.</span>
+                <button id="copy-invitation-btn" type="button" class="btn btn-primary btn-sm">Copy code</button>
+              </div>
+              <details><summary>Show code</summary><pre id="issued-invitation" class="code-box code-box-secret"></pre></details>
+            </div>
+            <p>3. Keep Terminal open to check the public key. Refresh this page's device list to approve the new device.</p>
+            <button id="check-device" type="button" class="btn btn-outline">Refresh devices</button>
+          </div>
+        </div>
+
+        <section id="pending" hidden>
+          <h3>Waiting for approval</h3>
+          <p>Compare the entire public key below with the one in Terminal on the new device. If they differ, don't approve it.</p>
+          <div id="pending-list" class="pending-list"></div>
+        </section>
+
+        <div class="panel-header">
+          <h3>Approved devices</h3>
+          <input id="roster-search" type="search" class="search-input" aria-label="Search approved devices" placeholder="Search devices" hidden>
+        </div>
+        <div id="roster-list" class="roster-list"></div>
+        <p class="field-hint">Permissions show which devices can connect, not which ones are online.</p>
+      </section>
+
+      <details class="panel">
+        <summary>Advanced network settings</summary>
         <dl class="overview-grid">
           <div class="stat-card">
-            <dt>Road ID</dt>
+            <dt>Network ID</dt>
             <dd id="road-id" class="mono">—</dd>
           </div>
           <div class="stat-card">
-            <dt>State Version</dt>
+            <dt>Version</dt>
             <dd id="road-version" class="mono">—</dd>
           </div>
-          <div class="stat-card">
-            <dt>Roster Summary</dt>
-            <dd id="road-counts" class="counts-line">—</dd>
-          </div>
           <div class="stat-card stat-card-wide">
-            <dt>Hub Endpoint</dt>
+            <dt>Server address</dt>
             <dd class="copyable-row">
               <code id="hub-endpoint" class="mono-value">—</code>
               <button id="copy-hub-btn" type="button" class="btn btn-ghost btn-xs" hidden>Copy</button>
             </dd>
           </div>
           <div class="stat-card stat-card-full">
-            <dt>Hub Public Key</dt>
+            <dt>Server public key</dt>
             <dd class="copyable-row">
               <code id="hub-key" class="mono-value key-value">—</code>
               <button id="copy-hub-key-btn" type="button" class="btn btn-ghost btn-xs" hidden>Copy</button>
             </dd>
           </div>
         </dl>
-      </section>
-
-      <div class="two-column-band">
-        <section class="panel invite-panel" aria-labelledby="invite-heading">
-          <h2 class="panel-header" id="invite-heading">Issue Invitation</h2>
-
-          <p class="field-note">
-            Assign a slot (<span class="mono">0–253</span>, mapped to tunnel <span class="mono">10.10.0.&lt;slot+1&gt;</span>) to mint a single-use invitation.
-            Install on Linux x86-64 with systemd. Reserve sr0, UDP 51820 and 10.10.0.0/24. Check firewall rules first: the service starts automatically. Paste the invitation only at the hidden prompt.
-          </p>
-
-          <form id="invite-form" class="invite-form" novalidate>
-            <div class="field-group">
-              <label for="invite-slot">Slot Number</label>
-              <div class="input-inline">
-                <input id="invite-slot" name="slot" type="number" min="0" max="253" step="1" required inputmode="numeric">
-                <span id="invite-slot-preview" class="slot-preview mono">10.10.0.1</span>
-              </div>
-              <p id="invite-slot-hint" class="field-hint"></p>
-            </div>
-            <button id="invite-submit" type="submit" class="btn btn-primary">Issue Invitation</button>
-          </form>
-
-          <div id="issued-card" class="issued-card" hidden>
-            <div class="issued-card-header">
-              <h3 id="issued-card-title">Slot Invitation Ready</h3>
-              <button id="issued-dismiss" type="button" class="btn btn-ghost btn-xs">Clear</button>
-            </div>
-            <p class="issued-warning">
-              This invitation is shown only once. Copy each item separately. Execute the command on the target host first, then paste the single-use invitation when the TTY prompts for it.
-            </p>
-            <div class="secret-block">
-              <div class="secret-block-header">
-                <span class="secret-label">1. Join Command (run in terminal)</span>
-                <button id="copy-command-btn" type="button" class="btn btn-secondary btn-xs">Copy command</button>
-              </div>
-              <pre id="issued-command" class="code-box"></pre>
-            </div>
-            <div class="secret-block">
-              <div class="secret-block-header">
-                <span class="secret-label">2. Single-Use Invitation (paste at TTY prompt)</span>
-                <button id="copy-invitation-btn" type="button" class="btn btn-primary btn-xs">Copy invitation</button>
-              </div>
-              <pre id="issued-invitation" class="code-box code-box-secret"></pre>
-            </div>
-          </div>
-
-          <div class="invited-slots-section">
-            <h3 class="subheading">Unused Invitations</h3>
-            <div id="invited-slots-list" class="chip-list">
-              <span class="empty-inline">None recorded.</span>
-            </div>
-          </div>
-        </section>
-
-        <section class="panel pending-panel" aria-labelledby="pending-heading">
-          <div class="panel-header">
-            <h2 id="pending-heading">Pending Approvals</h2>
-            <span id="pending-badge" class="badge badge-neutral">0 pending</span>
-          </div>
-
-          <p class="field-note">
-            Enrolled hosts remain inactive until approved. Before approving a slot, compare its full enrolled public key out of band against the key reported on the host itself; approval sends both slot and key to guard against key mismatch.
-          </p>
-
-          <div id="pending-list" class="pending-list">
-            <p class="empty-state">No enrolled members awaiting approval.</p>
-          </div>
-        </section>
-      </div>
-
-      <section class="panel roster-panel" aria-labelledby="roster-heading">
-        <div class="panel-header">
-          <h2 id="roster-heading">Enrolled Members &amp; Mutual Grants</h2>
-          <div class="roster-controls">
-            <label class="sr-only" for="roster-search">Filter members</label>
-            <input id="roster-search" type="search" class="search-input" placeholder="Filter by slot, IP, key, endpoint…">
-            <label class="sr-only" for="roster-filter">Filter by status</label>
-            <select id="roster-filter" class="select-input">
-              <option value="all">All members</option>
-              <option value="approved">Approved only</option>
-              <option value="pending">Pending approval</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="callout-strip">
-          <div class="callout-item">
-            <strong>Mutual Grants Required:</strong>
-            Grants are directed (<span class="mono">viewer → peer</span>). Granting slot A visibility of slot B does not let B see A. Two approved members can only connect when <em>both</em> <span class="mono">A → B</span> and <span class="mono">B → A</span> are granted.
-          </div>
-          <div class="callout-item">
-            <strong>Manual Snapshot Refresh:</strong>
-            Use <strong>Refresh</strong> to re-read <span class="mono">/api/road</span> after external enrollments or CLI changes. Mutations automatically reload the ledger.
-          </div>
-        </div>
-
         <details id="matrix-details" class="matrix-details" hidden>
           <summary class="matrix-summary">
-            <span>Pairwise Visibility Matrix</span>
+            <span>Individual permissions</span>
             <span id="matrix-legend" class="matrix-legend">
               <span class="legend-chip legend-mutual">↔ Mutual</span>
               <span class="legend-chip legend-oneway">→ Directed</span>
@@ -186,22 +154,12 @@
             </span>
           </summary>
           <p class="field-hint matrix-hint">
-            Rows are viewers (<span class="mono">slot</span>); columns are peers (<span class="mono">peer</span>). Click a cell to grant or revoke that single direction.
+            Numbers here are slot IDs, starting at 0. Select a cell to change whether the row can see the column. Both directions and both approvals are needed to connect. * means awaiting approval.
           </p>
           <div id="matrix-container" class="matrix-container"></div>
         </details>
-
-        <div id="roster-list" class="roster-list">
-          <p class="empty-state">Loading coordinator ledger…</p>
-        </div>
-      </section>
+      </details>
     </main>
-
-    <footer class="ledger-footer">
-      <p>
-        Silphroad Coordinator Ledger · Authenticated via browser HTTP Basic session · Displays authoritative coordinator state from <span class="mono">GET /api/road</span> without fabricated telemetry.
-      </p>
-    </footer>
   </div>
 </body>
 </html>
