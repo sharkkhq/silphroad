@@ -153,12 +153,12 @@ function control(m: *Mesh, data: *const u8, size: usize): bool
 end
 
 function _route_active(m: *const Mesh, r: *const Route, now: u64): bool
-	if m.hubless then return r.wanted end
-	return m.checked < r.expires and now < r.deadline
+	return r.wanted and (m.hubless or (m.checked < r.expires and now < r.deadline))
 end
 
 // Caller has verified the recipient, signature, revision and unique slots.
 export function configure_standalone(m: *Mesh, view: *const views.Manifest, key: *const u8): bool
+	if m == nil or view == nil or key == nil or view.peer_count > views.MAX_PEERS or (view.viewer_slot as usize) >= state.SLOTS then return false end
 	mem.zero(m as *u8, sizeof(Mesh))
 	m.hubless = true
 	m.slot = view.viewer_slot as usize
@@ -173,9 +173,11 @@ export function configure_standalone(m: *Mesh, view: *const views.Manifest, key:
 	local i: usize = 0
 	while i < view.peer_count do
 		local p = &view.peers[i]
+		if p.endpoint.family ~= udp.AF_IPV4 or p.endpoint.port == 0 or p.endpoint.ip[0] == 0 or p.endpoint.ip[0] >= 224 then return false end
 		if p.endpoint.ip[0] == 10 and p.endpoint.ip[1] == 10 and p.endpoint.ip[2] == 0 then return false end
 		if not x25519.shared_secret(&shared[0], key, &p.public_key[0]) then return false end
 		local slot = p.slot as usize
+		if slot >= state.SLOTS or slot == m.slot or m.routes[slot].wanted then return false end
 		local r = &m.routes[slot]
 		r.wanted = true
 		r.link.dial = m.slot > slot
@@ -777,9 +779,9 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 		if m.service then
 			_configure_os_dns(m)
 		elseif not m.dns_active then
-			cli.fail("standalone DNS unavailable on loopback\n")
+			cli.fail("warning: standalone DNS unavailable; use Road IP addresses\n")
 		elseif m.dns_port ~= 53 then
-			cli.fail("standalone DNS using 127.53.10.10:5354\n")
+			cli.fail("warning: standalone DNS using fallback 127.53.10.10:5354\n")
 		end
 	end
 	local buf: [65535]u8
