@@ -7,12 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- Managed Linux clients register matching service listeners, manage tunnel-only firewall exceptions, and advertise services to permitted peers over encrypted sessions. `silphroad services` lists remote services. Root can customize or disable management in `/etc/silphroad/firewall.conf`.
-
 ## [0.1.0] - 2026-12-24
 
 ### Added
+- Managed Linux clients register matching service listeners, manage tunnel-only firewall exceptions, and advertise services to permitted peers over encrypted sessions. `silphroad services` lists remote services. Root can customize or disable management in `/etc/silphroad/firewall.conf`.
 - **WireGuard/Noise IKpsk2 point-to-point tunnel**: Noise IKpsk2 handshakes, WireGuard AEAD data transport with bounded sliding replay windows, key rotation, pinned Linux TUN peers, and kernel WireGuard interoperability.
 - **Managed Roads & policy**: Persistent Road membership supporting up to 254 member slots, directed per-pair access grants, expiring managed tunnel maps, live lease renewal, rollback, and withdrawal.
 - **Multi-peer mesh with NAT traversal & UDP relay**: UDP Road coordinator hub, remote invitation redemption over a pinned hub channel, STUN endpoint discovery, direct path probing with automatic UDP relay fallback, and outage recovery.
