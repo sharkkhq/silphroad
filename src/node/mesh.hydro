@@ -44,7 +44,8 @@ export struct Mesh
 	checked: u64
 	next_map: u64
 	map_timeout: u64
-	report: bool
+	service: bool
+	roster: [16]u8
 	last_reply: u64
 	routes: [state.SLOTS]Route
 	socket: *udp.UdpSocket
@@ -176,7 +177,13 @@ function tick(m: *Mesh, now: u64): bool
 	end
 	if not send_hub(m, peer.tick(&m.control, now, &m.outer[2])) then return false end
 	local refresh = now >= m.next_map and now < m.control.expires
-	if refresh then m.next_map = now + 5000 end
+	if refresh then
+		m.next_map = now + 5000
+		if m.service then
+			m.roster[0] = 3
+			if random.fill_bytes(&m.roster[2], 14) ~= 0 or not control(m, &m.roster[0], 16) then return false end
+		end
+	end
 	local i: usize = 0
 	while i < state.SLOTS do
 		local r = &m.routes[i]
@@ -185,7 +192,9 @@ function tick(m: *Mesh, now: u64): bool
 			if refresh then
 				r.request[0] = 1
 				r.request[1] = i as u8
-				if random.fill_bytes(&r.request[2], 14) ~= 0 or not control(m, &r.request[0], 16) then return false end
+				if m.service then
+					mem.copy(&r.request[2], &m.roster[2], 14)
+				elseif random.fill_bytes(&r.request[2], 14) ~= 0 or not control(m, &r.request[0], 16) then return false end
 			end
 			if r.expires ~= 0 then
 				// Recover promptly if only the listening peer lost its session.
@@ -259,6 +268,20 @@ function incoming(m: *Mesh, now: u64, buf: *u8): bool
 	if len < 16 then return true end
 	local slot = m.plain[1] as usize
 	if slot >= state.SLOTS then return true end
+	// The roster can withdraw routes but only valid, unexpired maps enable them.
+	if m.plain[0] == 3 and len == 48 and mem.eq(&m.plain[0], &m.roster[0], 16) then
+		m.roster[0] = 0
+		m.last_reply = now
+		m.map_timeout = now + 11000
+		local i: usize = 0
+		while i < state.SLOTS do
+			if (m.plain[16 + (i >> 3)] & ((1 << (i & 7)) as u8)) == 0 then
+				m.routes[i].request[0] = 0
+				if m.routes[i].expires ~= 0 then withdraw(&m.routes[i]) end
+			end
+			i += 1
+		end
+	end
 	if m.plain[0] == 1 then update(m, slot, len as usize, now) end
 	if m.plain[0] == 2 then
 		local size = (m.plain[2] as usize) | ((m.plain[3] as usize) << 8)
@@ -301,7 +324,7 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 			if not tick(m, now) then return cli.fail("mesh handshake or control send failed\n") end
 			next_tick = now + 100
 		end
-		if m.report and now >= next_report then
+		if m.service and now >= next_report then
 			local report: cli.Presence
 			mem.zero(&report as *u8, sizeof(cli.Presence))
 			report.version = m.floor

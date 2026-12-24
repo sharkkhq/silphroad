@@ -176,7 +176,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	defer mem.secure_zero(&network as *u8, sizeof(mesh.Mesh))
 	if multi then
 		mem.zero(&network as *u8, sizeof(mesh.Mesh))
-		network.report = service
+		network.service = service
 		local start: u64 = 4
 		if automatic then start = 2 end
 		if not mesh.configure(&network, argc - start, &argv[start]) then return cli.fail("invalid mesh configuration or key\n") end

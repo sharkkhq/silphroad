@@ -208,4 +208,14 @@ head -c 100 shot.db > road.db
 reject road version
 head -c 7 shot.db > road.db
 reject road version
+# Legacy V2 fixture, Road 42 version 11, with no enrolled devices.
+{
+    printf '\123\122\123\062\201\151\337\343\052\000\000\000\000\000\000\000\013\000\000\000\000\000\000\000'
+    head -c 30424 /dev/zero
+} > road.db
+test "$(road version)" = 11
+road policy all
+test "$(road version)" = 12
+test "$(size road.db)" = 48744
+reject road policy unknown
 echo 'PASS: Road persistence, enrollment, grants, members and map isolation'

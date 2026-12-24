@@ -79,6 +79,7 @@ start=$(sed -n 's/^ExecStart=//p' "$unit")
 ip netns exec laptop "$bin" client 192.0.2.1:51800 "$pub" 42 5 1 0 < second.key &
 connected() { "$bin" status 2>/dev/null | grep -q 'Hub: Connected'; }
 peer_ready() { "$bin" status | grep -Fq 10.10.0.2; }
+no_peer() { connected && ! peer_ready; }
 seen() { "$bin" devices | grep -q 'workstation.*Connected'; }
 for attempt in 1 2; do
     (cd /run/silphroad-client && exec $start) &
@@ -87,6 +88,19 @@ for attempt in 1 2; do
     wait_for seen
     wait_for ping -c1 -W1 -q 10.10.0.2 >/dev/null
     wait_for peer_ready
+    if [ "$attempt" = 1 ]; then
+        # Count only 16-byte encrypted control requests, not relay traffic.
+        nft add table ip silph_test
+        nft 'add chain ip silph_test out { type filter hook output priority 0; }'
+        nft add rule ip silph_test out udp dport 51800 udp length 58 counter
+        sleep 6
+        polls=$(nft list chain ip silph_test out | awk '/counter packets/ {print $(NF-2)}')
+        [[ $polls = 1 || $polls = 2 ]]
+    else
+        "$bin" road revoke 0 1
+        wait_for no_peer
+        reject ping -c1 -W1 10.10.0.2
+    fi
     kill "$client"
     wait "$client" || test $? = 143
     "$bin" down

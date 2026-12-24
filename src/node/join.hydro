@@ -29,6 +29,7 @@ export const KEY_SIZE: usize = 32
 export const PREFIX_SIZE: usize = 1 + KEY_SIZE
 
 export const DISCOVER: u8 = 253
+export const DISCOVER_REPLY: u8 = 254
 export const REGISTER: u8 = 3
 export const LOOKUP: u8 = 4
 export const ASSIGN: u8 = 5
@@ -319,7 +320,7 @@ export function discover(text: *const u8): i64
 		if count < 0 then return cli.fail("hub poll failed\n") end
 		local reply: [50]u8
 		local from: udp.UdpAddr
-		if udp.recv_from(&socket, &reply[0], 50, &from) == 49 and udp.addr_eq(&from, &dst) and mem.eq(&query[0], &reply[0], 17) then return cli.print_key(&reply[17]) end
+		if udp.recv_from(&socket, &reply[0], 50, &from) == 49 and udp.addr_eq(&from, &dst) and reply[0] == DISCOVER_REPLY and mem.eq(&query[1], &reply[1], 16) then return cli.print_key(&reply[17]) end
 	end
 	return 1
 end
