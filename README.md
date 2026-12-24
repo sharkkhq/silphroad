@@ -75,7 +75,7 @@ Interactive setup uses Linux x86-64, root for installation, TUN, systemd, `/bin/
 
 ## Dashboard and one-command installation
 
-For design work, run `make preview` and open the printed loopback URL with the temporary admin login. Try changing permissions, approving Device 3 or creating invitations. No hub runs, so don't run the sample install command. Ctrl-C removes the temporary Road. Restart `make preview` after editing `dashboard/` to rebuild the embedded assets.
+For design work, run `make preview` and open the printed `127.0.0.1` URL with the temporary admin login. Preview starts an isolated local loopback hub with sample devices (`jumpgate`, `workstation`, `macbook-pro`, and pending `field-laptop`) so live presence, approvals, permissions, policy toggling and invitations can be exercised end-to-end. Ctrl-C stops both processes and removes the temporary Road. Restart `make preview` after editing `dashboard/` to rebuild the embedded assets.
 
 The dashboard manages **one existing Road**. Initialize it and start the UDP hub as below; skip manually creating invitations if using the dashboard. Run the dashboard as the Road owner (not root) in that same private directory. Run `make dashboard` in the source checkout. The static Linux x86-64 executable uses the same Road storage, lock and policy as the CLI and needs only the hub **public** key. It runs without Node.js, a separate client binary or a web asset directory. The UDP hub remains a separate process. Use a dedicated HTTPS hostname, not a URL subdirectory.
 
@@ -96,7 +96,7 @@ road.example.com {
 }
 ```
 
-Do not expose the Road directory, enable CORS or log request/response bodies or Authorization headers. Restrict admin access at the proxy where possible. Only `GET /install.sh` and `GET /silphroad-linux-x86_64` are public. Rebuild and restart the dashboard after changing web assets, the installer or client. The dashboard hashes the embedded downloads at startup. Login with HTTP Basic (`admin` and the generated password); use a private browser window and close it to clear cached credentials. A dashboard administrator controls the whole Road.
+Do not expose the Road directory, enable CORS or log request/response bodies or Cookie/CSRF headers. Restrict admin access at the proxy where possible. The static UI shell, vendored fonts, `GET /install.sh` and `GET /silphroad-linux-x86_64` are public; all Road data and mutations live behind authenticated `/api/*` endpoints. Rebuild and restart the dashboard after changing web assets, the installer or client. The dashboard hashes the embedded downloads at startup. Sign in on the web page with `admin` and the generated password to receive an `HttpOnly; SameSite=Strict; Secure` (`__Host-silph_session`) cookie and an in-memory CSRF token. Eight consecutive failed logins trigger a 30-second lockout. A dashboard administrator controls the whole Road.
 
 Choose **Add device** to download the client and see the `up` command and hub key. For the separate, pre-provisioned invitation workflow:
 
@@ -108,14 +108,19 @@ Inspect `systemctl status silphroad-mesh` and `journalctl -u silphroad-mesh`. A 
 
 ### Management API
 
-Use the same Basic credentials over HTTPS. POST bodies are `application/json`, up to 4096 bytes. Supply only the listed fields. Slots are integers 0–253. Successful writes return `{}` unless noted. Errors return JSON `{error}` (400 invalid fields, 401 auth, 403 origin, 409 policy conflict, 413 size, 415 content type, 500 coordinator failure, 503 Road busy; retry after one second). Check state before retrying an uncertain mutation.
+Sign in via `POST /api/login` (`{"username":"admin","password":"..."}`) over HTTPS to obtain the `__Host-silph_session` cookie and `csrf` token. Include the cookie on all `/api/*` requests and send `X-CSRF-Token` on every authenticated `POST` (including `POST /api/logout`). POST bodies are `application/json`, up to 4096 bytes. Supply only the listed fields. Slots are integers 0–253. Successful writes return `{}` unless noted. Errors return JSON `{error}` (400 invalid fields, 401 auth, 403 origin or CSRF, 409 policy conflict, 413 size, 415 content type, 429 login rate limit, 500 coordinator failure, 503 Road busy; retry after one second). Check state before retrying an uncertain mutation.
 
 | Method and path | Input and result |
 | --- | --- |
-| `GET /api/road` | `id` and `version` as decimal strings, `hub`, `hub_key`, optional `policy` (`all`, otherwise manual), `invited` slot numbers and `members` with `slot`, optional `name`, `public_key`, `endpoint`, `approved`, `grants` (outgoing slot numbers). No secrets. |
+| `GET /api/session` | `{authenticated}` (plus `username` and `csrf` when signed in). |
+| `POST /api/login` | `username`, `password` → sets `HttpOnly; SameSite=Strict; Secure` session cookie and returns `{authenticated, username, csrf}`. |
+| `POST /api/logout` | Invalidates the current session and clears the session cookie. |
+| `GET /api/road` | Supports `If-None-Match` / `ETag` (`304 Not Modified`). Returns `id` and `version` as decimal strings, `now` (Unix seconds), `hub`, `hub_key`, `hub_online`, `presence_fresh`, `policy` (`all` or `manual`), `invited` slot numbers and `members` with `slot`, optional `name`, `public_key`, `endpoint`, `approved`, `connected`, optional pending `expires`, `grants` (outgoing slot numbers). No secrets. |
 | `POST /api/invite` | `slot` → `command`, `invitation` (shown once) |
 | `POST /api/enroll` | `slot`, `public_key`, `endpoint` (IPv4:port), `invitation`; manual admin enrollment only. Installed clients use encrypted UDP `join`, never admin credentials. |
 | `POST /api/approve` | `slot`, `public_key` |
+| `POST /api/remove` | `slot`, `public_key` (rejects pending requests or removes approved devices) |
+| `POST /api/policy` | `policy` (`all` or `manual`) |
 | `POST /api/grant`, `POST /api/revoke` | `slot`, `peer` (directed) |
 | `POST /api/map` | `slot`, `peer`, `ttl` (positive integer seconds) → `map` (base64 binary map for `managed`) |
 

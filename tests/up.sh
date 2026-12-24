@@ -47,8 +47,11 @@ hub=192.0.2.1:51800
 "$bin" genkey > admin.key
 "$api" https://example.com "$hub" "$pub" < admin.key > listen &
 wait_for grep -q Listening listen
+csrf=$(curl -qfsS -D login.hdr -H 'Content-Type: application/json' -d "{\"username\":\"admin\",\"password\":\"$(cat admin.key)\"}" http://127.0.0.1:8080/api/login | sed -n 's/.*"csrf":"\([^"]*\)".*/\1/p')
+cookie=$(sed -n 's/^Set-Cookie: \([^;]*\);.*/\1/p' login.hdr | tr -d '\r')
 request() {
-    printf 'user = "admin:%s"\n' "$(cat admin.key)" | curl -qfsS -K - "http://127.0.0.1:8080/api/$@"
+    local op=$1; shift
+    curl -qfsS -H "Cookie: $cookie" -H "X-CSRF-Token: $csrf" "http://127.0.0.1:8080/api/$op" "$@"
 }
 key=/var/lib/silphroad/node.key
 unit=/etc/systemd/system/silphroad-client.service

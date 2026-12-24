@@ -16,7 +16,6 @@ const password = randomBytes(32).toString('hex');
 const origin = 'https://road.example.com';
 const hub = '192.0.2.1:51800';
 const hubKey = key();
-const auth = { Authorization: 'Basic ' + Buffer.from('admin:' + password).toString('base64') };
 const id = '9007199254740993';
 const zeroKey = 'A'.repeat(43) + '=';
 
@@ -43,6 +42,20 @@ function checkSecurityHeaders(res) {
   assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
   assert.equal(res.headers.get('content-security-policy'),
     "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'");
+  assert.equal(res.headers.get('www-authenticate'), null, 'HTTP Basic Auth must never be advertised');
+}
+
+function writePresence(directory, currentVersion, connectedSlots) {
+  // cli.Presence: until_sec: u64, version: u64, connected: bool (1 byte), peers: [254]u8, pad to 272 bytes
+  const buf = Buffer.alloc(272);
+  const untilSec = BigInt(Math.floor(Date.now() / 1000) + 10);
+  buf.writeBigUInt64LE(untilSec, 0);
+  buf.writeBigUInt64LE(BigInt(currentVersion), 8);
+  buf[16] = 1;
+  for (const slot of connectedSlots) {
+    buf[17 + slot] = 1;
+  }
+  writeFileSync(join(directory, '.presence'), buf);
 }
 
 async function stopServer(child) {
@@ -113,8 +126,16 @@ try {
   assert.equal(stderr, '', 'dashboard must start without stderr output');
   base = 'http://' + listening.slice('Listening on '.length);
 
-  async function raw(path, { method = 'GET', headers = {}, body, sendAuth = true, originHeader = origin } = {}) {
-    const requestHeaders = { ...(sendAuth ? auth : {}), ...headers };
+  let sessionCookie = '';
+  let csrfToken = '';
+
+  async function raw(path, { method = 'GET', headers = {}, body, sendAuth = true, sendCsrf = true, originHeader = origin } = {}) {
+    const requestHeaders = {};
+    if (sendAuth && sessionCookie) requestHeaders.Cookie = sessionCookie;
+    if (sendAuth && sendCsrf && csrfToken && method !== 'GET' && method !== 'HEAD') {
+      requestHeaders['X-CSRF-Token'] = csrfToken;
+    }
+    Object.assign(requestHeaders, headers);
     if (originHeader !== undefined) requestHeaders.Origin = originHeader;
     const res = await fetch(base + path, { method, headers: requestHeaders, body, redirect: 'manual' });
     const buffer = Buffer.from(await res.arrayBuffer());
@@ -122,6 +143,18 @@ try {
     let json;
     try { json = text ? JSON.parse(text) : undefined; } catch { json = undefined; }
     return { status: res.status, headers: res.headers, buffer, text, json };
+  }
+
+  async function login(username = 'admin', pw = password) {
+    const res = await raw('/api/login', {
+      method: 'POST',
+      sendAuth: false,
+      sendCsrf: false,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password: pw })
+    });
+    checkSecurityHeaders(res);
+    return res;
   }
 
   async function api(op, data, status = 200, options = {}) {
@@ -143,6 +176,120 @@ try {
     return res.json;
   }
 
+  // Public static shell, fonts, installer and client binary load without authentication.
+  for (const [path, type] of [
+    ['/', 'text/html'],
+    ['/style.css', 'text/css'],
+    ['/app.js', 'text/javascript'],
+    ['/install.sh', 'text/plain'],
+    ['/silphroad-linux-x86_64', 'application/octet-stream']
+  ]) {
+    const res = await raw(path, { sendAuth: false });
+    assert.equal(res.status, 200, path);
+    assert.equal(res.headers.get('content-type'), type, path);
+    checkSecurityHeaders(res);
+  }
+  const css = await raw('/style.css', { sendAuth: false });
+  const fonts = [...css.text.matchAll(/url\("([^"]+\.woff2)"\)/g)];
+  assert.equal(fonts.length, 4);
+  for (const [, path] of fonts) {
+    const res = await raw(path, { sendAuth: false });
+    assert.equal(res.status, 200, path);
+    assert.equal(res.headers.get('content-type'), 'font/woff2');
+    assert.equal(res.buffer.toString('ascii', 0, 4), 'wOF2');
+    checkSecurityHeaders(res);
+  }
+
+  const install = await raw('/install.sh', { sendAuth: false });
+  assert.deepEqual(install.buffer, readFileSync(resolve('dashboard/install.sh')));
+  const client = await raw('/silphroad-linux-x86_64', { sendAuth: false });
+  assert.deepEqual(client.buffer, readFileSync(bin));
+  const installHash = createHash('sha256').update(install.buffer).digest('hex');
+  const clientHash = createHash('sha256').update(client.buffer).digest('hex');
+  assert.notEqual(installHash, clientHash);
+
+  // Unauthenticated session check and rejection of HTTP Basic Auth / bad cookies / evil origins.
+  {
+    const sess = await raw('/api/session', { sendAuth: false });
+    assert.equal(sess.status, 200);
+    checkSecurityHeaders(sess);
+    assert.deepEqual(sess.json, { authenticated: false });
+  }
+  const basicHeader = 'Basic ' + Buffer.from('admin:' + password).toString('base64');
+  for (const headers of [
+    {},
+    { Authorization: basicHeader },
+    { Cookie: '__Host-silph_session=' + '0'.repeat(64) },
+    { Cookie: 'silph_session=' + 'a'.repeat(64) },
+    { Cookie: '__Host-silph_session_extra=' + 'a'.repeat(64) }
+  ]) {
+    const res = await raw('/api/road', { sendAuth: false, headers });
+    assert.equal(res.status, 401, JSON.stringify(headers));
+    checkSecurityHeaders(res);
+    assert.equal(typeof res.json?.error, 'string');
+  }
+  assert.equal((await raw('/install.sh', { sendAuth: false, originHeader: 'https://evil.example' })).status, 403);
+  assert.equal((await raw('/api/login', {
+    method: 'POST', sendAuth: false, originHeader: 'https://evil.example',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password })
+  })).status, 403);
+
+  // Login validation and failure handling.
+  assert.equal((await raw('/api/login', {
+    method: 'POST', sendAuth: false, headers: { 'Content-Type': 'text/plain' },
+    body: JSON.stringify({ username: 'admin', password })
+  })).status, 415);
+  for (const body of ['', '{}', '{"username":"admin"}', '{"username":"","password":"x"}', '{"username":"admin","password":"x","extra":1}']) {
+    const res = await raw('/api/login', {
+      method: 'POST', sendAuth: false, headers: { 'Content-Type': 'application/json' }, body
+    });
+    assert.equal(res.status, 400, body);
+  }
+  assert.equal((await login('admin', 'wrong-password')).status, 401);
+  assert.equal((await login('root', password)).status, 401);
+
+  // Successful login issues __Host-silph_session with Secure/HttpOnly/SameSite=Strict + CSRF token.
+  {
+    const res = await login();
+    assert.equal(res.status, 200, res.text);
+    assert.equal(res.json?.authenticated, true);
+    assert.equal(res.json?.username, 'admin');
+    assert.match(res.json?.csrf || '', /^[0-9a-f]{64}$/);
+    const sc = res.headers.get('set-cookie') || '';
+    const match = sc.match(/^__Host-silph_session=([0-9a-f]{64}); Path=\/; HttpOnly; SameSite=Strict; Secure$/);
+    assert(match, `unexpected Set-Cookie: ${sc}`);
+    sessionCookie = '__Host-silph_session=' + match[1];
+    csrfToken = res.json.csrf;
+  }
+
+  // Authenticated session check and sibling cookies work.
+  {
+    const sess = await raw('/api/session', {
+      sendAuth: false,
+      headers: { Cookie: 'other=1; ' + sessionCookie + '; tail=2' }
+    });
+    assert.equal(sess.status, 200);
+    assert.deepEqual(sess.json, { authenticated: true, username: 'admin', csrf: csrfToken });
+  }
+
+  // Origin check and CSRF enforcement.
+  assert.equal((await raw('/api/road', { originHeader: 'https://evil.example' })).status, 403);
+  assert.equal((await raw('/api/road', { originHeader: origin })).status, 200);
+  assert.equal((await raw('/api/road', { originHeader: undefined })).status, 200);
+  assert.equal((await raw('/api/policy', {
+    method: 'POST', sendCsrf: false, headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ policy: 'all' })
+  })).status, 403);
+  assert.equal((await raw('/api/policy', {
+    method: 'POST', sendCsrf: false,
+    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': '0'.repeat(64) },
+    body: JSON.stringify({ policy: 'all' })
+  })).status, 403);
+  assert.equal((await raw('/api/logout', {
+    method: 'POST', sendCsrf: false, headers: { 'Content-Type': 'application/json' }, body: '{}'
+  })).status, 403);
+
   // A partial request and another process holding the Road lock must not block downloads.
   const stalled = connect(Number(new URL(base).port), '127.0.0.1');
   await once(stalled, 'connect');
@@ -150,8 +297,9 @@ try {
   const holder = spawn('flock', ['.', 'sh', '-c', 'echo locked; read release'], { cwd });
   try {
     await once(holder.stdout, 'data');
-    const busy = await fetch(base + '/api/road', { headers: auth, signal: AbortSignal.timeout(2000) });
+    const busy = await fetch(base + '/api/road', { headers: { Cookie: sessionCookie }, signal: AbortSignal.timeout(2000) });
     assert.equal(busy.status, 503);
+    assert.equal(busy.headers.get('retry-after'), '1');
     assert.equal((await raw('/install.sh', { sendAuth: false })).status, 200);
   } finally {
     stalled.destroy();
@@ -159,59 +307,6 @@ try {
     await once(holder, 'exit');
   }
 
-  // Authentication, public downloads and origin enforcement.
-  for (const path of ['/', '/api/road', '/style.css', '/app.js']) {
-    const res = await raw(path, { sendAuth: false });
-    assert.equal(res.status, 401, path);
-    checkSecurityHeaders(res);
-    assert.equal(res.headers.get('www-authenticate'), 'Basic realm="Silph Road"');
-  }
-  for (const Authorization of [
-    undefined, '', 'Basic', 'Bearer token',
-    'Basic ' + Buffer.from('admin:wrong').toString('base64'),
-    'Basic ' + Buffer.from('root:' + password).toString('base64'),
-    auth.Authorization.slice(0, -1)
-  ]) {
-    const headers = Authorization === undefined ? {} : { Authorization };
-    const res = await raw('/api/road', { sendAuth: false, headers });
-    assert.equal(res.status, 401, JSON.stringify(Authorization));
-    assert.equal(res.headers.get('www-authenticate'), 'Basic realm="Silph Road"');
-  }
-  assert.equal((await raw('/api/road', { originHeader: 'https://evil.example' })).status, 403);
-  assert.equal((await raw('/api/road', { originHeader: origin })).status, 200);
-  assert.equal((await raw('/api/road', { originHeader: undefined })).status, 200);
-  assert.equal((await raw('/install.sh', { sendAuth: false, originHeader: 'https://evil.example' })).status, 403);
-
-  const install = await raw('/install.sh', { sendAuth: false });
-  assert.equal(install.status, 200);
-  assert.equal(install.headers.get('content-type'), 'text/plain');
-  checkSecurityHeaders(install);
-  assert.deepEqual(install.buffer, readFileSync(resolve('dashboard/install.sh')));
-  const client = await raw('/silphroad-linux-x86_64', { sendAuth: false });
-  assert.equal(client.status, 200);
-  assert.equal(client.headers.get('content-type'), 'application/octet-stream');
-  checkSecurityHeaders(client);
-  assert.deepEqual(client.buffer, readFileSync(bin));
-  const installHash = createHash('sha256').update(install.buffer).digest('hex');
-  const clientHash = createHash('sha256').update(client.buffer).digest('hex');
-  assert.notEqual(installHash, clientHash);
-
-  for (const [path, type] of [['/', 'text/html'], ['/style.css', 'text/css'], ['/app.js', 'text/javascript']]) {
-    const res = await raw(path);
-    assert.equal(res.status, 200, path);
-    assert.equal(res.headers.get('content-type'), type);
-    checkSecurityHeaders(res);
-  }
-  const css = await raw('/style.css');
-  const fonts = [...css.text.matchAll(/url\("([^"]+\.woff2)"\)/g)];
-  assert.equal(fonts.length, 4);
-  for (const [, path] of fonts) {
-    assert.equal((await raw(path, { sendAuth: false })).status, 401);
-    const res = await raw(path);
-    assert.equal(res.status, 200);
-    assert.equal(res.headers.get('content-type'), 'font/woff2');
-    assert.equal(res.buffer.toString('ascii', 0, 4), 'wOF2');
-  }
   for (const path of ['/road.db', '/index.html', '/fonts/nope.woff2', '/api/road/']) {
     const res = await raw(path);
     assert.equal(res.status, 404, path);
@@ -262,8 +357,31 @@ try {
     assert.equal(record.subarray(126, 158).toString('base64'), expected.peerKey);
   }
 
-  const initial = await api('road');
-  assert.deepEqual(initial, { id, version: '1', hub, hub_key: hubKey, members: [], invited: [0, 1] });
+  // Initial snapshot + ETag / 304 Not Modified checks.
+  const initialRes = await raw('/api/road');
+  assert.equal(initialRes.status, 200);
+  checkSecurityHeaders(initialRes);
+  const initialEtag = initialRes.headers.get('etag');
+  assert.match(initialEtag || '', /^"[0-9a-f]{16}"$/);
+  const initial = initialRes.json;
+  assert.equal(typeof initial.now, 'number');
+  assert(initial.now > 1700000000);
+  const { now: _initialNow, ...initialCore } = initial;
+  assert.deepEqual(initialCore, {
+    id, version: '1', hub, hub_key: hubKey,
+    hub_online: false, presence_fresh: false, policy: 'manual',
+    members: [], invited: [0, 1]
+  });
+
+  // Strong and weak ETag both yield 304 Not Modified with empty body.
+  for (const inm of [initialEtag, 'W/' + initialEtag]) {
+    const notMod = await raw('/api/road', { headers: { 'If-None-Match': inm } });
+    assert.equal(notMod.status, 304, inm);
+    assert.equal(notMod.headers.get('etag'), initialEtag);
+    assert.equal(notMod.buffer.length, 0);
+    checkSecurityHeaders(notMod);
+  }
+  assert.equal((await raw('/api/road', { headers: { 'If-None-Match': '"0000000000000000"' } })).status, 200);
 
   // Malformed fields and bodies must be rejected without changing state.
   for (const slot of [254, 255, -1, '0', null, true, {}, [], 0.5]) await api('invite', { slot }, 400);
@@ -287,6 +405,9 @@ try {
     assert.equal(res.status, 404, `${method} ${path}`);
     assert.equal(typeof res.json?.error, 'string');
   }
+  for (const badPolicy of [{ policy: 'auto' }, { policy: '' }, { policy: true }, { policy: 'all', extra: 1 }, {}]) {
+    await api('policy', badPolicy, 400);
+  }
 
   const validKey = key();
   for (const public_key of [
@@ -296,8 +417,10 @@ try {
     '!' + validKey.slice(1), ' '.repeat(43) + '=', null, 1, {}
   ]) {
     await api('approve', { slot: 0, public_key }, 400);
+    await api('remove', { slot: 0, public_key }, 400);
   }
   await api('approve', { slot: 0, public_key: validKey }, 409);
+  await api('remove', { slot: 0, public_key: validKey }, 409);
 
   for (const endpoint of [
     '', '192.0.2.2', '192.0.2.2:', '192.0.2.2:0', '192.0.2.2:65536',
@@ -320,7 +443,16 @@ try {
   for (const ttl of [0, -1, 1.5, '60', null, true, 9007199254740992, 0.1]) {
     await api('map', { slot: 0, peer: 1, ttl }, 400);
   }
-  assert.deepEqual(await checkVersion(), initial);
+  {
+    const { now: _n, ...afterBad } = await checkVersion();
+    assert.deepEqual(afterBad, initialCore);
+  }
+
+  // Policy toggle works and bumps version.
+  await write('policy', { policy: 'all' });
+  assert.equal((await checkVersion()).policy, 'all');
+  await write('policy', { policy: 'manual' });
+  assert.equal((await checkVersion()).policy, 'manual');
 
   // Invitation replacement, enrollment retries, approval and directed permissions.
   const k0 = key();
@@ -338,7 +470,7 @@ try {
   await write('enroll', { slot: 200, public_key: k200, invitation: inv200b.invitation, endpoint: '192.0.2.10:51820' });
   let snapshot = await checkVersion();
   assert.deepEqual(snapshot.members, [{
-    slot: 200, approved: false, public_key: k200, endpoint: '192.0.2.10:51820', grants: []
+    slot: 200, approved: false, connected: false, public_key: k200, endpoint: '192.0.2.10:51820', grants: []
   }]);
 
   const inv0 = await write('invite', { slot: 0 });
@@ -371,6 +503,16 @@ try {
   await write('approve', { slot: 1, public_key: k1 });
   await write('grant', { slot: 1, peer: 0 });
 
+  // Live .presence integration reflects hub_online, presence_fresh and per-member connected.
+  writePresence(cwd, version, [0, 200]);
+  const liveSnap = await checkVersion();
+  assert.equal(liveSnap.hub_online, true);
+  assert.equal(liveSnap.presence_fresh, true);
+  assert.equal(liveSnap.members.find(m => m.slot === 0).connected, true);
+  assert.equal(liveSnap.members.find(m => m.slot === 1).connected, false);
+  // Unapproved slots never report connected even if marked in .presence.
+  assert.equal(liveSnap.members.find(m => m.slot === 200).connected, false);
+
   const mapsVersion = version;
   const { map: map01 } = await api('map', { slot: 0, peer: 1, ttl: 60 });
   checkMap(map01, {
@@ -396,13 +538,23 @@ try {
     ours: '10.10.0.1', theirs: '10.10.0.254', endpoint: '223.255.255.255:65535', localKey: k0, peerKey: k253
   });
 
+  // Device removal enforces public_key match and clears grants.
+  await api('remove', { slot: 200, public_key: k0 }, 409);
+  await write('remove', { slot: 200, public_key: k200 });
+  assert.equal((await checkVersion()).members.find(m => m.slot === 200), undefined);
+
   async function streamed(size) {
     const json = JSON.stringify({ slot: 0, peer: 253, ttl: 60 });
     async function* chunks() {
       yield json.slice(0, 7);
       yield json.slice(7).padEnd(size - 7);
     }
-    return fetch(base + '/api/map', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: chunks(), duplex: 'half' });
+    return fetch(base + '/api/map', {
+      method: 'POST',
+      headers: { Cookie: sessionCookie, 'X-CSRF-Token': csrfToken, 'Content-Type': 'application/json' },
+      body: chunks(),
+      duplex: 'half'
+    });
   }
   assert.equal((await streamed(4096)).status, 200);
   assert.equal((await streamed(4097)).status, 413);
@@ -434,10 +586,10 @@ try {
   assert.equal(finalRoad.id, id);
   assert.equal(finalRoad.hub, hub);
   assert.equal(finalRoad.hub_key, hubKey);
-  assert.deepEqual(finalRoad.members.map(member => member.slot), [0, 1, 200, 253]);
+  assert.deepEqual(finalRoad.members.map(member => member.slot), [0, 1, 253]);
   assert.deepEqual(finalRoad.invited, [202]);
   for (const member of finalRoad.members) {
-    assert.equal(member.approved, [0, 1, 253].includes(member.slot));
+    assert.equal(member.approved, true);
     assert.deepEqual(member.grants, member.slot === 0 ? [253] : []);
   }
 
@@ -453,8 +605,30 @@ try {
     writeFileSync(roadFile, backup);
   }
   assert.equal((await checkVersion()).version, String(version));
+
+  // Logout invalidates the session and clears the cookie.
+  {
+    const out = await raw('/api/logout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(out.status, 200);
+    assert.deepEqual(out.json, { authenticated: false });
+    const sc = out.headers.get('set-cookie') || '';
+    assert.equal(sc, '__Host-silph_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict; Secure');
+    assert.equal((await raw('/api/road')).status, 401);
+    assert.deepEqual((await raw('/api/session')).json, { authenticated: false });
+  }
+
+  // Login brute-force lockout triggers 429 after 8 consecutive failures.
+  for (let i = 0; i < 8; i += 1) {
+    const fail = await login('admin', 'wrong-attempt-' + String(i));
+    assert.equal(fail.status, 401, `attempt ${i}`);
+  }
+  const locked = await login('admin', password);
+  assert.equal(locked.status, 429);
+  assert(Number(locked.headers.get('retry-after')) > 0);
+  checkSecurityHeaders(locked);
+
   assert.equal(stdout, `${listening}\n`, 'dashboard must only print the listening line to stdout');
-  console.log('PASS: authenticated dashboard, downloads, hashes, validation, enrollment, permissions and maps');
+  console.log('PASS: session auth, CSRF, ETag, live presence, downloads, validation, enrollment, permissions, removal, policy and lockout');
 } finally {
   await stopServer(server);
   rmSync(cwd, { recursive: true });

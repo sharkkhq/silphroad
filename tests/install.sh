@@ -60,7 +60,9 @@ done
 ip route add blackhole 10.10.1.0/24
 ip link add tun0 type dummy
 ip link add sr0 type dummy
-printf 'user = "admin:%s"\n' "$(cat password)" | "$CURL" -qfsS -K - --json '{"slot":253}' http://127.0.0.1:8080/api/invite > invite.json
+csrf=$(node -e 'process.stdout.write(JSON.stringify({username:"admin",password:require("fs").readFileSync("password","utf8").trim()}))' | "$CURL" -qfsS -D login.hdr -H 'Content-Type: application/json' --data-binary @- http://127.0.0.1:8080/api/login | node -p 'JSON.parse(require("fs").readFileSync(0,"utf8")).csrf')
+cookie=$(sed -n 's/^Set-Cookie: \([^;]*\);.*/\1/p' login.hdr | tr -d '\r')
+"$CURL" -qfsS -H "Cookie: $cookie" -H "X-CSRF-Token: $csrf" --json '{"slot":253}' http://127.0.0.1:8080/api/invite > invite.json
 command=$(node -p 'require("./invite.json").command')
 node -p 'require("./invite.json").invitation' | script --echo never -qefc "$command" /dev/null >/dev/null
 unit=/etc/systemd/system/silphroad-mesh.service
