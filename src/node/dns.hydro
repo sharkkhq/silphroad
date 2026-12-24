@@ -1,0 +1,275 @@
+// src/node/dns.hydro — Authoritative DNS responder for the Road zones.
+//
+// Serves forward names in the ".road" zone from the local directory
+// (10.10.0.<slot+1>, TTL 30) and reverse PTR records for the
+// "0.10.10.in-addr.arpa" zone. Never answers recursion for foreign zones:
+// anything outside these two zones is REFUSED. Existing names answer NODATA
+// for unsupported record types, never NXDOMAIN.
+
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/net/dns.asm" as dns
+import "directory.asm" as directory
+
+export const TTL: u32 = 30
+export const RCODE_OK: u8 = 0
+export const RCODE_NXDOMAIN: u8 = 3
+export const RCODE_REFUSED: u8 = 5
+export const QTYPE_A: u16 = 1
+export const QTYPE_PTR: u16 = 12
+export const QTYPE_AAAA: u16 = 28
+export const QTYPE_ANY: u16 = 255
+export const QCLASS_IN: u16 = 1
+export const QCLASS_ANY: u16 = 255
+
+const ROAD_ZONE: usize = 4
+const ROAD_SUFFIX: usize = 5
+const REV_ZONE: usize = 20
+const REV_SUFFIX: usize = 21
+
+region text
+
+function _eq_lit(buf: *const u8, len: usize, lit: *const u8, lit_len: usize): bool
+	if len ~= lit_len then return false end
+	local i: usize = 0
+	while i < len do
+		if buf[i] ~= lit[i] then return false end
+		i += 1
+	end
+	return true
+end
+
+function _ends_lit(buf: *const u8, len: usize, lit: *const u8, lit_len: usize): bool
+	if len < lit_len then return false end
+	local off: usize = len - lit_len
+	local i: usize = 0
+	while i < lit_len do
+		if buf[off + i] ~= lit[i] then return false end
+		i += 1
+	end
+	return true
+end
+
+function _has_dot(buf: *const u8, len: usize): bool
+	local i: usize = 0
+	while i < len do
+		if buf[i] == 46 then return true end
+		i += 1
+	end
+	return false
+end
+
+// Parse "<octet>.0.10.10.in-addr.arpa" with a canonical 1..3 digit octet in
+// 1..254 (no leading zero) and yield slot = octet - 1.
+export function parse_reverse_ipv4(name: *const u8, len: usize, slot_out: *usize): bool
+	if name == nil or slot_out == nil then return false end
+	if len < REV_SUFFIX + 1 or len > REV_SUFFIX + 3 then return false end
+	local digits: usize = len - REV_SUFFIX
+	local first = name[0]
+	if first < 49 or first > 57 then return false end
+	local value: usize = 0
+	local i: usize = 0
+	while i < digits do
+		local c = name[i]
+		if c < 48 or c > 57 then return false end
+		value = value * 10 + ((c - 48) as usize)
+		i += 1
+	end
+	if value < 1 or value > 254 then return false end
+	if not _ends_lit(name, len, ".0.10.10.in-addr.arpa", REV_SUFFIX) then return false end
+	slot_out.* = value - 1
+	return true
+end
+
+// Error or NODATA response: QR=1, RA=1, RD echoed, ARCOUNT=0, no answers.
+function _error(req: *const u8, req_len: usize, out: *u8, cap: usize, rcode: u8, aa: bool): isize
+	local d: dns.DnsReplyDesc
+	mem.zero(&d as *u8, sizeof(dns.DnsReplyDesc))
+	d.req_pkt = req as u64
+	d.req_len = req_len as u64
+	d.ttl = TTL
+	d.rcode = rcode
+	d.has_answer = 0
+	local r = dns.build_response_a(out, cap, &d)
+	if r < 0 then return -1 end
+	local flags = out[2]
+	if aa then
+		flags = flags | 0x04
+	else
+		flags = flags & 0xFB
+	end
+	out[2] = flags
+	return r
+end
+
+// 12-byte header (QR=1, AA=1, RD echoed, RA=1, RCODE=0) plus question copy.
+function _base(req: *const u8, out: *u8, cap: usize, qend: usize, ancount: u8): bool
+	if cap < qend or qend < 12 then return false end
+	out[0] = req[0]
+	out[1] = req[1]
+	out[2] = ((req[2] & 0x01) | 0x84) as u8
+	out[3] = 0x80
+	out[4] = 0
+	out[5] = 1
+	out[6] = 0
+	out[7] = ancount
+	out[8] = 0
+	out[9] = 0
+	out[10] = 0
+	out[11] = 0
+	local i: usize = 12
+	while i < qend do
+		out[i] = req[i]
+		i += 1
+	end
+	return true
+end
+
+// Append a compressed-owner answer RR (0xC0 0x0C, class IN, TTL 30).
+function _append_rr(out: *u8, cap: usize, off: usize, rtype: u16, rdata: *const u8, rdata_len: usize): isize
+	if off > cap then return -1 end
+	if cap - off < 12 then return -1 end
+	if cap - off - 12 < rdata_len then return -1 end
+	out[off + 0] = 0xC0
+	out[off + 1] = 0x0C
+	out[off + 2] = ((rtype >> 8) & 0xFF) as u8
+	out[off + 3] = (rtype & 0xFF) as u8
+	out[off + 4] = 0
+	out[off + 5] = 1
+	out[off + 6] = ((TTL >> 24) & 0xFF) as u8
+	out[off + 7] = ((TTL >> 16) & 0xFF) as u8
+	out[off + 8] = ((TTL >> 8) & 0xFF) as u8
+	out[off + 9] = (TTL & 0xFF) as u8
+	out[off + 10] = ((rdata_len >> 8) & 0xFF) as u8
+	out[off + 11] = (rdata_len & 0xFF) as u8
+	local i: usize = 0
+	while i < rdata_len do
+		out[off + 12 + i] = rdata[i]
+		i += 1
+	end
+	return (off + 12 + rdata_len) as isize
+end
+
+function _a_answer(req: *const u8, q: *const dns.DnsQuery, out: *u8, cap: usize, slot: usize): isize
+	local qend = q.qend_off as usize
+	if slot >= 254 then return -1 end
+	if not _base(req, out, cap, qend, 1) then return -1 end
+	local rdata: [4]u8
+	rdata[0] = 10
+	rdata[1] = 10
+	rdata[2] = 0
+	rdata[3] = (slot + 1) as u8
+	return _append_rr(out, cap, qend, QTYPE_A, &rdata[0], 4)
+end
+
+function _ptr_answer(req: *const u8, q: *const dns.DnsQuery, dir: *const directory.Directory, out: *u8, cap: usize, slot: usize): isize
+	local qend = q.qend_off as usize
+	if slot >= 254 then return -1 end
+	local name_len = dir.entries[slot].name_len as usize
+	if name_len == 0 or name_len > 63 then return -1 end
+	if not _base(req, out, cap, qend, 1) then return -1 end
+	local rdata: [72]u8
+	rdata[0] = name_len as u8
+	local i: usize = 0
+	while i < name_len do
+		rdata[1 + i] = dir.entries[slot].name[i]
+		i += 1
+	end
+	rdata[1 + name_len] = 4
+	rdata[2 + name_len] = 114
+	rdata[3 + name_len] = 111
+	rdata[4 + name_len] = 97
+	rdata[5 + name_len] = 100
+	rdata[6 + name_len] = 0
+	return _append_rr(out, cap, qend, QTYPE_PTR, &rdata[0], name_len + 7)
+end
+
+function _want_a(q: *const dns.DnsQuery): bool
+	return q.qtype == QTYPE_A or q.qtype == QTYPE_ANY
+end
+
+function _want_ptr(q: *const dns.DnsQuery): bool
+	return q.qtype == QTYPE_PTR or q.qtype == QTYPE_ANY
+end
+
+export function handle_query(dir: *const directory.Directory, req: *const u8, req_len: usize, out: *u8, cap: usize): isize
+	if dir == nil or req == nil or out == nil then return -1 end
+	local q: dns.DnsQuery
+	if not dns.parse_query(req, req_len, &q) then return -1 end
+	local lower: [256]u8
+	local nd: dns.DnsDecodeNameDesc
+	mem.zero(&nd as *u8, sizeof(dns.DnsDecodeNameDesc))
+	nd.off = q.qname_off as u64
+	nd.out_buf = (&lower[0]) as u64
+	nd.out_cap = 255
+	local decoded = dns.decode_name_desc(req, req_len, &nd)
+	if decoded < 0 then return -1 end
+	local len = decoded as usize
+	if len > 255 then return -1 end
+	local i: usize = 0
+	while i < len do
+		local c = lower[i]
+		if c >= 65 and c <= 90 then
+			lower[i] = (c + 32) as u8
+		end
+		i += 1
+	end
+	if len > 0 and lower[len - 1] == 46 then len -= 1 end
+	if q.qclass ~= QCLASS_IN and q.qclass ~= QCLASS_ANY then
+		return _error(req, req_len, out, cap, RCODE_REFUSED, false)
+	end
+
+	// Reverse zone: 0.10.10.in-addr.arpa and *.0.10.10.in-addr.arpa.
+	if _eq_lit(&lower[0], len, "0.10.10.in-addr.arpa", REV_ZONE) then
+		return _error(req, req_len, out, cap, RCODE_OK, true)
+	end
+	if _ends_lit(&lower[0], len, ".0.10.10.in-addr.arpa", REV_SUFFIX) then
+		local slot: usize = 0
+		if not parse_reverse_ipv4(&lower[0], len, &slot) then
+			return _error(req, req_len, out, cap, RCODE_NXDOMAIN, true)
+		end
+		if dir.entries[slot].name_len == 0 or dir.entries[slot].name_len > 63 then
+			return _error(req, req_len, out, cap, RCODE_NXDOMAIN, true)
+		end
+		if _want_ptr(&q) then
+			return _ptr_answer(req, &q, dir, out, cap, slot)
+		end
+		return _error(req, req_len, out, cap, RCODE_OK, true)
+	end
+
+	// Forward zone: road and *.road.
+	if _eq_lit(&lower[0], len, "road", ROAD_ZONE) then
+		return _error(req, req_len, out, cap, RCODE_OK, true)
+	end
+	if _ends_lit(&lower[0], len, ".road", ROAD_SUFFIX) then
+		if len <= ROAD_SUFFIX then
+			return _error(req, req_len, out, cap, RCODE_NXDOMAIN, true)
+		end
+		local label_len = len - ROAD_SUFFIX
+		local slot: usize = 0
+		if not directory.lookup_name(dir, &lower[0], label_len, &slot) then
+			return _error(req, req_len, out, cap, RCODE_NXDOMAIN, true)
+		end
+		if _want_a(&q) then
+			return _a_answer(req, &q, out, cap, slot)
+		end
+		return _error(req, req_len, out, cap, RCODE_OK, true)
+	end
+
+	// Bare single-label names resolve against the directory as well.
+	if len > 0 and not _has_dot(&lower[0], len) then
+		local slot: usize = 0
+		if not directory.lookup_name(dir, &lower[0], len, &slot) then
+			return _error(req, req_len, out, cap, RCODE_NXDOMAIN, false)
+		end
+		if _want_a(&q) then
+			return _a_answer(req, &q, out, cap, slot)
+		end
+		return _error(req, req_len, out, cap, RCODE_OK, true)
+	end
+
+	return _error(req, req_len, out, cap, RCODE_REFUSED, false)
+end
+
+end

@@ -1,0 +1,520 @@
+// tests/directory.hydro — Unit tests for src/node/directory.hydro.
+
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/fmt.asm" as fmt
+import "std/os/fs.asm" as osfs
+import "state.asm" as state
+import "transport.asm" as transport
+import "directory.asm" as dir
+
+region text
+
+function _fill_key(dst: *u8, seed: u8)
+	local i: usize = 0
+	while i < 32 do
+		dst[i] = seed + (i as u8)
+		i += 1
+	end
+end
+
+function _set_name(e: *dir.Entry, s: *const u8)
+	local n = strings.len(s)
+	mem.zero(&e.name[0], 64)
+	mem.copy(&e.name[0], s, n)
+	e.name_len = n as u8
+end
+
+function _real_ed25519_key(dst: *u8)
+	// Raw 32-byte Ed25519 public key from `ssh-keygen -t ed25519 -C alice@road`.
+	dst[0] = 150
+	dst[1] = 115
+	dst[2] = 29
+	dst[3] = 92
+	dst[4] = 164
+	dst[5] = 142
+	dst[6] = 72
+	dst[7] = 93
+	dst[8] = 224
+	dst[9] = 39
+	dst[10] = 176
+	dst[11] = 181
+	dst[12] = 147
+	dst[13] = 93
+	dst[14] = 25
+	dst[15] = 95
+	dst[16] = 119
+	dst[17] = 241
+	dst[18] = 228
+	dst[19] = 207
+	dst[20] = 64
+	dst[21] = 178
+	dst[22] = 97
+	dst[23] = 176
+	dst[24] = 52
+	dst[25] = 27
+	dst[26] = 159
+	dst[27] = 94
+	dst[28] = 171
+	dst[29] = 10
+	dst[30] = 171
+	dst[31] = 31
+end
+
+function _test_ed25519(): i64
+	local expected: [32]u8
+	_real_ed25519_key(&expected[0])
+
+	local line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqsf alice@road\n"
+	local parsed: [32]u8
+	if not dir.parse_ed25519_pub(line, strings.len(line), &parsed[0]) then return 1 end
+	if not mem.eq(&parsed[0], &expected[0], 32) then return 2 end
+
+	// Leading whitespace, tab separator, no comment, CRLF.
+	local line2 = "  \tssh-ed25519\t  AAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqsf\r\nsecond\n"
+	mem.zero(&parsed[0], 32)
+	if not dir.parse_ed25519_pub(line2, strings.len(line2), &parsed[0]) then return 3 end
+	if not mem.eq(&parsed[0], &expected[0], 32) then return 4 end
+
+	// Format + round-trip.
+	local formatted: [dir.SSH_ED25519_LINE_LEN]u8
+	if dir.format_ed25519_pub(&expected[0], &formatted[0], dir.SSH_ED25519_LINE_LEN - 1) ~= 0 then return 5 end
+	local flen = dir.format_ed25519_pub(&expected[0], &formatted[0], dir.SSH_ED25519_LINE_LEN)
+	if flen ~= dir.SSH_ED25519_LINE_LEN then return 6 end
+	local expected_line = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqsf"
+	if not mem.eq(&formatted[0], expected_line, dir.SSH_ED25519_LINE_LEN) then return 7 end
+	mem.zero(&parsed[0], 32)
+	if not dir.parse_ed25519_pub(&formatted[0], flen, &parsed[0]) then return 8 end
+	if not mem.eq(&parsed[0], &expected[0], 32) then return 9 end
+
+	// Reject all-zero key in format.
+	local zero: [32]u8
+	mem.zero(&zero[0], 32)
+	if dir.format_ed25519_pub(&zero[0], &formatted[0], dir.SSH_ED25519_LINE_LEN) ~= 0 then return 10 end
+
+	// Reject wrong key type.
+	local bad_rsa = "ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqsf alice@road"
+	if dir.parse_ed25519_pub(bad_rsa, strings.len(bad_rsa), &parsed[0]) then return 11 end
+
+	// Reject short base64 (67 chars).
+	local bad_short = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqs"
+	if dir.parse_ed25519_pub(bad_short, strings.len(bad_short), &parsed[0]) then return 12 end
+
+	// Reject trailing garbage attached to base64 (69 chars).
+	local bad_long = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqsfX"
+	if dir.parse_ed25519_pub(bad_long, strings.len(bad_long), &parsed[0]) then return 13 end
+
+	// Reject all-zero key inside valid OpenSSH header.
+	local bad_zero = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	if dir.parse_ed25519_pub(bad_zero, strings.len(bad_zero), &parsed[0]) then return 14 end
+
+	// Reject corrupt OpenSSH header (first byte 0x04 instead of 0x00).
+	local bad_hdr = "ssh-ed25519 BAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqsf"
+	if dir.parse_ed25519_pub(bad_hdr, strings.len(bad_hdr), &parsed[0]) then return 15 end
+
+	// Reject malformed base64 character.
+	local bad_chr = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqs!"
+	if dir.parse_ed25519_pub(bad_chr, strings.len(bad_chr), &parsed[0]) then return 16 end
+
+	return 0
+end
+
+function _test_ssh_pub(): i64
+	local hk: [32]u8
+	local uk: [32]u8
+	local zero: [32]u8
+	_fill_key(&hk[0], 0x11)
+	_fill_key(&uk[0], 0x55)
+	mem.zero(&zero[0], 32)
+
+	local buf: [dir.SSH_PUB_SIZE]u8
+	local out_h: [32]u8
+	local out_u: [32]u8
+	local has_h: bool = true
+	local has_u: bool = true
+
+	// None.
+	if dir.encode_ssh_pub(&buf[0], false, nil, false, nil) ~= dir.SSH_PUB_SIZE then return 20 end
+	if not dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 21 end
+	if has_h or has_u or not mem.eq(&out_h[0], &zero[0], 32) or not mem.eq(&out_u[0], &zero[0], 32) then return 22 end
+
+	// Host only.
+	if dir.encode_ssh_pub(&buf[0], true, &hk[0], false, nil) ~= dir.SSH_PUB_SIZE then return 23 end
+	if not dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 24 end
+	if not has_h or has_u or not mem.eq(&out_h[0], &hk[0], 32) or not mem.eq(&out_u[0], &zero[0], 32) then return 25 end
+
+	// User only.
+	if dir.encode_ssh_pub(&buf[0], false, nil, true, &uk[0]) ~= dir.SSH_PUB_SIZE then return 26 end
+	if not dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 27 end
+	if has_h or not has_u or not mem.eq(&out_h[0], &zero[0], 32) or not mem.eq(&out_u[0], &uk[0], 32) then return 28 end
+
+	// Both.
+	if dir.encode_ssh_pub(&buf[0], true, &hk[0], true, &uk[0]) ~= dir.SSH_PUB_SIZE then return 29 end
+	if not dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 30 end
+	if not has_h or not has_u or not mem.eq(&out_h[0], &hk[0], 32) or not mem.eq(&out_u[0], &uk[0], 32) then return 31 end
+
+	// Rejections.
+	if dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE - 1, &has_h, &out_h[0], &has_u, &out_u[0]) then return 32 end
+	buf[0] = 4
+	if dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 33 end
+	buf[0] = dir.MSG_SSH_PUB
+	buf[1] |= 0x04
+	if dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 34 end
+	buf[1] &= 0x03
+	buf[2] = 1
+	if dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 35 end
+	buf[2] = 0
+	buf[3] = 1
+	if dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 36 end
+	buf[3] = 0
+	buf[79] = 1
+	if dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 37 end
+	buf[79] = 0
+
+	// Zero key with flag set: encoder rejects it, and decoder rejects manually crafted wire.
+	if dir.encode_ssh_pub(&buf[0], true, &zero[0], false, nil) ~= 0 then return 38 end
+	if dir.encode_ssh_pub(&buf[0], false, nil, true, &zero[0]) ~= 0 then return 39 end
+	mem.zero(&buf[0], dir.SSH_PUB_SIZE)
+	buf[0] = dir.MSG_SSH_PUB
+	buf[1] = dir.DIR_FLAG_HOST
+	if dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 38 end
+	buf[1] = dir.DIR_FLAG_USER
+	if dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 39 end
+
+	// Non-zero key with flag clear.
+	dir.encode_ssh_pub(&buf[0], false, nil, false, nil)
+	buf[4] = 1
+	if dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 40 end
+	buf[4] = 0
+	buf[36] = 1
+	if dir.decode_ssh_pub(&buf[0], dir.SSH_PUB_SIZE, &has_h, &out_h[0], &has_u, &out_u[0]) then return 41 end
+
+	return 0
+end
+
+function _roundtrip_all_pages(src: *const dir.Directory, cap: usize, nonce: *const u8, min_pages: usize): i64
+	local dst: dir.Directory
+	dir.clear(&dst)
+	local page: [transport.MAX_PAYLOAD]u8
+	local start: usize = 0
+	local pages: usize = 0
+	while true do
+		mem.zero(&page[0], transport.MAX_PAYLOAD)
+		local enc_next: u8 = 0
+		local n = dir.encode_dir_page(&page[0], cap, start, nonce, src, &enc_next)
+		if n < dir.DIR_HEADER_SIZE or n > cap then return 50 end
+		// Simulate WireGuard 16-byte zero padding.
+		local padded = ((n + transport.PADDING - 1) / transport.PADDING) * transport.PADDING
+		local dec_next: u8 = 0
+		if not dir.decode_dir_page(&page[0], padded, nonce, start, &dst, &dec_next) then return 51 end
+		if dec_next ~= enc_next then return 52 end
+		pages += 1
+		if dec_next == dir.DIR_COMPLETE then break end
+		if (dec_next as usize) <= start or (dec_next as usize) >= state.SLOTS then return 53 end
+		start = dec_next as usize
+		if pages > state.SLOTS then return 54 end
+	end
+	if pages < min_pages then return 55 end
+	if not dir.equal(src, &dst) then return 56 end
+	return 0
+end
+
+function _test_dir_pages(): i64
+	local nonce: [14]u8
+	local i: usize = 0
+	while i < 14 do
+		nonce[i] = (0xA0 + i) as u8
+		i += 1
+	end
+
+	// Empty directory round-trip.
+	local empty_src: dir.Directory
+	dir.clear(&empty_src)
+	local rc = _roundtrip_all_pages(&empty_src, transport.MAX_PAYLOAD, &nonce[0], 1)
+	if rc ~= 0 then return rc end
+
+	// Single-page mixed entries + lookup_name.
+	local small: dir.Directory
+	dir.clear(&small)
+	_set_name(&small.entries[0], "alice")
+	small.entries[0].has_host_key = true
+	_fill_key(&small.entries[0].host_key[0], 0x20)
+	_set_name(&small.entries[3], "bob-2")
+	small.entries[3].has_user_key = true
+	_fill_key(&small.entries[3].user_key[0], 0x40)
+	small.entries[7].has_host_key = true
+	small.entries[7].has_user_key = true
+	_fill_key(&small.entries[7].host_key[0], 0x60)
+	_fill_key(&small.entries[7].user_key[0], 0x80)
+	rc = _roundtrip_all_pages(&small, transport.MAX_PAYLOAD, &nonce[0], 1)
+	if rc ~= 0 then return 60 end
+
+	// Lookup tests (case-insensitive and non-matches).
+	local found_slot: usize = 999
+	if not dir.lookup_name(&small, "alice", 5, &found_slot) or found_slot ~= 0 then return 61 end
+	if not dir.lookup_name(&small, "ALICE", 5, &found_slot) or found_slot ~= 0 then return 62 end
+	if not dir.lookup_name(&small, "BoB-2", 5, &found_slot) or found_slot ~= 3 then return 63 end
+	if dir.lookup_name(&small, "charlie", 7, &found_slot) then return 64 end
+	if dir.lookup_name(&small, "", 0, &found_slot) then return 65 end
+	if dir.lookup_name(&small, "alice ", 6, &found_slot) then return 66 end
+
+	// Full 254-slot directory pagination at cap=1248 and tight cap=200.
+	local full: dir.Directory
+	dir.clear(&full)
+	local s: usize = 0
+	while s < state.SLOTS do
+		local name_buf: [16]u8
+		mem.copy(&name_buf[0], "node-", 5)
+		local dn, ok = fmt.u64_dec(&name_buf[5], 10, s as u64)
+		if not ok then return 67 end
+		mem.copy(&full.entries[s].name[0], &name_buf[0], 5 + dn)
+		full.entries[s].name_len = (5 + dn) as u8
+		full.entries[s].has_host_key = true
+		_fill_key(&full.entries[s].host_key[0], ((s & 0x7F) + 1) as u8)
+		if (s & 1) == 0 then
+			full.entries[s].has_user_key = true
+			_fill_key(&full.entries[s].user_key[0], ((s & 0x7F) + 100) as u8)
+		end
+		s += 1
+	end
+	rc = _roundtrip_all_pages(&full, transport.MAX_PAYLOAD, &nonce[0], 10)
+	if rc ~= 0 then return 68 end
+	rc = _roundtrip_all_pages(&full, 200, &nonce[0], 80)
+	if rc ~= 0 then return 69 end
+
+	// Rejections on decode_dir_page.
+	local page: [256]u8
+	local next_slot: u8 = 0
+	local n = dir.encode_dir_page(&page[0], 256, 0, &nonce[0], &small, &next_slot)
+	if n < dir.DIR_HEADER_SIZE or next_slot ~= dir.DIR_COMPLETE then return 70 end
+
+	local scratch: dir.Directory
+	dir.clear(&scratch)
+	local bad_nonce: [14]u8
+	mem.copy(&bad_nonce[0], &nonce[0], 14)
+	bad_nonce[0] ^= 1
+	if dir.decode_dir_page(&page[0], n, &bad_nonce[0], 0, &scratch, &next_slot) then return 71 end
+
+	// Wrong expected_start.
+	if dir.decode_dir_page(&page[0], n, &nonce[0], 1, &scratch, &next_slot) then return 72 end
+
+	// Non-zero trailing pad byte.
+	page[n] = 0x5A
+	if dir.decode_dir_page(&page[0], n + 1, &nonce[0], 0, &scratch, &next_slot) then return 73 end
+	page[n] = 0
+
+	// Excessive zero padding (>= 16 bytes).
+	mem.zero(&page[n], 16)
+	if dir.decode_dir_page(&page[0], n + 16, &nonce[0], 0, &scratch, &next_slot) then return 74 end
+
+	// Non-monotonic slots: entry 0 is at offset 18 (slot 0), entry 1 is at offset 18 + 3 + 5 + 32 = 58 (slot 3).
+	local saved_slot1 = page[58]
+	page[58] = 0
+	if dir.decode_dir_page(&page[0], n, &nonce[0], 0, &scratch, &next_slot) then return 75 end
+	// Also verify scratch was not partially mutated!
+	if not dir.equal(&scratch, &empty_src) then return 76 end
+	page[58] = saved_slot1
+
+	// Invalid hostname (uppercase, space, newline).
+	page[21] = 65 // 'A' in "Alice"
+	if dir.decode_dir_page(&page[0], n, &nonce[0], 0, &scratch, &next_slot) then return 77 end
+	page[21] = 32 // space
+	if dir.decode_dir_page(&page[0], n, &nonce[0], 0, &scratch, &next_slot) then return 78 end
+	page[21] = 10 // newline
+	if dir.decode_dir_page(&page[0], n, &nonce[0], 0, &scratch, &next_slot) then return 79 end
+	page[21] = 97 // restore 'a'
+
+	// Zero-count non-complete page.
+	local zpage: [dir.DIR_HEADER_SIZE]u8
+	mem.zero(&zpage[0], dir.DIR_HEADER_SIZE)
+	zpage[0] = dir.MSG_DIR
+	zpage[1] = 0
+	mem.copy(&zpage[2], &nonce[0], 14)
+	zpage[16] = 1
+	zpage[17] = 0
+	if dir.decode_dir_page(&zpage[0], dir.DIR_HEADER_SIZE, &nonce[0], 0, &scratch, &next_slot) then return 80 end
+
+	return 0
+end
+
+function _read_all_file(path: *const u8, dst: *u8, cap: usize): isize
+	local fd = osfs.open_ro(path)
+	if fd < 0 then return -1 end
+	defer osfs.close(fd)
+	local used: usize = 0
+	while used < cap do
+		local got = osfs.read(fd, &dst[used], cap - used)
+		if got == -4 then continue end
+		if got < 0 then return -1 end
+		if got == 0 then break end
+		used += got as usize
+	end
+	return used as isize
+end
+
+function _test_files(): i64
+	local base = "/tmp/silph-dir-test.1"
+	local peers_path = "/tmp/silph-dir-test.1/peers"
+	local kh_path = "/tmp/silph-dir-test.1/known_hosts"
+	local ak_path = "/tmp/silph-dir-test.1/authorized_keys"
+	local hosts_path = "/tmp/silph-dir-test.1/hosts"
+	local big_path = "/tmp/silph-dir-test.1/hosts_big"
+
+	// Ensure clean starting directory and cleanup on exit.
+	osfs.unlink(peers_path)
+	osfs.unlink(kh_path)
+	osfs.unlink(ak_path)
+	osfs.unlink(hosts_path)
+	osfs.unlink(big_path)
+	osfs.rmdir(base)
+	if osfs.mkdir(base, 448) ~= 0 then return 90 end
+	defer osfs.rmdir(base)
+	defer osfs.unlink(big_path)
+	defer osfs.unlink(hosts_path)
+	defer osfs.unlink(ak_path)
+	defer osfs.unlink(kh_path)
+	defer osfs.unlink(peers_path)
+
+	local d: dir.Directory
+	dir.clear(&d)
+	local k1: [32]u8
+	_real_ed25519_key(&k1[0])
+
+	// Slot 0: alice (self in known_hosts / authorized_keys tests).
+	_set_name(&d.entries[0], "alice")
+	d.entries[0].has_host_key = true
+	mem.copy(&d.entries[0].host_key[0], &k1[0], 32)
+	d.entries[0].has_user_key = true
+	mem.copy(&d.entries[0].user_key[0], &k1[0], 32)
+
+	// Slot 1: bob.
+	_set_name(&d.entries[1], "bob")
+	d.entries[1].has_host_key = true
+	mem.copy(&d.entries[1].host_key[0], &k1[0], 32)
+	d.entries[1].has_user_key = true
+	mem.copy(&d.entries[1].user_key[0], &k1[0], 32)
+
+	// Slot 5: unnamed peer with both keys.
+	d.entries[5].has_host_key = true
+	mem.copy(&d.entries[5].host_key[0], &k1[0], 32)
+	d.entries[5].has_user_key = true
+	mem.copy(&d.entries[5].user_key[0], &k1[0], 32)
+
+	local buf: [2048]u8
+
+	// write_peers.
+	if not dir.write_peers(&d, peers_path) then return 91 end
+	local got = _read_all_file(peers_path, &buf[0], 2048)
+	local exp_peers = "0 10.10.0.1 alice\n1 10.10.0.2 bob\n"
+	if got ~= (strings.len(exp_peers) as isize) or not mem.eq(&buf[0], exp_peers, got as usize) then return 92 end
+
+	// write_known_hosts (self_slot = 0 excluded).
+	if not dir.write_known_hosts(&d, 0, kh_path) then return 93 end
+	got = _read_all_file(kh_path, &buf[0], 2048)
+	local exp_kh = "bob.road,bob,10.10.0.2 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqsf\n10.10.0.6 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqsf\n"
+	if got ~= (strings.len(exp_kh) as isize) or not mem.eq(&buf[0], exp_kh, got as usize) then return 94 end
+
+	// write_authorized_keys (self_slot = 0 excluded).
+	if not dir.write_authorized_keys(&d, 0, ak_path) then return 95 end
+	got = _read_all_file(ak_path, &buf[0], 2048)
+	local exp_ak = "from=\"10.10.0.2\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqsf bob.road\nfrom=\"10.10.0.6\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZzHVykjkhd4CewtZNdGV938eTPQLJhsDQbn16rCqsf silphroad-slot-5\n"
+	if got ~= (strings.len(exp_ak) as isize) or not mem.eq(&buf[0], exp_ak, got as usize) then return 96 end
+
+	// update_hosts_file preserves unrelated lines (including missing trailing newline).
+	local initial_hosts = "127.0.0.1 localhost\n# keep me\n192.168.1.1 router"
+	if osfs.write_file_all(hosts_path, initial_hosts, strings.len(initial_hosts)) ~= 0 then return 97 end
+	if not dir.update_hosts_file(&d, hosts_path) then return 98 end
+	got = _read_all_file(hosts_path, &buf[0], 2048)
+	local exp_hosts1 = "127.0.0.1 localhost\n# keep me\n192.168.1.1 router\n# BEGIN SILPHROAD\n10.10.0.1 alice.road alice\n10.10.0.2 bob.road bob\n# END SILPHROAD\n"
+	if got ~= (strings.len(exp_hosts1) as isize) or not mem.eq(&buf[0], exp_hosts1, got as usize) then return 99 end
+
+	// Second update replaces existing block cleanly.
+	d.entries[1].name_len = 0
+	_set_name(&d.entries[2], "carol")
+	if not dir.update_hosts_file(&d, hosts_path) then return 100 end
+	got = _read_all_file(hosts_path, &buf[0], 2048)
+	local exp_hosts2 = "127.0.0.1 localhost\n# keep me\n192.168.1.1 router\n# BEGIN SILPHROAD\n10.10.0.1 alice.road alice\n10.10.0.3 carol.road carol\n# END SILPHROAD\n"
+	if got ~= (strings.len(exp_hosts2) as isize) or not mem.eq(&buf[0], exp_hosts2, got as usize) then return 101 end
+
+	// clean_hosts_file strips block and keeps unrelated lines.
+	if not dir.clean_hosts_file(hosts_path) then return 102 end
+	got = _read_all_file(hosts_path, &buf[0], 2048)
+	local exp_clean = "127.0.0.1 localhost\n# keep me\n192.168.1.1 router\n"
+	if got ~= (strings.len(exp_clean) as isize) or not mem.eq(&buf[0], exp_clean, got as usize) then return 103 end
+
+	// clean_hosts_file when no block present is a no-op returning true.
+	if not dir.clean_hosts_file(hosts_path) then return 104 end
+	got = _read_all_file(hosts_path, &buf[0], 2048)
+	if got ~= (strings.len(exp_clean) as isize) or not mem.eq(&buf[0], exp_clean, got as usize) then return 105 end
+
+	// Empty directory removes existing block instead of leaving an empty stub.
+	if not dir.update_hosts_file(&d, hosts_path) then return 106 end
+	local empty_d: dir.Directory
+	dir.clear(&empty_d)
+	if not dir.update_hosts_file(&empty_d, hosts_path) then return 107 end
+	got = _read_all_file(hosts_path, &buf[0], 2048)
+	if got ~= (strings.len(exp_clean) as isize) or not mem.eq(&buf[0], exp_clean, got as usize) then return 108 end
+
+	// CRLF markers are cleanly recognized and stripped.
+	local crlf_hosts = "127.0.0.1 localhost\r\n# BEGIN SILPHROAD\r\n10.10.0.1 old.road old\r\n# END SILPHROAD\r\n"
+	if osfs.write_file_all(hosts_path, crlf_hosts, strings.len(crlf_hosts)) ~= 0 then return 109 end
+	if not dir.clean_hosts_file(hosts_path) then return 110 end
+	got = _read_all_file(hosts_path, &buf[0], 2048)
+	if got ~= 21 or not mem.eq(&buf[0], "127.0.0.1 localhost\r\n", 21) then return 111 end
+
+	// Unclosed "# BEGIN SILPHROAD" fails safely without wiping remaining hosts lines.
+	local unclosed = "127.0.0.1 localhost\n# BEGIN SILPHROAD\n192.168.1.1 keep-me\n"
+	if osfs.write_file_all(hosts_path, unclosed, strings.len(unclosed)) ~= 0 then return 112 end
+	if dir.update_hosts_file(&d, hosts_path) then return 113 end
+	if dir.clean_hosts_file(hosts_path) then return 114 end
+	got = _read_all_file(hosts_path, &buf[0], 2048)
+	if got ~= (strings.len(unclosed) as isize) or not mem.eq(&buf[0], unclosed, got as usize) then return 115 end
+
+	// Large hosts file (> 65536 bytes) streams cleanly on both update and cleanup.
+	local big_fd = osfs.open_write_trunc(big_path)
+	if big_fd < 0 then return 116 end
+	local chunk: [1024]u8
+	mem.set(&chunk[0], 65, 1023)
+	chunk[1023] = 10
+	local ci: usize = 0
+	while ci < 70 do
+		if osfs.write(big_fd, &chunk[0], 1024) ~= 1024 then
+			osfs.close(big_fd)
+			return 117
+		end
+		ci += 1
+	end
+	osfs.close(big_fd)
+	if not dir.update_hosts_file(&d, big_path) then return 118 end
+	if osfs.file_size(big_path) <= 71680 then return 119 end
+	if not dir.clean_hosts_file(big_path) then return 120 end
+	if osfs.file_size(big_path) ~= 71680 then return 121 end
+
+	// Defensive validation: corrupt name with newline fails atomically without modifying peers.
+	local bad: dir.Directory
+	dir.clear(&bad)
+	bad.entries[0].name[0] = 97
+	bad.entries[0].name[1] = 10
+	bad.entries[0].name_len = 2
+	if dir.write_peers(&bad, peers_path) then return 122 end
+	got = _read_all_file(peers_path, &buf[0], 2048)
+	if got ~= (strings.len(exp_peers) as isize) or not mem.eq(&buf[0], exp_peers, got as usize) then return 123 end
+
+	return 0
+end
+
+export function run(): i64
+	local rc = _test_ed25519()
+	if rc ~= 0 then return rc end
+	rc = _test_ssh_pub()
+	if rc ~= 0 then return rc end
+	rc = _test_dir_pages()
+	if rc ~= 0 then return rc end
+	rc = _test_files()
+	if rc ~= 0 then return rc end
+	return 0
+end
+
+end

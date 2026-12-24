@@ -1,0 +1,897 @@
+// src/node/directory.hydro — Peer directory wire protocol, OpenSSH Ed25519 key
+// codec, and atomic runtime file writers (peers, known_hosts, authorized_keys, hosts).
+
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/fmt.asm" as fmt
+import "std/enc/codec.asm" as codec
+import "std/crypto/random.asm" as random
+import "std/abi/linux.asm" as sys
+import "std/os/fs.asm" as osfs
+import "state.asm" as state
+import "transport.asm" as transport
+
+export const MSG_DIR: u8 = 4
+export const MSG_SSH_PUB: u8 = 5
+export const DIR_FLAG_HOST: u8 = 1
+export const DIR_FLAG_USER: u8 = 2
+export const DIR_HEADER_SIZE: usize = 18
+export const DIR_COMPLETE: u8 = 255
+export const SSH_PUB_SIZE: usize = 80
+export const SSH_ED25519_LINE_LEN: usize = 80 // "ssh-ed25519 " (12) + 68 base64 chars
+
+const assert(SSH_PUB_SIZE % transport.PADDING == 0)
+const assert(DIR_HEADER_SIZE == 18)
+
+const HOSTS_EBUSY_MAX: usize = 262144
+const PATH_BUF_CAP: usize = 4096
+const EBUSY: i64 = -16
+const ENOENT: i64 = -2
+const EINTR: isize = -4
+
+export struct Entry
+	name: [64]u8
+	name_len: u8
+	has_host_key: bool
+	has_user_key: bool
+	_pad: u8
+	host_key: [32]u8
+	user_key: [32]u8
+end
+
+export struct Directory
+	entries: [state.SLOTS]Entry
+end
+
+struct Writer
+	fd: i64
+	used: usize
+	err: bool
+	buf: [4096]u8
+end
+
+region text
+
+function _nonzero_key(key: *const u8): bool
+	local zero: [32]u8
+	mem.zero(&zero[0], 32)
+	return not mem.ct_eq(key, &zero[0], 32)
+end
+
+function _all_zero(buf: *const u8, len: usize): bool
+	local i: usize = 0
+	while i < len do
+		if buf[i] ~= 0 then return false end
+		i += 1
+	end
+	return true
+end
+
+function _fill_ed25519_header(dst: *u8)
+	dst[0] = 0
+	dst[1] = 0
+	dst[2] = 0
+	dst[3] = 11
+	mem.copy(&dst[4], "ssh-ed25519", 11)
+	dst[15] = 0
+	dst[16] = 0
+	dst[17] = 0
+	dst[18] = 32
+end
+
+function _is_b64_char(c: u8): bool
+	if c >= 65 and c <= 90 then return true end
+	if c >= 97 and c <= 122 then return true end
+	if c >= 48 and c <= 57 then return true end
+	return c == 43 or c == 47
+end
+
+export function clear(d: *Directory)
+	if d == nil then return end
+	mem.zero(d as *u8, sizeof(Directory))
+end
+
+export function equal(a: *const Directory, b: *const Directory): bool
+	if a == nil or b == nil then return false end
+	local i: usize = 0
+	while i < state.SLOTS do
+		local ea = &a.entries[i]
+		local eb = &b.entries[i]
+		if ea.name_len ~= eb.name_len or ea.has_host_key ~= eb.has_host_key or ea.has_user_key ~= eb.has_user_key then
+			return false
+		end
+		if ea.name_len > 63 then return false end
+		if ea.name_len > 0 and not mem.eq(&ea.name[0], &eb.name[0], ea.name_len as usize) then
+			return false
+		end
+		if ea.has_host_key and not mem.eq(&ea.host_key[0], &eb.host_key[0], 32) then
+			return false
+		end
+		if ea.has_user_key and not mem.eq(&ea.user_key[0], &eb.user_key[0], 32) then
+			return false
+		end
+		i += 1
+	end
+	return true
+end
+
+export function lookup_name(d: *const Directory, name: *const u8, name_len: usize, slot_out: *usize): bool
+	if d == nil or name == nil or slot_out == nil then return false end
+	if name_len == 0 or name_len > 63 then return false end
+	local lower: [64]u8
+	local i: usize = 0
+	while i < name_len do
+		local c = name[i]
+		if c >= 65 and c <= 90 then
+			c = c + 32
+		end
+		lower[i] = c
+		i += 1
+	end
+	if not state.valid_name(&lower[0], name_len) then return false end
+	local slot: usize = 0
+	while slot < state.SLOTS do
+		if (d.entries[slot].name_len as usize) == name_len and
+			mem.eq(&d.entries[slot].name[0], &lower[0], name_len) then
+			slot_out.* = slot
+			return true
+		end
+		slot += 1
+	end
+	return false
+end
+
+export function encode_ssh_pub(out: *u8, has_host: bool, host_key: *const u8, has_user: bool, user_key: *const u8): usize
+	if out == nil then return 0 end
+	if has_host and (host_key == nil or not _nonzero_key(host_key)) then return 0 end
+	if has_user and (user_key == nil or not _nonzero_key(user_key)) then return 0 end
+	mem.zero(out, SSH_PUB_SIZE)
+	out[0] = MSG_SSH_PUB
+	local flags: u8 = 0
+	if has_host then
+		flags |= DIR_FLAG_HOST
+		mem.copy(&out[4], host_key, 32)
+	end
+	if has_user then
+		flags |= DIR_FLAG_USER
+		mem.copy(&out[36], user_key, 32)
+	end
+	out[1] = flags
+	return SSH_PUB_SIZE
+end
+
+export function decode_ssh_pub(buf: *const u8, len: usize, has_host: *bool, host_key: *u8, has_user: *bool, user_key: *u8): bool
+	if buf == nil or has_host == nil or host_key == nil or has_user == nil or user_key == nil then
+		return false
+	end
+	if len ~= SSH_PUB_SIZE or buf[0] ~= MSG_SSH_PUB then return false end
+	if (buf[1] & 0xFC) ~= 0 or buf[2] ~= 0 or buf[3] ~= 0 then return false end
+	if not _all_zero(&buf[68], 12) then return false end
+	local want_host = (buf[1] & DIR_FLAG_HOST) ~= 0
+	local want_user = (buf[1] & DIR_FLAG_USER) ~= 0
+	if want_host then
+		if not _nonzero_key(&buf[4]) then return false end
+	else
+		if not _all_zero(&buf[4], 32) then return false end
+	end
+	if want_user then
+		if not _nonzero_key(&buf[36]) then return false end
+	else
+		if not _all_zero(&buf[36], 32) then return false end
+	end
+	if want_host then
+		mem.copy(host_key, &buf[4], 32)
+		has_host.* = true
+	else
+		mem.zero(host_key, 32)
+		has_host.* = false
+	end
+	if want_user then
+		mem.copy(user_key, &buf[36], 32)
+		has_user.* = true
+	else
+		mem.zero(user_key, 32)
+		has_user.* = false
+	end
+	return true
+end
+
+export function encode_dir_page(out: *u8, cap: usize, start_slot: usize, nonce: *const u8, src: *const Directory, next_slot_out: *u8): usize
+	if out == nil or nonce == nil or src == nil or next_slot_out == nil then return 0 end
+	if cap < DIR_HEADER_SIZE or cap > transport.MAX_PAYLOAD or start_slot >= state.SLOTS then
+		return 0
+	end
+	out[0] = MSG_DIR
+	out[1] = start_slot as u8
+	mem.copy(&out[2], nonce, 14)
+	local pos: usize = DIR_HEADER_SIZE
+	local count: usize = 0
+	local next_slot: u8 = DIR_COMPLETE
+	local slot: usize = start_slot
+	while slot < state.SLOTS do
+		local e = &src.entries[slot]
+		if e.name_len == 0 and not e.has_host_key and not e.has_user_key then
+			slot += 1
+			continue
+		end
+		if e.name_len > 63 then return 0 end
+		local nlen = e.name_len as usize
+		if nlen > 0 and not state.valid_name(&e.name[0], nlen) then return 0 end
+		if e.has_host_key and not _nonzero_key(&e.host_key[0]) then return 0 end
+		if e.has_user_key and not _nonzero_key(&e.user_key[0]) then return 0 end
+		local need: usize = 3 + nlen
+		if e.has_host_key then need += 32 end
+		if e.has_user_key then need += 32 end
+		if pos + need > cap then
+			next_slot = slot as u8
+			break
+		end
+		local flags: u8 = 0
+		if e.has_host_key then flags |= DIR_FLAG_HOST end
+		if e.has_user_key then flags |= DIR_FLAG_USER end
+		out[pos] = slot as u8
+		out[pos + 1] = flags
+		out[pos + 2] = e.name_len
+		pos += 3
+		if nlen > 0 then
+			mem.copy(&out[pos], &e.name[0], nlen)
+			pos += nlen
+		end
+		if e.has_host_key then
+			mem.copy(&out[pos], &e.host_key[0], 32)
+			pos += 32
+		end
+		if e.has_user_key then
+			mem.copy(&out[pos], &e.user_key[0], 32)
+			pos += 32
+		end
+		count += 1
+		slot += 1
+	end
+	if count == 0 and next_slot ~= DIR_COMPLETE then return 0 end
+	out[16] = next_slot
+	out[17] = count as u8
+	next_slot_out.* = next_slot
+	return pos
+end
+
+export function decode_dir_page(buf: *const u8, len: usize, nonce: *const u8, expected_start: usize, dst: *Directory, next_slot_out: *u8): bool
+	if buf == nil or nonce == nil or dst == nil or next_slot_out == nil then return false end
+	if len < DIR_HEADER_SIZE or expected_start >= state.SLOTS then return false end
+	if buf[0] ~= MSG_DIR or (buf[1] as usize) ~= expected_start then return false end
+	if not mem.eq(&buf[2], nonce, 14) then return false end
+	local next_slot = buf[16]
+	local count = buf[17] as usize
+	if next_slot ~= DIR_COMPLETE and (next_slot as usize) >= state.SLOTS then return false end
+	if count == 0 and next_slot ~= DIR_COMPLETE then return false end
+
+	// Pass 1: validate every entry and trailing padding before mutating dst.
+	local pos: usize = DIR_HEADER_SIZE
+	local prev_slot: usize = 0
+	local i: usize = 0
+	while i < count do
+		if pos + 3 > len then return false end
+		local slot = buf[pos] as usize
+		local flags = buf[pos + 1]
+		local nlen = buf[pos + 2] as usize
+		pos += 3
+		if slot >= state.SLOTS or slot < expected_start then return false end
+		if i > 0 and slot <= prev_slot then return false end
+		if (flags & 0xFC) ~= 0 or nlen > 63 then return false end
+		local has_host = (flags & DIR_FLAG_HOST) ~= 0
+		local has_user = (flags & DIR_FLAG_USER) ~= 0
+		if nlen == 0 and not has_host and not has_user then return false end
+		if pos + nlen > len then return false end
+		if nlen > 0 and not state.valid_name(&buf[pos], nlen) then return false end
+		pos += nlen
+		if has_host then
+			if pos + 32 > len or not _nonzero_key(&buf[pos]) then return false end
+			pos += 32
+		end
+		if has_user then
+			if pos + 32 > len or not _nonzero_key(&buf[pos]) then return false end
+			pos += 32
+		end
+		prev_slot = slot
+		i += 1
+	end
+	if len - pos >= transport.PADDING then return false end
+	if not _all_zero(&buf[pos], len - pos) then return false end
+	if next_slot ~= DIR_COMPLETE and (next_slot as usize) <= prev_slot then return false end
+
+	// Pass 2: commit validated entries into dst.
+	pos = DIR_HEADER_SIZE
+	i = 0
+	while i < count do
+		local slot = buf[pos] as usize
+		local flags = buf[pos + 1]
+		local nlen = buf[pos + 2] as usize
+		pos += 3
+		local has_host = (flags & DIR_FLAG_HOST) ~= 0
+		local has_user = (flags & DIR_FLAG_USER) ~= 0
+		local e = &dst.entries[slot]
+		mem.zero(e as *u8, sizeof(Entry))
+		e.name_len = nlen as u8
+		e.has_host_key = has_host
+		e.has_user_key = has_user
+		if nlen > 0 then
+			mem.copy(&e.name[0], &buf[pos], nlen)
+			pos += nlen
+		end
+		if has_host then
+			mem.copy(&e.host_key[0], &buf[pos], 32)
+			pos += 32
+		end
+		if has_user then
+			mem.copy(&e.user_key[0], &buf[pos], 32)
+			pos += 32
+		end
+		i += 1
+	end
+	next_slot_out.* = next_slot
+	return true
+end
+
+export function parse_ed25519_pub(text: *const u8, len: usize, out_key: *u8): bool
+	if text == nil or out_key == nil or len == 0 then return false end
+	local pos: usize = 0
+	while pos < len and (text[pos] == 32 or text[pos] == 9) do
+		pos += 1
+	end
+	if pos + 12 > len then return false end
+	if not mem.eq(&text[pos], "ssh-ed25519", 11) then return false end
+	pos += 11
+	if text[pos] ~= 32 and text[pos] ~= 9 then return false end
+	while pos < len and (text[pos] == 32 or text[pos] == 9) do
+		pos += 1
+	end
+	if pos + 68 > len then return false end
+	if pos + 68 < len then
+		local after = text[pos + 68]
+		if after ~= 32 and after ~= 9 and after ~= 10 and after ~= 13 and after ~= 0 then
+			return false
+		end
+	end
+	local i: usize = 0
+	while i < 68 do
+		if not _is_b64_char(text[pos + i]) then return false end
+		i += 1
+	end
+	local blob: [51]u8
+	local n, ok = codec.base64_decode(&text[pos], 68, &blob[0], 51)
+	if not ok or n ~= 51 then return false end
+	local hdr: [19]u8
+	_fill_ed25519_header(&hdr[0])
+	if not mem.eq(&blob[0], &hdr[0], 19) then return false end
+	if not _nonzero_key(&blob[19]) then return false end
+	mem.copy(out_key, &blob[19], 32)
+	return true
+end
+
+export function format_ed25519_pub(key: *const u8, out: *u8, cap: usize): usize
+	if key == nil or out == nil or cap < SSH_ED25519_LINE_LEN then return 0 end
+	if not _nonzero_key(key) then return 0 end
+	local blob: [51]u8
+	_fill_ed25519_header(&blob[0])
+	mem.copy(&blob[19], key, 32)
+	mem.copy(out, "ssh-ed25519 ", 12)
+	local n, ok = codec.base64_encode(&blob[0], 51, &out[12], 68)
+	if not ok or n ~= 68 then return 0 end
+	return SSH_ED25519_LINE_LEN
+end
+
+function _write_all(fd: i64, src: *const u8, len: usize): bool
+	local off: usize = 0
+	while off < len do
+		local n = osfs.write(fd, &src[off], len - off)
+		if n == EINTR then continue end
+		if n <= 0 then return false end
+		off += n as usize
+	end
+	return true
+end
+
+function _writer_init(w: *Writer, fd: i64)
+	w.fd = fd
+	w.used = 0
+	w.err = false
+end
+
+function _writer_flush(w: *Writer): bool
+	if w.err then return false end
+	if w.used > 0 then
+		if not _write_all(w.fd, &w.buf[0], w.used) then
+			w.err = true
+			return false
+		end
+		w.used = 0
+	end
+	return true
+end
+
+function _writer_bytes(w: *Writer, src: *const u8, len: usize)
+	if w.err or len == 0 then return end
+	if w.used + len > 4096 then
+		if not _writer_flush(w) then return end
+		if len >= 4096 then
+			if not _write_all(w.fd, src, len) then w.err = true end
+			return
+		end
+	end
+	mem.copy(&w.buf[w.used], src, len)
+	w.used += len
+end
+
+function _writer_byte(w: *Writer, b: u8)
+	if w.err then return end
+	if w.used == 4096 then
+		if not _writer_flush(w) then return end
+	end
+	w.buf[w.used] = b
+	w.used += 1
+end
+
+function _writer_str(w: *Writer, s: *const u8)
+	_writer_bytes(w, s, strings.len(s))
+end
+
+function _writer_u64(w: *Writer, v: u64)
+	if w.err then return end
+	local tmp: [20]u8
+	local n, ok = fmt.u64_dec(&tmp[0], 20, v)
+	if not ok then
+		w.err = true
+		return
+	end
+	_writer_bytes(w, &tmp[0], n)
+end
+
+function _writer_ip(w: *Writer, slot: usize)
+	_writer_str(w, "10.10.0.")
+	_writer_u64(w, (slot + 1) as u64)
+end
+
+function _open_temp(path: *const u8, tmp_out: *u8): i64
+	local plen = strings.len(path)
+	if plen == 0 or plen + 14 > PATH_BUF_CAP then return -1 end
+	local rnd: [4]u8
+	if random.fill_bytes(&rnd[0], 4) ~= 0 then return -1 end
+	mem.copy(tmp_out, path, plen)
+	mem.copy(&tmp_out[plen], ".tmp.", 5)
+	local hex = "0123456789abcdef"
+	local i: usize = 0
+	while i < 4 do
+		tmp_out[plen + 5 + i * 2] = hex[(rnd[i] >> 4) as usize]
+		tmp_out[plen + 5 + i * 2 + 1] = hex[(rnd[i] & 15) as usize]
+		i += 1
+	end
+	tmp_out[plen + 13] = 0
+	local flags: i32 = (sys.O_WRONLY | sys.O_CREAT | sys.O_EXCL | sys.O_NOFOLLOW | sys.O_CLOEXEC) as i32
+	return osfs.openat(sys.AT_FDCWD as i32, tmp_out, flags, 0x1a4) as i64
+end
+
+function _finish_atomic(fd: i64, tmp_path: *const u8, path: *const u8, ok: bool): i64
+	if ok and osfs.flush(fd) ~= 0 then ok = false end
+	if osfs.close(fd) ~= 0 then ok = false end
+	if not ok then
+		osfs.unlink(tmp_path)
+		return -1
+	end
+	local rc = osfs.rename(tmp_path, path)
+	if rc ~= 0 then
+		osfs.unlink(tmp_path)
+	end
+	return rc
+end
+
+function _entry_name_ok(e: *const Entry): bool
+	if e.name_len == 0 then return true end
+	if e.name_len > 63 then return false end
+	return state.valid_name(&e.name[0], e.name_len as usize)
+end
+
+export function write_peers(d: *const Directory, path: *const u8): bool
+	if d == nil or path == nil then return false end
+	local tmp_path: [PATH_BUF_CAP]u8
+	local fd = _open_temp(path, &tmp_path[0])
+	if fd < 0 then return false end
+	local w: Writer
+	_writer_init(&w, fd)
+	local slot: usize = 0
+	while slot < state.SLOTS do
+		local e = &d.entries[slot]
+		if not _entry_name_ok(e) then
+			w.err = true
+			break
+		end
+		if e.name_len > 0 then
+			_writer_u64(&w, slot as u64)
+			_writer_byte(&w, 32)
+			_writer_ip(&w, slot)
+			_writer_byte(&w, 32)
+			_writer_bytes(&w, &e.name[0], e.name_len as usize)
+			_writer_byte(&w, 10)
+		end
+		slot += 1
+	end
+	local ok = _writer_flush(&w)
+	return _finish_atomic(fd, &tmp_path[0], path, ok) == 0
+end
+
+export function write_known_hosts(d: *const Directory, self_slot: usize, path: *const u8): bool
+	if d == nil or path == nil then return false end
+	local tmp_path: [PATH_BUF_CAP]u8
+	local fd = _open_temp(path, &tmp_path[0])
+	if fd < 0 then return false end
+	local w: Writer
+	_writer_init(&w, fd)
+	local pub_line: [SSH_ED25519_LINE_LEN]u8
+	local slot: usize = 0
+	while slot < state.SLOTS do
+		local e = &d.entries[slot]
+		if slot ~= self_slot and e.has_host_key then
+			if not _entry_name_ok(e) then
+				w.err = true
+				break
+			end
+			local n = format_ed25519_pub(&e.host_key[0], &pub_line[0], SSH_ED25519_LINE_LEN)
+			if n ~= SSH_ED25519_LINE_LEN then
+				w.err = true
+				break
+			end
+			if e.name_len > 0 then
+				_writer_bytes(&w, &e.name[0], e.name_len as usize)
+				_writer_str(&w, ".road,")
+				_writer_bytes(&w, &e.name[0], e.name_len as usize)
+				_writer_byte(&w, 44)
+			end
+			_writer_ip(&w, slot)
+			_writer_byte(&w, 32)
+			_writer_bytes(&w, &pub_line[0], SSH_ED25519_LINE_LEN)
+			_writer_byte(&w, 10)
+		end
+		slot += 1
+	end
+	local ok = _writer_flush(&w)
+	return _finish_atomic(fd, &tmp_path[0], path, ok) == 0
+end
+
+export function write_authorized_keys(d: *const Directory, self_slot: usize, path: *const u8): bool
+	if d == nil or path == nil then return false end
+	local tmp_path: [PATH_BUF_CAP]u8
+	local fd = _open_temp(path, &tmp_path[0])
+	if fd < 0 then return false end
+	local w: Writer
+	_writer_init(&w, fd)
+	local pub_line: [SSH_ED25519_LINE_LEN]u8
+	local slot: usize = 0
+	while slot < state.SLOTS do
+		local e = &d.entries[slot]
+		if slot ~= self_slot and e.has_user_key then
+			if not _entry_name_ok(e) then
+				w.err = true
+				break
+			end
+			local n = format_ed25519_pub(&e.user_key[0], &pub_line[0], SSH_ED25519_LINE_LEN)
+			if n ~= SSH_ED25519_LINE_LEN then
+				w.err = true
+				break
+			end
+			_writer_str(&w, "from=\"")
+			_writer_ip(&w, slot)
+			_writer_str(&w, "\" ")
+			_writer_bytes(&w, &pub_line[0], SSH_ED25519_LINE_LEN)
+			_writer_byte(&w, 32)
+			if e.name_len > 0 then
+				_writer_bytes(&w, &e.name[0], e.name_len as usize)
+				_writer_str(&w, ".road\n")
+			else
+				_writer_str(&w, "silphroad-slot-")
+				_writer_u64(&w, slot as u64)
+				_writer_byte(&w, 10)
+			end
+		end
+		slot += 1
+	end
+	local ok = _writer_flush(&w)
+	return _finish_atomic(fd, &tmp_path[0], path, ok) == 0
+end
+
+function _line_is(buf: *const u8, len: usize, lit: *const u8, lit_len: usize): bool
+	local n = len
+	if n > 0 and buf[n - 1] == 13 then n -= 1 end
+	return n == lit_len and mem.eq(buf, lit, lit_len)
+end
+
+// Streaming scan over an arbitrary-size hosts file: verifies every
+// "# BEGIN SILPHROAD" has a matching "# END SILPHROAD", and reports whether
+// any managed block was found. Tolerates CRLF and arbitrary line lengths.
+function _scan_hosts_fd(fd: i64, has_block_out: *bool): bool
+	local rbuf: [4096]u8
+	local line: [32]u8
+	local line_len: usize = 0
+	local line_over: bool = false
+	local in_block: bool = false
+	local found: bool = false
+	while true do
+		local got = osfs.read(fd, &rbuf[0], 4096)
+		if got == EINTR then continue end
+		if got < 0 then return false end
+		if got == 0 then break end
+		local i: usize = 0
+		while i < (got as usize) do
+			local c = rbuf[i]
+			if c == 10 then
+				if not line_over then
+					if not in_block and _line_is(&line[0], line_len, "# BEGIN SILPHROAD", 17) then
+						in_block = true
+						found = true
+					elseif in_block and _line_is(&line[0], line_len, "# END SILPHROAD", 15) then
+						in_block = false
+					end
+				end
+				line_len = 0
+				line_over = false
+			elseif not line_over then
+				if line_len < 32 then
+					line[line_len] = c
+					line_len += 1
+				else
+					line_over = true
+				end
+			end
+			i += 1
+		end
+	end
+	if line_len > 0 and not line_over then
+		if not in_block and _line_is(&line[0], line_len, "# BEGIN SILPHROAD", 17) then
+			in_block = true
+			found = true
+		elseif in_block and _line_is(&line[0], line_len, "# END SILPHROAD", 15) then
+			in_block = false
+		end
+	end
+	if in_block then return false end
+	has_block_out.* = found
+	return true
+end
+
+function _write_silphroad_block(w: *Writer, d: *const Directory, wrote_any: bool, last_byte: u8)
+	if wrote_any and last_byte ~= 10 then
+		_writer_byte(w, 10)
+	end
+	_writer_str(w, "# BEGIN SILPHROAD\n")
+	local slot: usize = 0
+	while slot < state.SLOTS do
+		local e = &d.entries[slot]
+		if not _entry_name_ok(e) then
+			w.err = true
+			return
+		end
+		if e.name_len > 0 then
+			_writer_ip(w, slot)
+			_writer_byte(w, 32)
+			_writer_bytes(w, &e.name[0], e.name_len as usize)
+			_writer_str(w, ".road ")
+			_writer_bytes(w, &e.name[0], e.name_len as usize)
+			_writer_byte(w, 10)
+		end
+		slot += 1
+	end
+	_writer_str(w, "# END SILPHROAD\n")
+end
+
+// Stream non-block lines from src_fd (if >= 0) into dst_fd, optionally appending
+// the managed block. Works on arbitrarily large hosts files without buffering.
+function _stream_hosts(src_fd: i64, dst_fd: i64, d: *const Directory, add_block: bool): bool
+	local w: Writer
+	_writer_init(&w, dst_fd)
+	local wrote_any: bool = false
+	local last_byte: u8 = 0
+	if src_fd >= 0 then
+		local rbuf: [4096]u8
+		local line: [32]u8
+		local line_len: usize = 0
+		local line_over: bool = false
+		local in_block: bool = false
+		while true do
+			local got = osfs.read(src_fd, &rbuf[0], 4096)
+			if got == EINTR then continue end
+			if got < 0 then return false end
+			if got == 0 then break end
+			local i: usize = 0
+			while i < (got as usize) do
+				local c = rbuf[i]
+				if c == 10 then
+					if line_over then
+						if not in_block then
+							_writer_byte(&w, 10)
+							last_byte = 10
+							wrote_any = true
+						end
+					elseif not in_block then
+						if _line_is(&line[0], line_len, "# BEGIN SILPHROAD", 17) then
+							in_block = true
+						else
+							_writer_bytes(&w, &line[0], line_len)
+							_writer_byte(&w, 10)
+							last_byte = 10
+							wrote_any = true
+						end
+					elseif _line_is(&line[0], line_len, "# END SILPHROAD", 15) then
+						in_block = false
+					end
+					line_len = 0
+					line_over = false
+				elseif line_over then
+					if not in_block then
+						_writer_byte(&w, c)
+						last_byte = c
+						wrote_any = true
+					end
+				else
+					if line_len < 32 then
+						line[line_len] = c
+						line_len += 1
+					else
+						line_over = true
+						if not in_block then
+							_writer_bytes(&w, &line[0], line_len)
+							_writer_byte(&w, c)
+							last_byte = c
+							wrote_any = true
+						end
+					end
+				end
+				i += 1
+			end
+		end
+		if line_len > 0 and not line_over then
+			if not in_block then
+				if _line_is(&line[0], line_len, "# BEGIN SILPHROAD", 17) then
+					return false
+				end
+				_writer_bytes(&w, &line[0], line_len)
+				last_byte = line[line_len - 1]
+				wrote_any = true
+			elseif _line_is(&line[0], line_len, "# END SILPHROAD", 15) then
+				in_block = false
+			end
+		end
+		if in_block then return false end
+	end
+	if add_block then
+		_write_silphroad_block(&w, d, wrote_any, last_byte)
+	end
+	return _writer_flush(&w)
+end
+
+function _has_named_entries(d: *const Directory): bool
+	local i: usize = 0
+	while i < state.SLOTS do
+		if d.entries[i].name_len > 0 then return true end
+		i += 1
+	end
+	return false
+end
+
+// Safe in-place update when rename() returns EBUSY (e.g. bind-mounted /etc/hosts):
+// reads existing file + generated temp content, writes at offset 0 without
+// pre-truncating, then ftruncates to exact new size; restores original on write error.
+function _overwrite_in_place(path: *const u8, tmp_path: *const u8): bool
+	local orig: [HOSTS_EBUSY_MAX]u8
+	local next_buf: [HOSTS_EBUSY_MAX]u8
+	local orig_fd = osfs.open_ro(path)
+	if orig_fd < 0 then return false end
+	local orig_len: usize = 0
+	while orig_len < HOSTS_EBUSY_MAX do
+		local got = osfs.read(orig_fd, &orig[orig_len], HOSTS_EBUSY_MAX - orig_len)
+		if got == EINTR then continue end
+		if got < 0 then
+			osfs.close(orig_fd)
+			return false
+		end
+		if got == 0 then break end
+		orig_len += got as usize
+	end
+	local probe: [1]u8
+	local extra = osfs.read(orig_fd, &probe[0], 1)
+	osfs.close(orig_fd)
+	if extra ~= 0 then return false end
+
+	local tmp_fd = osfs.open_ro(tmp_path)
+	if tmp_fd < 0 then return false end
+	local next_len: usize = 0
+	while next_len < HOSTS_EBUSY_MAX do
+		local got = osfs.read(tmp_fd, &next_buf[next_len], HOSTS_EBUSY_MAX - next_len)
+		if got == EINTR then continue end
+		if got < 0 then
+			osfs.close(tmp_fd)
+			return false
+		end
+		if got == 0 then break end
+		next_len += got as usize
+	end
+	extra = osfs.read(tmp_fd, &probe[0], 1)
+	osfs.close(tmp_fd)
+	if extra ~= 0 then return false end
+
+	local flags: i32 = (sys.O_RDWR | sys.O_CLOEXEC) as i32
+	local fd = osfs.openat(sys.AT_FDCWD as i32, path, flags, 0) as i64
+	if fd < 0 then return false end
+	local ok = _write_all(fd, &next_buf[0], next_len) and osfs.ftruncate(fd, next_len as u64) == 0 and osfs.flush(fd) == 0
+	if not ok then
+		if osfs.seek(fd, 0, 0) == 0 then
+			_write_all(fd, &orig[0], orig_len)
+			osfs.ftruncate(fd, orig_len as u64)
+			osfs.flush(fd)
+		end
+		osfs.close(fd)
+		return false
+	end
+	return osfs.close(fd) == 0
+end
+
+function _commit_hosts(path: *const u8, d: *const Directory, add_block: bool): bool
+	local src_fd = osfs.open_ro(path)
+	if src_fd == ENOENT then
+		if not add_block then return true end
+		src_fd = -1
+	elseif src_fd < 0 then
+		return false
+	end
+	local has_block: bool = false
+	if src_fd >= 0 then
+		if not _scan_hosts_fd(src_fd, &has_block) then
+			osfs.close(src_fd)
+			return false
+		end
+		if not add_block and not has_block then
+			osfs.close(src_fd)
+			return true
+		end
+		if osfs.seek(src_fd, 0, 0) ~= 0 then
+			osfs.close(src_fd)
+			return false
+		end
+	end
+
+	local tmp_path: [PATH_BUF_CAP]u8
+	local dst_fd = _open_temp(path, &tmp_path[0])
+	if dst_fd < 0 then
+		if src_fd >= 0 then osfs.close(src_fd) end
+		return false
+	end
+	local ok = _stream_hosts(src_fd, dst_fd, d, add_block)
+	if src_fd >= 0 then osfs.close(src_fd) end
+	if ok and osfs.flush(dst_fd) ~= 0 then ok = false end
+	if osfs.close(dst_fd) ~= 0 then ok = false end
+	if not ok then
+		osfs.unlink(&tmp_path[0])
+		return false
+	end
+	local rc = osfs.rename(&tmp_path[0], path)
+	if rc == 0 then return true end
+	if rc == EBUSY then
+		local ok2 = _overwrite_in_place(path, &tmp_path[0])
+		osfs.unlink(&tmp_path[0])
+		return ok2
+	end
+	osfs.unlink(&tmp_path[0])
+	return false
+end
+
+export function update_hosts_file(d: *const Directory, path: *const u8): bool
+	if d == nil or path == nil then return false end
+	if not _has_named_entries(d) then return clean_hosts_file(path) end
+	return _commit_hosts(path, d, true)
+end
+
+export function clean_hosts_file(path: *const u8): bool
+	if path == nil then return false end
+	return _commit_hosts(path, nil, false)
+end
+
+end

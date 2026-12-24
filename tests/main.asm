@@ -10,6 +10,11 @@ import "std/os/poll.asm" as poll
 import "link.asm" as link
 import "std/crypto/chacha20_poly1305.asm" as cc
 import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/os/fs.asm" as osfs
+import "std/enc/codec.asm" as codec
+import "std/fmt.asm" as fmt
+import "std/net/dns.asm" as net_dns
 import "std/os/time.asm" as clock
 import "std/crypto/random.asm" as random
 import "std/crypto/blake2s.asm" as blake2s
@@ -20,6 +25,10 @@ import "transport.asm" as transport
 import "peer.asm" as peer
 import "peer_tests.asm" as sessions
 import "transport_tests.asm" as checks
+import "directory.asm" as directory
+import "dns.asm" as road_dns
+import "directory_tests.asm" as dir_tests
+import "dns_tests.asm" as dns_tests
 import "tests.asm" as suite
 
 org host.ORG_BASE
@@ -36,6 +45,12 @@ emit net.text
 emit poll.text
 emit link.text
 emit mem.text
+emit strings.text
+emit osfs.text
+emit codec.text
+emit codec.rodata
+emit fmt.text
+emit net_dns.text
 emit clock.text
 emit random.text
 emit blake2s.text
@@ -48,6 +63,14 @@ emit sessions.text
 emit transport.text
 emit checks.text
 emit checks.rodata
+emit directory.text
+emit directory.rodata
+emit road_dns.text
+emit road_dns.rodata
+emit dir_tests.text
+emit dir_tests.rodata
+emit dns_tests.text
+emit dns_tests.rodata
 emit suite.text
 align host.PAGE_SIZE
 text_end:
