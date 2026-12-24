@@ -19,6 +19,7 @@ export struct Fields
 	key: [32]u8
 	token: [32]u8
 	endpoint: udp.UdpAddr
+	connect_all: bool
 end
 
 const F_SLOT: u8 = 1
@@ -27,6 +28,7 @@ const F_TTL: u8 = 4
 const F_KEY: u8 = 8
 const F_ENDPOINT: u8 = 16
 const F_INVITATION: u8 = 32
+const F_POLICY: u8 = 64
 const MAX_SLOT: u32 = 254
 const MAX_SAFE_INTEGER: i64 = 9007199254740991
 const MAX_TOKENS: usize = 16
@@ -41,7 +43,7 @@ function _expected(op: *const u8): u8
 	if strings.eq(op, "invite") then
 		return F_SLOT
 	end
-	if strings.eq(op, "approve") then
+	if strings.eq(op, "approve") or strings.eq(op, "remove") then
 		return F_SLOT | F_KEY
 	end
 	if strings.eq(op, "grant") or strings.eq(op, "revoke") then
@@ -52,6 +54,9 @@ function _expected(op: *const u8): u8
 	end
 	if strings.eq(op, "map") then
 		return F_SLOT | F_TTL | F_PEER
+	end
+	if strings.eq(op, "policy") then
+		return F_POLICY
 	end
 	return 0
 end
@@ -74,6 +79,9 @@ function _field_bit(doc: *const json.JsonDoc, tok: u32): u8
 	end
 	if json.token_equals(doc, tok, "invitation") then
 		return F_INVITATION
+	end
+	if json.token_equals(doc, tok, "policy") then
+		return F_POLICY
 	end
 	return 0
 end
@@ -186,6 +194,14 @@ export function parse(op: *const u8, data: *const u8, n: usize, out: *Fields): b
 				end
 			elseif bit == F_INVITATION then
 				if not key(&scratch[0], slen as usize, &tmp.token[0]) then
+					return false
+				end
+			elseif bit == F_POLICY then
+				if strings.span_eq(&scratch[0], slen as usize, "all", 3) then
+					tmp.connect_all = true
+				elseif strings.span_eq(&scratch[0], slen as usize, "manual", 6) then
+					tmp.connect_all = false
+				else
 					return false
 				end
 			else

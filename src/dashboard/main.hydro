@@ -15,6 +15,7 @@ import "std/os/time.asm" as clock
 import "std/os/fs.asm" as osfs
 import "std/os/vm.asm" as vm
 import "assets.asm" as assets
+import "auth.asm" as auth
 import "api.asm" as api
 import "request.asm" as request
 import "cli.asm" as cli
@@ -29,8 +30,9 @@ end
 
 const HEADER: usize = 16384
 const BODY: usize = 4096
+const RESP_HEADER: usize = 1536
 // Each member has fixed metadata plus up to 253 three-digit grants and commas.
-const OUTPUT: usize = 4096 + state.SLOTS * (256 + 4 * state.SLOTS)
+const OUTPUT: usize = 4096 + state.SLOTS * (384 + 4 * state.SLOTS)
 const CLIENTS: usize = poll.MAX_SLOTS - 1
 
 struct Client
@@ -39,7 +41,7 @@ struct Client
 	used: usize
 	decoder: chunks.ChunkDecoder
 	input: [HEADER + BODY + 1]u8
-	header: [1024]u8
+	header: [RESP_HEADER]u8
 	head_len: usize
 	body: *const u8
 	length: usize
@@ -76,34 +78,6 @@ function origin_ok(s: *const u8): bool
 	return ok and port > 0 and port <= 65535 and port ~= 443
 end
 
-function credentials(out: *u8): bool
-	local plain: [8192]u8
-	local enc: [HEADER]u8
-	defer mem.secure_zero(&plain[0], 8192)
-	defer mem.secure_zero(&enc[0], HEADER)
-	mem.copy(&plain[0], "admin:", 6)
-	local n: usize = 6
-	while n < 8192 do
-		local got = osfs.read(0, &plain[n], 8192 - n)
-		if got < 0 then return false end
-		if got == 0 then break end
-		n += got as usize
-	end
-	if n == 8192 then return false end
-	while n > 6 and (plain[n - 1] == 10 or plain[n - 1] == 13) do n -= 1 end
-	if n < 38 then return false end
-	local i: usize = 6
-	while i < n do
-		if plain[i] < 33 or plain[i] > 126 then return false end
-		i += 1
-	end
-	mem.copy(&enc[0], "Basic ", 6)
-	local size, ok = codec.base64_encode(&plain[0], n, &enc[6], HEADER - 6)
-	if not ok then return false end
-	sha.hash(&enc[0], size + 6, out)
-	return true
-end
-
 function digest(file: *const Asset, out: *u8): bool
 	local hash: [32]u8
 	sha.hash(file.data, file.size, &hash[0])
@@ -116,12 +90,16 @@ function append(w: *json.JsonWriter, text: *const u8): bool
 	return json.writer_raw(w, text, strings.len(text))
 end
 
-function reply(c: *Client, status: *const u8, mime: *const u8, data: *const u8, n: usize): bool
+function reply_extra(c: *Client, status: *const u8, extra_hdrs: *const u8, mime: *const u8, data: *const u8, n: usize): bool
 	local w: json.JsonWriter
-	json.writer_init(&w, &c.header[0], 1024)
+	json.writer_init(&w, &c.header[0], RESP_HEADER)
 	if not append(&w, "HTTP/1.1 ") or not append(&w, status) then return false end
-	if not append(&w, "\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'\r\nContent-Type: ") then return false end
-	if not append(&w, mime) or not append(&w, "\r\nContent-Length: ") then return false end
+	if not append(&w, "\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'; form-action 'none'\r\n") then return false end
+	if extra_hdrs ~= nil and not append(&w, extra_hdrs) then return false end
+	if mime ~= nil then
+		if not append(&w, "Content-Type: ") or not append(&w, mime) or not append(&w, "\r\n") then return false end
+	end
+	if not append(&w, "Content-Length: ") then return false end
 	local len, ok = fmt.u64_dec(&c.header[w.len], 20, n as u64)
 	if not ok then return false end
 	w.len += len as u64
@@ -130,6 +108,10 @@ function reply(c: *Client, status: *const u8, mime: *const u8, data: *const u8, 
 	c.body = data
 	c.length = n
 	return true
+end
+
+function reply(c: *Client, status: *const u8, mime: *const u8, data: *const u8, n: usize): bool
+	return reply_extra(c, status, nil, mime, data, n)
 end
 
 function failure(c: *Client, status: *const u8, msg: *const u8): bool
@@ -144,7 +126,113 @@ function missing(c: *Client): bool
 	return failure(c, "404 Not Found", "{\"error\":\"Unknown route\"}")
 end
 
-function route(c: *Client, cfg: *api.Config, auth: *const u8, r: *http.HttpRequest): bool
+function is_https_origin(origin: *const u8): bool
+	return strings.len(origin) >= 8 and mem.eq(origin, "https://", 8)
+end
+
+function is_json_ctype(src: *const u8, r: *const http.HttpRequest): bool
+	local ct = &src[r.ctype_off]
+	local len = r.ctype_len as usize
+	local k: usize = 0
+	while k < len and ct[k] ~= 59 do k += 1 end
+	while k > 0 and (ct[k - 1] == 32 or ct[k - 1] == 9) do k -= 1 end
+	return k == 16 and mem.eq(ct, "application/json", 16)
+end
+
+function ascii_ieq(a: *const u8, b: *const u8, n: usize): bool
+	local i: usize = 0
+	while i < n do
+		local ca = a[i]
+		local cb = b[i]
+		if ca >= 65 and ca <= 90 then ca += 32 end
+		if cb >= 65 and cb <= 90 then cb += 32 end
+		if ca ~= cb then return false end
+		i += 1
+	end
+	return true
+end
+
+// Scan all Cookie header lines in the request (supports proxies that send multiple Cookie headers).
+function find_session(store: *auth.AuthStore, src: *const u8, hdr_end: usize, cookie_name: *const u8, now_ms: u64, out_index: *usize): bool
+	local pos: usize = 0
+	while pos + 1 < hdr_end and not (src[pos] == 13 and src[pos + 1] == 10) do pos += 1 end
+	if pos + 2 >= hdr_end then return false end
+	pos += 2
+	while pos + 1 < hdr_end do
+		if src[pos] == 13 and src[pos + 1] == 10 then break end
+		local line_end = pos
+		while line_end + 1 < hdr_end and not (src[line_end] == 13 and src[line_end + 1] == 10) do
+			line_end += 1
+		end
+		local colon = pos
+		while colon < line_end and src[colon] ~= 58 do colon += 1 end
+		if colon < line_end and colon - pos == 6 and ascii_ieq(&src[pos], "cookie", 6) then
+			local va = colon + 1
+			local vb = line_end
+			while va < vb and (src[va] == 32 or src[va] == 9) do va += 1 end
+			while vb > va and (src[vb - 1] == 32 or src[vb - 1] == 9) do vb -= 1 end
+			if va < vb and auth.validate(store, &src[va], vb - va, cookie_name, now_ms, out_index) then
+				return true
+			end
+		end
+		if line_end + 2 > hdr_end then break end
+		pos = line_end + 2
+	end
+	return false
+end
+
+function format_set_cookie(dst: *u8, cap: usize, name: *const u8, tok_hex: *const u8, secure: bool, clear: bool): bool
+	if cap < 2 then return false end
+	local w: json.JsonWriter
+	json.writer_init(&w, dst, cap - 1)
+	if not append(&w, "Set-Cookie: ") or not append(&w, name) or not append(&w, "=") then return false end
+	if clear then
+		if not append(&w, "; Path=/; Max-Age=0; HttpOnly; SameSite=Strict") then return false end
+	else
+		if tok_hex == nil or not json.writer_raw(&w, tok_hex, 64) then return false end
+		if not append(&w, "; Path=/; HttpOnly; SameSite=Strict") then return false end
+	end
+	if secure and not append(&w, "; Secure") then return false end
+	if not append(&w, "\r\n") or w.err ~= 0 then return false end
+	dst[w.len] = 0
+	return true
+end
+
+function write_session_json(dst: *u8, cap: usize, csrf_hex: *const u8): isize
+	local w: json.JsonWriter
+	json.writer_init(&w, dst, cap)
+	if not json.writer_object_begin(&w) then return -1 end
+	if not json.writer_key(&w, "authenticated", 13) or not json.writer_bool(&w, true) then return -1 end
+	if not json.writer_key(&w, "username", 8) or not json.writer_string(&w, "admin", 5) then return -1 end
+	if not json.writer_key(&w, "csrf", 4) or not json.writer_string(&w, csrf_hex, 64) then return -1 end
+	if not json.writer_object_end(&w) or w.err ~= 0 then return -1 end
+	return w.len as isize
+end
+
+function etag_matches(inm: *const u8, inm_len: usize, etag_hex: *const u8): bool
+	if inm == nil or inm_len == 0 then return false end
+	local pos: usize = 0
+	while pos < inm_len do
+		local seg_end = pos
+		while seg_end < inm_len and inm[seg_end] ~= 44 do seg_end += 1 end
+		local a = pos
+		local b = seg_end
+		while a < b and (inm[a] == 32 or inm[a] == 9) do a += 1 end
+		while b > a and (inm[b - 1] == 32 or inm[b - 1] == 9) do b -= 1 end
+		local tlen = b - a
+		if tlen == 18 and inm[a] == 34 and inm[b - 1] == 34 and mem.eq(&inm[a + 1], etag_hex, 16) then
+			return true
+		end
+		if tlen == 20 and inm[a] == 87 and inm[a + 1] == 47 and inm[a + 2] == 34 and inm[b - 1] == 34 and mem.eq(&inm[a + 3], etag_hex, 16) then
+			return true
+		end
+		pos = seg_end
+		if pos < inm_len and inm[pos] == 44 then pos += 1 end
+	end
+	return false
+end
+
+function route(c: *Client, cfg: *api.Config, store: *auth.AuthStore, r: *http.HttpRequest): bool
 	local src = &c.input[0]
 	local h = r.hdr_end as usize
 	local origin, olen = http.find_header(src, h, "Origin", 6)
@@ -156,18 +244,11 @@ function route(c: *Client, cfg: *api.Config, auth: *const u8, r: *http.HttpReque
 	local files = assets.table() as *const Asset
 	local i: usize = 0
 	while files[i].path ~= nil do
-		if r.method_id == http.HTTP_METHOD_GET and r.query_off == 0 and strings.span_eq(path, n, files[i].path, strings.len(files[i].path)) then break end
+		if r.method_id == http.HTTP_METHOD_GET and r.query_off == 0 and strings.span_eq(path, n, files[i].path, strings.len(files[i].path)) then
+			return reply(c, "200 OK", files[i].mime, files[i].data, files[i].size)
+		end
 		i += 1
 	end
-	if i >= 2 then
-		local value, size = http.find_header(src, h, "Authorization", 13)
-		local hash: [32]u8
-		sha.hash(value, size, &hash[0])
-		if value == nil or not mem.ct_eq(auth, &hash[0], 32) then
-			return failure(c, "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"Silph Road\"", "{\"error\":\"Admin login required\"}")
-		end
-	end
-	if files[i].path ~= nil then return reply(c, "200 OK", files[i].mime, files[i].data, files[i].size) end
 	if r.query_off ~= 0 or n <= 5 or not mem.eq(path, "/api/", 5) then return missing(c) end
 	local j: usize = 5
 	while j < n do
@@ -176,27 +257,139 @@ function route(c: *Client, cfg: *api.Config, auth: *const u8, r: *http.HttpReque
 	end
 	path[n] = 0
 	local op = &path[5]
+
+	local now_ms = clock.clock_monotonic_ns() / 1000000
+	local secure = is_https_origin(cfg.origin)
+	local cname: *const u8 = "silph_session"
+	if secure then cname = "__Host-silph_session" end
+
+	if strings.eq(op, "session") then
+		if r.method_id ~= http.HTTP_METHOD_GET then return missing(c) end
+		local sess_idx: usize = 0
+		if find_session(store, src, h, cname, now_ms, &sess_idx) then
+			local blen = write_session_json(&c.output[0], OUTPUT, &store.slots[sess_idx].csrf_hex[0])
+			if blen < 0 then return failure(c, "500 Internal Server Error", "{\"error\":\"Session serialization failed\"}") end
+			return reply(c, "200 OK", "application/json", &c.output[0], blen as usize)
+		end
+		return reply(c, "200 OK", "application/json", "{\"authenticated\":false}", 23)
+	end
+
+	if strings.eq(op, "login") then
+		if r.method_id ~= http.HTTP_METHOD_POST then return missing(c) end
+		if not is_json_ctype(src, r) then
+			return failure(c, "415 Unsupported Media Type", "{\"error\":\"Expected application/json\"}")
+		end
+		local wait_sec = auth.check_lockout(store, now_ms)
+		if wait_sec > 0 then
+			local ra: [64]u8
+			local w: json.JsonWriter
+			json.writer_init(&w, &ra[0], 63)
+			if not append(&w, "Retry-After: ") then return failure(c, "500 Internal Server Error", "{\"error\":\"Header format failed\"}") end
+			local dlen, dok = fmt.u64_dec(&ra[w.len], 20, wait_sec)
+			if not dok then return failure(c, "500 Internal Server Error", "{\"error\":\"Header format failed\"}") end
+			w.len += dlen as u64
+			if not append(&w, "\r\n") then return failure(c, "500 Internal Server Error", "{\"error\":\"Header format failed\"}") end
+			ra[w.len] = 0
+			return reply_extra(c, "429 Too Many Requests", &ra[0], "application/json", "{\"error\":\"Too many login attempts; try again later\"}", 52)
+		end
+		local user: [64]u8
+		local pass: [4096]u8
+		defer mem.secure_zero(&user[0], 64)
+		defer mem.secure_zero(&pass[0], 4096)
+		local ulen: usize = 0
+		local plen: usize = 0
+		if not auth.parse_login(&src[h], r.body_len as usize, &user[0], 64, &ulen, &pass[0], 4096, &plen) then
+			return bad(c)
+		end
+		if not auth.verify_credentials(store, &user[0], ulen, &pass[0], plen) then
+			auth.record_failure(store, now_ms)
+			return failure(c, "401 Unauthorized", "{\"error\":\"Invalid username or password\"}")
+		end
+		auth.record_success(store)
+		local tok_hex: [64]u8
+		local csrf_hex: [64]u8
+		defer mem.secure_zero(&tok_hex[0], 64)
+		defer mem.secure_zero(&csrf_hex[0], 64)
+		if not auth.create(store, now_ms, &tok_hex[0], &csrf_hex[0]) then
+			return failure(c, "500 Internal Server Error", "{\"error\":\"Session creation failed\"}")
+		end
+		local sc: [256]u8
+		defer mem.secure_zero(&sc[0], 256)
+		if not format_set_cookie(&sc[0], 256, cname, &tok_hex[0], secure, false) then
+			return failure(c, "500 Internal Server Error", "{\"error\":\"Session header failed\"}")
+		end
+		local blen = write_session_json(&c.output[0], OUTPUT, &csrf_hex[0])
+		if blen < 0 then return failure(c, "500 Internal Server Error", "{\"error\":\"Session serialization failed\"}") end
+		return reply_extra(c, "200 OK", &sc[0], "application/json", &c.output[0], blen as usize)
+	end
+
+	if strings.eq(op, "logout") then
+		if r.method_id ~= http.HTTP_METHOD_POST then return missing(c) end
+		local sess_idx: usize = 0
+		if not find_session(store, src, h, cname, now_ms, &sess_idx) then
+			return failure(c, "401 Unauthorized", "{\"error\":\"Sign in required\"}")
+		end
+		local csrf_val, csrf_len = http.find_header(src, h, "X-CSRF-Token", 12)
+		if csrf_val == nil or not auth.csrf_ok(store, sess_idx, csrf_val, csrf_len) then
+			return failure(c, "403 Forbidden", "{\"error\":\"Invalid or missing CSRF token\"}")
+		end
+		auth.destroy(store, sess_idx)
+		local sc: [256]u8
+		if not format_set_cookie(&sc[0], 256, cname, nil, secure, true) then
+			return failure(c, "500 Internal Server Error", "{\"error\":\"Session header failed\"}")
+		end
+		return reply_extra(c, "200 OK", &sc[0], "application/json", "{\"authenticated\":false}", 23)
+	end
+
+	local sess_idx: usize = 0
+	if not find_session(store, src, h, cname, now_ms, &sess_idx) then
+		return failure(c, "401 Unauthorized", "{\"error\":\"Sign in required\"}")
+	end
+
 	local fields: request.Fields
 	defer mem.secure_zero(&fields as *u8, sizeof(request.Fields))
-	if r.method_id == http.HTTP_METHOD_POST and request.known(op) then
-		local ct = &src[r.ctype_off]
-		local len = r.ctype_len as usize
-		local k: usize = 0
-		while k < len and ct[k] ~= 59 do k += 1 end
-		while k > 0 and (ct[k - 1] == 32 or ct[k - 1] == 9) do k -= 1 end
-		if k ~= 16 or not mem.eq(ct, "application/json", 16) then
+	if r.method_id == http.HTTP_METHOD_POST then
+		local csrf_val, csrf_len = http.find_header(src, h, "X-CSRF-Token", 12)
+		if csrf_val == nil or not auth.csrf_ok(store, sess_idx, csrf_val, csrf_len) then
+			return failure(c, "403 Forbidden", "{\"error\":\"Invalid or missing CSRF token\"}")
+		end
+		if not request.known(op) then return missing(c) end
+		if not is_json_ctype(src, r) then
 			return failure(c, "415 Unsupported Media Type", "{\"error\":\"Expected application/json\"}")
 		end
 		if not request.parse(op, &src[h], r.body_len as usize, &fields) then return bad(c) end
-	elseif r.method_id ~= http.HTTP_METHOD_GET or not strings.eq(op, "road") then return missing(c) end
+	elseif r.method_id ~= http.HTTP_METHOD_GET or not strings.eq(op, "road") then
+		return missing(c)
+	end
+
 	local count = api.run(cfg, op, &fields, &c.output[0], OUTPUT)
 	if count == -503 then return failure(c, "503 Service Unavailable\r\nRetry-After: 1", "{\"error\":\"Road is busy; try again\"}") end
 	if count == -409 then return failure(c, "409 Conflict", "{\"error\":\"Check invitation, public key, approval and permissions\"}") end
 	if count < 0 then return failure(c, "500 Internal Server Error", "{\"error\":\"Coordinator failure; check Road state before retrying\"}") end
+
+	if r.method_id == http.HTTP_METHOD_GET then
+		local hash: [32]u8
+		sha.hash(&c.output[0], count as usize, &hash[0])
+		local etag_hex: [16]u8
+		local en, eok = codec.hex_encode(&hash[0], 8, &etag_hex[0], 16)
+		if not eok or en ~= 16 then
+			return reply(c, "200 OK", "application/json", &c.output[0], count as usize)
+		end
+		local etag_hdr: [32]u8
+		mem.copy(&etag_hdr[0], "ETag: \"", 7)
+		mem.copy(&etag_hdr[7], &etag_hex[0], 16)
+		mem.copy(&etag_hdr[23], "\"\r\n", 4)
+		local inm, inm_len = http.find_header(src, h, "If-None-Match", 13)
+		if etag_matches(inm, inm_len, &etag_hex[0]) then
+			mem.secure_zero(&c.output[0], count as usize)
+			return reply_extra(c, "304 Not Modified", &etag_hdr[0], nil, &c.output[0], 0)
+		end
+		return reply_extra(c, "200 OK", &etag_hdr[0], "application/json", &c.output[0], count as usize)
+	end
 	return reply(c, "200 OK", "application/json", &c.output[0], count as usize)
 end
 
-function receive(c: *Client, cfg: *api.Config, auth: *const u8): bool
+function receive(c: *Client, cfg: *api.Config, store: *auth.AuthStore): bool
 	local got = net.recv_some(c.fd, &c.input[c.used], HEADER + BODY + 1 - c.used)
 	if got == -11 then return true end
 	if got <= 0 then return false end
@@ -222,7 +415,7 @@ function receive(c: *Client, cfg: *api.Config, auth: *const u8): bool
 		if status ~= chunks.CHUNK_DONE then return true end
 		r.body_len = c.decoder.total_out as u32
 	end
-	return route(c, cfg, auth, &r)
+	return route(c, cfg, store, &r)
 end
 
 function send(c: *Client): bool
@@ -243,6 +436,7 @@ end
 function close_client(c: *Client)
 	osfs.close(c.fd)
 	mem.secure_zero(&c.input[0], c.used)
+	mem.secure_zero(&c.header[0], c.head_len)
 	if c.body == &c.output[0] then mem.secure_zero(&c.output[0], c.length) end
 	c.deadline = 0
 	c.used = 0
@@ -251,7 +445,7 @@ function close_client(c: *Client)
 	c.body = nil
 end
 
-function serve(listener: i64, cfg: *api.Config, auth: *const u8): i64
+function serve(listener: i64, cfg: *api.Config, store: *auth.AuthStore): i64
 	local p: poll.Poller
 	if poll.open(&p) < 0 then return cli.fail("cannot open poller\n") end
 	defer poll.close(&p)
@@ -295,7 +489,7 @@ function serve(listener: i64, cfg: *api.Config, auth: *const u8): i64
 				local c = &pool[index]
 				if c.head_len > 0 then
 					if not send(c) then close_client(c) end
-				elseif not receive(c, cfg, auth) then
+				elseif not receive(c, cfg, store) then
 					close_client(c)
 				elseif c.head_len > 0 then
 					c.deadline = clock.clock_monotonic_ns() / 1000000 + 10000
@@ -327,9 +521,9 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		if not ok or value > 65535 then return cli.fail("invalid port\n") end
 		port = value as u16
 	end
-	local auth: [32]u8
-	defer mem.secure_zero(&auth[0], 32)
-	if not credentials(&auth[0]) then return cli.fail("supply a random admin password (32+ printable ASCII characters) on stdin\n") end
+	local store: auth.AuthStore
+	defer mem.secure_zero(&store as *u8, sizeof(auth.AuthStore))
+	if not auth.init_credentials(&store) then return cli.fail("supply a random admin password (32+ printable ASCII characters) on stdin\n") end
 	local files = assets.table() as *const Asset
 	local script: [65]u8
 	local client: [65]u8
@@ -339,7 +533,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	local listener = net.tcp_listen(0x0100007f, port, CLIENTS as i32)
 	if listener < 0 then return cli.fail("cannot listen on loopback\n") end
 	defer osfs.close(listener)
-	return serve(listener, &cfg, &auth[0])
+	return serve(listener, &cfg, &store)
 end
 
 end

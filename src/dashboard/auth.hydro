@@ -1,0 +1,300 @@
+// src/dashboard/auth.hydro — Salted admin verifier, fixed-size session store,
+// CSRF verification, login rate limiting, and strict login JSON parsing.
+
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/json.asm" as json
+import "std/enc/codec.asm" as codec
+import "std/crypto/random.asm" as random
+import "std/crypto/sha256.asm" as sha
+import "std/os/fs.asm" as osfs
+
+export const MAX_SESSIONS: usize = 16
+export const SESSION_ABS_TTL_MS: u64 = 43200000
+export const SESSION_IDLE_TTL_MS: u64 = 7200000
+export const LOCKOUT_THRESHOLD: u32 = 8
+export const LOCKOUT_MS: u64 = 30000
+
+const MAX_LOGIN_TOKENS: usize = 16
+
+export struct Session
+	active: bool
+	token_hash: [32]u8
+	csrf_hex: [64]u8
+	created_ms: u64
+	last_seen_ms: u64
+end
+
+export struct AuthStore
+	salt: [32]u8
+	verifier: [32]u8
+	fail_count: u32
+	lockout_until_ms: u64
+	slots: [MAX_SESSIONS]Session
+end
+
+region text
+
+function _expired(s: *const Session, now_ms: u64): bool
+	if now_ms < s.created_ms or now_ms - s.created_ms >= SESSION_ABS_TTL_MS then
+		return true
+	end
+	if now_ms < s.last_seen_ms or now_ms - s.last_seen_ms >= SESSION_IDLE_TTL_MS then
+		return true
+	end
+	return false
+end
+
+function _hash_credential(salt: *const u8, user: *const u8, user_len: usize, pass: *const u8, pass_len: usize, out: *u8)
+	local ctx: sha.Sha256Ctx
+	defer mem.secure_zero(&ctx as *u8, sizeof(sha.Sha256Ctx))
+	sha.init(&ctx)
+	sha.update(&ctx, salt, 32)
+	sha.update(&ctx, user, user_len)
+	local sep: u8 = 0
+	sha.update(&ctx, &sep, 1)
+	sha.update(&ctx, pass, pass_len)
+	sha.finish(&ctx, out)
+end
+
+export function init_credentials(store: *AuthStore): bool
+	if store == nil then return false end
+	mem.zero(store as *u8, sizeof(AuthStore))
+	local plain: [8192]u8
+	defer mem.secure_zero(&plain[0], 8192)
+	local n: usize = 0
+	while n < 8192 do
+		local got = osfs.read(0, &plain[n], 8192 - n)
+		if got < 0 then return false end
+		if got == 0 then break end
+		n += got as usize
+	end
+	if n == 8192 then return false end
+	while n > 0 and (plain[n - 1] == 10 or plain[n - 1] == 13) do n -= 1 end
+	if n < 32 then return false end
+	local i: usize = 0
+	while i < n do
+		if plain[i] < 33 or plain[i] > 126 then return false end
+		i += 1
+	end
+	if random.fill_bytes(&store.salt[0], 32) ~= 0 then
+		mem.secure_zero(store as *u8, sizeof(AuthStore))
+		return false
+	end
+	_hash_credential(&store.salt[0], "admin", 5, &plain[0], n, &store.verifier[0])
+	return true
+end
+
+export function verify_credentials(store: *const AuthStore, user: *const u8, user_len: usize, pass: *const u8, pass_len: usize): bool
+	if store == nil or user == nil or pass == nil then return false end
+	local digest: [32]u8
+	defer mem.secure_zero(&digest[0], 32)
+	_hash_credential(&store.salt[0], user, user_len, pass, pass_len, &digest[0])
+	return mem.ct_eq(&store.verifier[0], &digest[0], 32)
+end
+
+export function create(store: *AuthStore, now_ms: u64, out_token_hex64: *u8, out_csrf_hex64: *u8): bool
+	if store == nil or out_token_hex64 == nil or out_csrf_hex64 == nil then return false end
+	local raw_tok: [32]u8
+	local raw_csrf: [32]u8
+	local tok_hex: [64]u8
+	local csrf_hex: [64]u8
+	defer mem.secure_zero(&raw_tok[0], 32)
+	defer mem.secure_zero(&raw_csrf[0], 32)
+	defer mem.secure_zero(&tok_hex[0], 64)
+	defer mem.secure_zero(&csrf_hex[0], 64)
+	if random.fill_bytes(&raw_tok[0], 32) ~= 0 or random.fill_bytes(&raw_csrf[0], 32) ~= 0 then
+		return false
+	end
+	local tn, tok_ok = codec.hex_encode(&raw_tok[0], 32, &tok_hex[0], 64)
+	local cn, csrf_ok = codec.hex_encode(&raw_csrf[0], 32, &csrf_hex[0], 64)
+	if not tok_ok or tn ~= 64 or not csrf_ok or cn ~= 64 then
+		return false
+	end
+
+	local chosen: usize = MAX_SESSIONS
+	local oldest: usize = 0
+	local i: usize = 0
+	while i < MAX_SESSIONS do
+		local slot = &store.slots[i]
+		if slot.active and _expired(slot, now_ms) then
+			mem.secure_zero(slot as *u8, sizeof(Session))
+		end
+		if not slot.active and chosen == MAX_SESSIONS then
+			chosen = i
+		end
+		if slot.active and slot.last_seen_ms < store.slots[oldest].last_seen_ms then
+			oldest = i
+		end
+		i += 1
+	end
+	if chosen == MAX_SESSIONS then
+		chosen = oldest
+	end
+
+	local dst = &store.slots[chosen]
+	mem.secure_zero(dst as *u8, sizeof(Session))
+	sha.hash(&tok_hex[0], 64, &dst.token_hash[0])
+	mem.copy(&dst.csrf_hex[0], &csrf_hex[0], 64)
+	dst.created_ms = now_ms
+	dst.last_seen_ms = now_ms
+	dst.active = true
+	mem.copy(out_token_hex64, &tok_hex[0], 64)
+	mem.copy(out_csrf_hex64, &csrf_hex[0], 64)
+	return true
+end
+
+function _match_token(store: *AuthStore, val: *const u8, now_ms: u64, out_index: *usize): bool
+	local digest: [32]u8
+	defer mem.secure_zero(&digest[0], 32)
+	sha.hash(val, 64, &digest[0])
+	local found: bool = false
+	local found_idx: usize = 0
+	local i: usize = 0
+	while i < MAX_SESSIONS do
+		local slot = &store.slots[i]
+		if slot.active and _expired(slot, now_ms) then
+			mem.secure_zero(slot as *u8, sizeof(Session))
+		end
+		local eq = mem.ct_eq(&slot.token_hash[0], &digest[0], 32)
+		if slot.active and eq then
+			found = true
+			found_idx = i
+		end
+		i += 1
+	end
+	if found then
+		store.slots[found_idx].last_seen_ms = now_ms
+		out_index.* = found_idx
+		return true
+	end
+	return false
+end
+
+export function validate(store: *AuthStore, cookie_hdr: *const u8, cookie_len: usize, cookie_name: *const u8, now_ms: u64, out_index: *usize): bool
+	if store == nil or cookie_hdr == nil or cookie_len == 0 or cookie_name == nil or out_index == nil then
+		return false
+	end
+	local name_len = strings.len(cookie_name)
+	if name_len == 0 then return false end
+	local pos: usize = 0
+	while pos < cookie_len do
+		local seg_end = pos
+		while seg_end < cookie_len and cookie_hdr[seg_end] ~= 59 do seg_end += 1 end
+		local a = pos
+		local b = seg_end
+		while a < b and (cookie_hdr[a] == 32 or cookie_hdr[a] == 9) do a += 1 end
+		while b > a and (cookie_hdr[b - 1] == 32 or cookie_hdr[b - 1] == 9) do b -= 1 end
+		local eq = a
+		while eq < b and cookie_hdr[eq] ~= 61 do eq += 1 end
+		if eq < b then
+			local klen = eq - a
+			local vlen = b - (eq + 1)
+			if klen == name_len and vlen == 64 and mem.eq(&cookie_hdr[a], cookie_name, name_len) then
+				if _match_token(store, &cookie_hdr[eq + 1], now_ms, out_index) then
+					return true
+				end
+			end
+		end
+		pos = seg_end
+		if pos < cookie_len and cookie_hdr[pos] == 59 then pos += 1 end
+	end
+	return false
+end
+
+export function csrf_ok(store: *const AuthStore, index: usize, hdr: *const u8, len: usize): bool
+	if store == nil or index >= MAX_SESSIONS or hdr == nil or len ~= 64 then
+		return false
+	end
+	if not store.slots[index].active then
+		return false
+	end
+	return mem.ct_eq(&store.slots[index].csrf_hex[0], hdr, 64)
+end
+
+export function destroy(store: *AuthStore, index: usize)
+	if store == nil or index >= MAX_SESSIONS then return end
+	mem.secure_zero(&store.slots[index] as *u8, sizeof(Session))
+end
+
+export function check_lockout(store: *AuthStore, now_ms: u64): u64
+	if store == nil or store.lockout_until_ms == 0 then return 0 end
+	if now_ms < store.lockout_until_ms then
+		local rem = store.lockout_until_ms - now_ms
+		return (rem + 999) / 1000
+	end
+	store.fail_count = 0
+	store.lockout_until_ms = 0
+	return 0
+end
+
+export function record_failure(store: *AuthStore, now_ms: u64)
+	if store == nil then return end
+	store.fail_count += 1
+	if store.fail_count >= LOCKOUT_THRESHOLD then
+		store.lockout_until_ms = now_ms + LOCKOUT_MS
+	end
+end
+
+export function record_success(store: *AuthStore)
+	if store == nil then return end
+	store.fail_count = 0
+	store.lockout_until_ms = 0
+end
+
+export function parse_login(data: *const u8, n: usize, user_out: *u8, user_cap: usize, user_len_out: *usize, pass_out: *u8, pass_cap: usize, pass_len_out: *usize): bool
+	if data == nil or n == 0 or user_out == nil or pass_out == nil or user_len_out == nil or pass_len_out == nil then
+		return false
+	end
+	local tokens: [MAX_LOGIN_TOKENS]json.JsonToken
+	local doc: json.JsonDoc
+	if not json.parse(data, n, &tokens[0], MAX_LOGIN_TOKENS as u32, &doc) then
+		return false
+	end
+	if doc.count == 0 or tokens[0].kind ~= json.JSON_OBJECT then
+		return false
+	end
+
+	local tmp_user: [64]u8
+	local tmp_pass: [4096]u8
+	defer mem.secure_zero(&tmp_user[0], 64)
+	defer mem.secure_zero(&tmp_pass[0], 4096)
+
+	local ulen: usize = 0
+	local plen: usize = 0
+	local seen: u8 = 0
+	local kidx = json.first_child(&doc, 0)
+	while kidx >= 0 do
+		local ku = kidx as u32
+		local vidx = ku + 1
+		if vidx >= doc.count or tokens[vidx].kind ~= json.JSON_STRING then
+			return false
+		end
+		if json.token_equals(&doc, ku, "username") then
+			if (seen & 1) ~= 0 then return false end
+			local slen = json.unescape(&doc, vidx, &tmp_user[0], 64)
+			if slen < 1 or slen > 64 or (slen as usize) > user_cap then return false end
+			ulen = slen as usize
+			seen |= 1
+		elseif json.token_equals(&doc, ku, "password") then
+			if (seen & 2) ~= 0 then return false end
+			local slen = json.unescape(&doc, vidx, &tmp_pass[0], 4096)
+			if slen < 1 or slen > 4096 or (slen as usize) > pass_cap then return false end
+			plen = slen as usize
+			seen |= 2
+		else
+			return false
+		end
+		kidx = json.next(&doc, ku)
+	end
+	if seen ~= 3 then return false end
+	mem.copy(user_out, &tmp_user[0], ulen)
+	mem.copy(pass_out, &tmp_pass[0], plen)
+	user_len_out.* = ulen
+	pass_len_out.* = plen
+	return true
+end
+
+end

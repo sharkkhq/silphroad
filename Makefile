@@ -32,10 +32,11 @@ build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.a
 build/control.asm: src/node/control.hydro src/node/lifecycle.asm build/cli.asm
 build/node.asm: src/node/main.hydro build/control.asm src/node/lifecycle.asm build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm
 
+build/auth.asm: src/dashboard/auth.hydro
 build/request.asm: src/dashboard/request.hydro
-build/api.asm: src/dashboard/api.hydro build/request.asm build/store.asm
-build/dashboard.asm: src/dashboard/main.hydro src/dashboard/assets.asm build/api.asm build/cli.asm
-build/dashboard: src/dashboard/main.asm build/dashboard.asm build/silphroad dashboard/index.html dashboard/app.js dashboard/style.css dashboard/install.sh $(wildcard dashboard/fonts/*)
+build/api.asm: src/dashboard/api.hydro build/request.asm build/store.asm build/cli.asm
+build/dashboard.asm: src/dashboard/main.hydro src/dashboard/assets.asm build/auth.asm build/api.asm build/cli.asm
+build/dashboard: src/dashboard/main.asm build/dashboard.asm build/auth.asm build/silphroad dashboard/index.html dashboard/app.js dashboard/style.css dashboard/install.sh $(wildcard dashboard/fonts/*)
 
 build/transport_tests.asm: tests/transport.hydro build/transport.asm
 build/peer_tests.asm: tests/peer.hydro build/peer.asm

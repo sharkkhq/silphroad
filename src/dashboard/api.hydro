@@ -11,6 +11,7 @@ import "std/os/time.asm" as clock
 import "state.asm" as state
 import "store.asm" as store
 import "map.asm" as maps
+import "cli.asm" as cli
 import "request.asm" as request
 
 enum Op: u8
@@ -22,6 +23,8 @@ enum Op: u8
 	REVOKE = 5
 	ENROLL = 6
 	MAP = 7
+	REMOVE = 8
+	POLICY = 9
 end
 
 export struct Config
@@ -44,6 +47,8 @@ function _parse_op(op: *const u8): Op
 	if strings.eq(op, "revoke") then return Op.REVOKE end
 	if strings.eq(op, "enroll") then return Op.ENROLL end
 	if strings.eq(op, "map") then return Op.MAP end
+	if strings.eq(op, "remove") then return Op.REMOVE end
+	if strings.eq(op, "policy") then return Op.POLICY end
 	return Op.UNKNOWN
 end
 
@@ -90,14 +95,28 @@ function _write_empty(dst: *u8, cap: usize): isize
 end
 
 function _write_snapshot(cfg: *const Config, s: *const state.State, dst: *u8, cap: usize): isize
+	local now = clock.clock_realtime_ns() / 1000000000
+	local p: cli.Presence
+	mem.zero(&p as *u8, sizeof(cli.Presence))
+	local presence_ok = osfs.read_file_buf(".presence", &p as *u8, sizeof(cli.Presence)) == (sizeof(cli.Presence) as isize) and now < p.until_sec and p.until_sec <= now + 12
+	local hub_online = presence_ok
+	local presence_fresh = presence_ok and p.version == s.version
+
 	local w: json.JsonWriter
 	json.writer_init(&w, dst, cap)
 	if not json.writer_object_begin(&w) then return -500 end
 	if not _write_u64_str_field(&w, "id", s.road_id) then return -500 end
 	if not _write_u64_str_field(&w, "version", s.version) then return -500 end
+	if not json.writer_key(&w, "now", 3) or not json.writer_u64(&w, now) then return -500 end
 	if not _write_cstr_field(&w, "hub", cfg.hub) then return -500 end
 	if not _write_cstr_field(&w, "hub_key", cfg.hub_key) then return -500 end
-	if s.connect_all and not _write_cstr_field(&w, "policy", "all") then return -500 end
+	if not json.writer_key(&w, "hub_online", 10) or not json.writer_bool(&w, hub_online) then return -500 end
+	if not json.writer_key(&w, "presence_fresh", 14) or not json.writer_bool(&w, presence_fresh) then return -500 end
+	if s.connect_all then
+		if not _write_cstr_field(&w, "policy", "all") then return -500 end
+	else
+		if not _write_cstr_field(&w, "policy", "manual") then return -500 end
+	end
 
 	if not json.writer_key(&w, "members", 7) or not json.writer_array_begin(&w) then return -500 end
 	local i: usize = 0
@@ -107,9 +126,14 @@ function _write_snapshot(cfg: *const Config, s: *const state.State, dst: *u8, ca
 			if not json.writer_object_begin(&w) then return -500 end
 			if not json.writer_key(&w, "slot", 4) or not json.writer_u64(&w, i as u64) then return -500 end
 			if not json.writer_key(&w, "approved", 8) or not json.writer_bool(&w, member.approved) then return -500 end
+			local connected = presence_fresh and member.approved and p.peers[i] ~= 0
+			if not json.writer_key(&w, "connected", 9) or not json.writer_bool(&w, connected) then return -500 end
 
 			local name = &s.registrations[i].name[0]
 			if name[0] ~= 0 and not _write_cstr_field(&w, "name", name) then return -500 end
+			if not member.approved and s.registrations[i].expires ~= 0 then
+				if not json.writer_key(&w, "expires", 7) or not json.writer_u64(&w, s.registrations[i].expires) then return -500 end
+			end
 			local pub_b64: [44]u8
 			local plen, pok = codec.base64_encode(&member.public_key[0], 32, &pub_b64[0], 44)
 			if not pok or plen ~= 44 then return -500 end
@@ -251,6 +275,13 @@ export function run(cfg: *Config, op: *const u8, fields: *request.Fields, dst: *
 		rc = state.revoke(&s, fields.slot, fields.peer)
 	elseif kind == Op.ENROLL then
 		rc = state.enroll(&s, fields.slot, &fields.token[0], &fields.key[0], &fields.endpoint)
+	elseif kind == Op.REMOVE then
+		if not s.slots[fields.slot].enrolled or not mem.eq(&fields.key[0], &s.slots[fields.slot].public_key[0], 32) then
+			return -409
+		end
+		rc = state.remove(&s, fields.slot)
+	elseif kind == Op.POLICY then
+		rc = state.policy(&s, fields.connect_all)
 	end
 
 	if rc ~= state.OK then return -409 end

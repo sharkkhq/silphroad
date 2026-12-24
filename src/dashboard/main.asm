@@ -22,6 +22,7 @@ import "map.asm" as maps
 import "store.asm" as store
 import "cli.asm" as cli
 import "assets.asm" as assets
+import "auth.asm" as auth
 import "request.asm" as request
 import "api.asm" as api
 import "dashboard.asm" as dashboard
@@ -56,6 +57,8 @@ emit store.text
 emit store.rodata
 emit cli.text
 emit cli.rodata
+emit auth.text
+emit auth.rodata
 emit request.text
 emit request.rodata
 emit api.text
