@@ -27,9 +27,9 @@ done
 if [ ! -e /usr/local/bin ]; then mkdir -m 755 /usr/local/bin || die 'cannot create /usr/local/bin'; fi
 [ -d /usr/local/bin ] && [ ! -L /usr/local/bin ] || die 'invalid /usr/local/bin'
 [ -d /etc/systemd/system ] || die 'missing /etc/systemd/system'
-tmp_bin= tmp_socket= tmp_service=
+tmp_bin= tmp_socket= tmp_service= tmp_ssh_config=
 cleanup() {
-    for file in "$tmp_bin" "$tmp_socket" "$tmp_service"; do
+    for file in "$tmp_bin" "$tmp_socket" "$tmp_service" "$tmp_ssh_config"; do
         if [ -n "$file" ]; then rm -f "$file"; fi
     done
 }
@@ -79,6 +79,20 @@ mv -f "$tmp_socket" "$socket_unit" || die 'cannot install control socket unit'
 tmp_socket=
 mv -f "$tmp_service" "$service_unit" || die 'cannot install control service unit'
 tmp_service=
+# Optional host-wide SSH client defaults: skip when ssh_config.d is absent or unwritable.
+ssh_config_dir=/etc/ssh/ssh_config.d
+ssh_config=$ssh_config_dir/50-silphroad.conf
+if [ -d "$ssh_config_dir" ] && [ ! -L "$ssh_config_dir" ] && [ -w "$ssh_config_dir" ] && [ ! -L "$ssh_config" ]; then
+    tmp_ssh_config=$(mktemp "$ssh_config.XXXXXXXX") || die 'cannot create SSH client configuration'
+    cat > "$tmp_ssh_config" <<'SSHCONF'
+# Managed by Silph Road
+Host *.road
+    GlobalKnownHostsFile /run/silphroad-client/known_hosts /etc/ssh/ssh_known_hosts
+SSHCONF
+    chmod 644 "$tmp_ssh_config" || die 'cannot write SSH client configuration'
+    mv -f "$tmp_ssh_config" "$ssh_config" || die 'cannot install SSH client configuration'
+    tmp_ssh_config=
+fi
 systemctl daemon-reload || die 'cannot reload systemd'
 systemctl enable --now "$socket" || die 'cannot enable control socket'
 echo "Silph Road control installed for uid $uid."

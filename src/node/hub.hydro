@@ -14,6 +14,7 @@ import "store.asm" as store
 import "peer.asm" as peer
 import "transport.asm" as transport
 import "join.asm" as join
+import "directory.asm" as directory
 
 const PREFIX_TAG: u8 = 250
 const PREFIX_SIZE: usize = 2
@@ -37,6 +38,11 @@ const DRAIN_BUDGET: usize = 64
 const assert(RELAY_MAX == 1248)
 const assert(RELAY_MAX <= transport.MAX_PAYLOAD)
 
+struct Budget
+	reset: u64
+	count: usize
+end
+
 struct Client
 	link: peer.Peer
 	endpoint: udp.UdpAddr
@@ -46,6 +52,11 @@ struct Client
 	seen: u64
 	next_roster: u64
 	has_pending: bool
+	has_host_key: bool
+	has_user_key: bool
+	host_key: [32]u8
+	user_key: [32]u8
+	dir_budget: Budget
 end
 
 struct JoinSession
@@ -58,11 +69,6 @@ struct JoinSession
 	status: u8
 end
 
-struct Budget
-	reset: u64
-	count: usize
-end
-
 struct Hub
 	public_key: [32]u8
 	global: Budget
@@ -73,6 +79,7 @@ struct Hub
 	checked: u64
 	state: state.State
 	scratch: state.State
+	dir_scratch: directory.Directory
 	clients: [state.SLOTS]Client
 	join: [JOIN_SLOTS]JoinSession
 	rx: [RX_MAX + 1]u8
@@ -117,6 +124,13 @@ end
 
 function _reset_client(c: *Client)
 	mem.secure_zero(c as *u8, sizeof(Client))
+end
+
+function _clear_ssh_keys(c: *Client)
+	c.has_host_key = false
+	c.has_user_key = false
+	mem.zero(&c.host_key[0], 32)
+	mem.zero(&c.user_key[0], 32)
 end
 
 function _is_connected(c: *const Client, now: u64): bool
@@ -172,6 +186,7 @@ function _tick_all(hub: *Hub, now: u64)
 			if c.link.expires == 0 and c.connected then
 				c.connected = false
 				mem.zero(&c.endpoint as *u8, sizeof(udp.UdpAddr))
+				_clear_ssh_keys(c)
 			end
 			if c.link.pending_until == 0 and c.has_pending then
 				c.has_pending = false
@@ -195,6 +210,7 @@ function _unbind_endpoint(hub: *Hub, ep: *const udp.UdpAddr, keep: usize)
 				mem.zero(&c.endpoint as *u8, sizeof(udp.UdpAddr))
 				mem.secure_zero(&c.link.current as *u8, sizeof(transport.Session))
 				c.link.expires = 0
+				_clear_ssh_keys(c)
 			end
 		end
 		i += 1
@@ -459,6 +475,53 @@ function _handle_map_request(hub: *Hub, now: u64, source: usize)
 	end
 end
 
+function _handle_ssh_pub(hub: *Hub, source: usize, plain_len: usize)
+	local c = &hub.clients[source]
+	directory.decode_ssh_pub(&hub.plain[0], plain_len, &c.has_host_key, &c.host_key[0], &c.has_user_key, &c.user_key[0])
+end
+
+function _build_dir_for(hub: *Hub, now: u64, source: usize)
+	directory.clear(&hub.dir_scratch)
+	local i: usize = 0
+	while i < state.SLOTS do
+		local allowed = i == source or (hub.state.slots[i].enrolled and hub.state.slots[i].approved and state._is_granted(&hub.state, source, i))
+		if allowed then
+			local e = &hub.dir_scratch.entries[i]
+			local name = &hub.state.registrations[i].name[0]
+			local nlen = strings.len(name)
+			if nlen > 0 and nlen <= 63 and state.valid_name(name, nlen) then
+				mem.copy(&e.name[0], name, nlen)
+				e.name_len = nlen as u8
+			end
+			if _is_connected(&hub.clients[i], now) then
+				if hub.clients[i].has_host_key then
+					e.has_host_key = true
+					mem.copy(&e.host_key[0], &hub.clients[i].host_key[0], 32)
+				end
+				if hub.clients[i].has_user_key and (i == source or state._is_granted(&hub.state, i, source)) then
+					e.has_user_key = true
+					mem.copy(&e.user_key[0], &hub.clients[i].user_key[0], 32)
+				end
+			end
+		end
+		i += 1
+	end
+end
+
+function _send_dir_page(hub: *Hub, now: u64, source: usize, start_slot: usize, nonce: *const u8)
+	if start_slot >= state.SLOTS then return end
+	_build_dir_for(hub, now, source)
+	local page: [transport.MAX_PAYLOAD]u8
+	local next_slot: u8 = 0
+	local n = directory.encode_dir_page(&page[0], transport.MAX_PAYLOAD, start_slot, nonce, &hub.dir_scratch, &next_slot)
+	if n == 0 then return end
+	local c = &hub.clients[source]
+	local sealed = transport.seal(&c.link.current, &page[0], n, &hub.tx[0], transport.MTU)
+	if _send_raw(hub, &c.endpoint, &hub.tx[0], sealed) then
+		c.link.keepalive = now + KEEPALIVE_MS
+	end
+end
+
 // One challenge covers the bitmap and individual map replies. Each map still
 // has its own slot-bound request prefix and goes through normal authorization.
 function _roster(hub: *Hub, now: u64, source: usize)
@@ -468,6 +531,8 @@ function _roster(hub: *Hub, now: u64, source: usize)
 	local reply: [48]u8
 	mem.copy(&reply[0], &hub.plain[0], 16)
 	mem.zero(&reply[16], 32)
+	local nonce: [14]u8
+	mem.copy(&nonce[0], &reply[2], 14)
 	hub.plain[0] = MSG_MAP
 	local i: usize = 0
 	while i < state.SLOTS do
@@ -480,6 +545,7 @@ function _roster(hub: *Hub, now: u64, source: usize)
 	end
 	local n = transport.seal(&c.link.current, &reply[0], 48, &hub.tx[0], transport.MTU)
 	_send_raw(hub, &c.endpoint, &hub.tx[0], n)
+	_send_dir_page(hub, now, source, 0, &nonce[0])
 end
 
 function _handle_relay(hub: *Hub, now: u64, source: usize, plain_len: usize)
@@ -520,6 +586,12 @@ function _handle_control(hub: *Hub, now: u64, source: usize, plain_len: usize)
 		_roster(hub, now, source)
 	elseif hub.plain[0] == MSG_RELAY then
 		_handle_relay(hub, now, source, plain_len)
+	elseif hub.plain[0] == directory.MSG_DIR and plain_len == 16 then
+		if _allow(&hub.clients[source].dir_budget, now, 1000, 32) then
+			_send_dir_page(hub, now, source, hub.plain[1] as usize, &hub.plain[2])
+		end
+	elseif hub.plain[0] == directory.MSG_SSH_PUB and plain_len == directory.SSH_PUB_SIZE then
+		_handle_ssh_pub(hub, source, plain_len)
 	end
 end
 
@@ -556,6 +628,7 @@ function _handle_transport(hub: *Hub, now: u64, slot: usize, wire_len: usize, or
 	c.seen = now
 	if pending then
 		_unbind_endpoint(hub, origin, slot)
+		_clear_ssh_keys(c)
 		mem.copy(&c.endpoint as *u8, origin as *const u8, sizeof(udp.UdpAddr))
 		c.connected = true
 		c.has_pending = false

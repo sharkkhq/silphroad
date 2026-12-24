@@ -10,6 +10,7 @@ import "std/os/net.asm" as net
 import "std/os/poll.asm" as poll
 import "std/os/tun.asm" as tun
 import "std/net/udp.asm" as udp
+import "std/net/dns.asm" as net_dns
 import "std/enc/codec.asm" as codec
 import "std/crypto/random.asm" as random
 import "std/crypto/blake2s.asm" as blake2s
@@ -27,6 +28,9 @@ import "store.asm" as store
 import "cli.asm" as cli
 import "admin.asm" as admin
 import "join.asm" as join
+import "directory.asm" as directory
+import "dns.asm" as road_dns
+import "ssh.asm" as ssh
 import "hub.asm" as hub
 import "mesh.asm" as mesh
 import "rtnetlink.asm" as rtnetlink
@@ -51,6 +55,7 @@ emit net.text
 emit poll.text
 emit tun.text
 emit udp.text
+emit net_dns.text
 emit codec.text
 emit codec.rodata
 emit random.text
@@ -73,6 +78,12 @@ emit admin.text
 emit admin.rodata
 emit join.text
 emit join.rodata
+emit directory.text
+emit directory.rodata
+emit road_dns.text
+emit road_dns.rodata
+emit ssh.text
+emit ssh.rodata
 emit hub.text
 emit hub.rodata
 emit mesh.text

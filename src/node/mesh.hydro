@@ -3,6 +3,8 @@ module_version 0, 1, 0
 import "std/mem.asm" as mem
 import "std/str.asm" as strings
 import "std/fmt.asm" as fmt
+import "std/os/fs.asm" as osfs
+import "std/os/linux_proc.asm" as proc
 import "std/os/poll.asm" as poll
 import "std/os/time.asm" as clock
 import "std/os/tun.asm" as tun
@@ -14,6 +16,8 @@ import "state.asm" as state
 import "map.asm" as maps
 import "peer.asm" as peer
 import "transport.asm" as transport
+import "directory.asm" as directory
+import "dns.asm" as road_dns
 
 // Reserve an outer transport header, tag and one padded relay header.
 export const MTU: usize = transport.MAX_PAYLOAD - 48
@@ -53,6 +57,28 @@ export struct Mesh
 	outer: [transport.MTU + 2]u8
 	inner: [transport.MTU + 4]u8
 	plain: [transport.MAX_PAYLOAD]u8
+	iface_name: [16]u8
+	envp: **const u8
+	dns_sock: udp.UdpSocket
+	dns_active: bool
+	dns_port: u16
+	use_hosts: bool
+	names_nonce: [14]u8
+	dir_expect: usize
+	dir_syncing: bool
+	dir_synced: bool
+	dir: directory.Directory
+	dir_stage: directory.Directory
+	local_has_host: bool
+	local_has_user: bool
+	local_host_key: [32]u8
+	local_user_key: [32]u8
+	ssh_pub_dirty: bool
+	ssh_info_written: bool
+	last_ctrl_idx: u32
+	next_ssh_check: u64
+	dns_rx: [512]u8
+	dns_tx: [512]u8
 end
 
 region text
@@ -169,6 +195,152 @@ function update(m: *Mesh, slot: usize, size: usize, now: u64)
 	r.deadline = now + 30000
 end
 
+function _write_atomic(path: *const u8, tmp: *const u8, data: *const u8, len: usize)
+	if osfs.write_file_all(tmp, data, len) == 0 then
+		if osfs.rename(tmp, path) ~= 0 then
+			osfs.unlink(tmp)
+		end
+	end
+end
+
+function _run_cmd(path: *const u8, argv: **const u8, envp: **const u8): bool
+	local dummy_env: [1]*const u8
+	dummy_env[0] = nil
+	local env = envp
+	if env == nil then env = &dummy_env[0] end
+	local out: [1]u8
+	local wstatus: i32 = -1
+	local n = proc.spawn_capture(path, argv, env, &out[0], 0, &wstatus)
+	return n >= 0 and wstatus == 0
+end
+
+function _configure_os_dns(m: *Mesh)
+	m.use_hosts = true
+	if m.dns_active and m.iface_name[0] ~= 0 then
+		local rctl: *const u8 = nil
+		if osfs.exists("/usr/bin/resolvectl") ~= 0 then
+			rctl = "/usr/bin/resolvectl"
+		elseif osfs.exists("/bin/resolvectl") ~= 0 then
+			rctl = "/bin/resolvectl"
+		end
+		if rctl ~= nil then
+			local server: *const u8 = "127.53.10.10"
+			if m.dns_port ~= 53 then server = "127.53.10.10:5354" end
+			local a1: [5]*const u8
+			a1[0] = rctl
+			a1[1] = "dns"
+			a1[2] = &m.iface_name[0]
+			a1[3] = server
+			a1[4] = nil
+			local a2: [6]*const u8
+			a2[0] = rctl
+			a2[1] = "domain"
+			a2[2] = &m.iface_name[0]
+			a2[3] = "road"
+			a2[4] = "~0.10.10.in-addr.arpa"
+			a2[5] = nil
+			local a3: [5]*const u8
+			a3[0] = rctl
+			a3[1] = "default-route"
+			a3[2] = &m.iface_name[0]
+			a3[3] = "false"
+			a3[4] = nil
+			if _run_cmd(rctl, &a1[0], m.envp) and _run_cmd(rctl, &a2[0], m.envp) and _run_cmd(rctl, &a3[0], m.envp) then
+				m.use_hosts = false
+			end
+		end
+	end
+	local info: [64]u8
+	local pos: usize = 0
+	if m.dns_active then
+		mem.copy(&info[0], "127.53.10.10 ", 13)
+		pos = 13
+		local n, ok = fmt.u64_dec(&info[pos], 10, m.dns_port as u64)
+		if ok then pos += n end
+		if not m.use_hosts then
+			mem.copy(&info[pos], " resolved\n", 10)
+			pos += 10
+		else
+			mem.copy(&info[pos], " hosts\n", 7)
+			pos += 7
+		end
+	else
+		mem.copy(&info[0], "none 0 hosts\n", 13)
+		pos = 13
+	end
+	_write_atomic("dns.info", "dns.info.new", &info[0], pos)
+end
+
+function _close_dns(m: *Mesh)
+	if m.dns_active then
+		udp.close(&m.dns_sock)
+		m.dns_active = false
+	end
+end
+
+function _handle_dns(m: *Mesh)
+	local origin: udp.UdpAddr
+	local count: usize = 0
+	while count < 32 do
+		local n = udp.recv_from(&m.dns_sock, &m.dns_rx[0], 512, &origin)
+		if n <= 0 then break end
+		local r = road_dns.handle_query(&m.dir, &m.dns_rx[0], n as usize, &m.dns_tx[0], 512)
+		if r > 0 then
+			udp.send_to(&m.dns_sock, &origin, &m.dns_tx[0], r as usize)
+		end
+		count += 1
+	end
+end
+
+function _read_pub_key(path: *const u8, out_key: *u8): bool
+	local buf: [512]u8
+	local n = osfs.read_file_buf(path, &buf[0], 512)
+	if n <= 0 then return false end
+	return directory.parse_ed25519_pub(&buf[0], n as usize, out_key)
+end
+
+function _sync_local_ssh_keys(m: *Mesh, now: u64)
+	if m.control.current.local_index ~= 0 and m.control.current.local_index ~= m.last_ctrl_idx then
+		m.last_ctrl_idx = m.control.current.local_index
+		m.ssh_pub_dirty = true
+	end
+	if now >= m.next_ssh_check then
+		m.next_ssh_check = now + 2000
+		local h_key: [32]u8
+		local u_key: [32]u8
+		mem.zero(&h_key[0], 32)
+		mem.zero(&u_key[0], 32)
+		local h_ok = _read_pub_key("/etc/ssh/ssh_host_ed25519_key.pub", &h_key[0])
+		local u_ok = _read_pub_key("/var/lib/silphroad/ssh_user.pub", &u_key[0])
+		local changed = h_ok ~= m.local_has_host or u_ok ~= m.local_has_user or
+			(h_ok and not mem.eq(&h_key[0], &m.local_host_key[0], 32)) or
+			(u_ok and not mem.eq(&u_key[0], &m.local_user_key[0], 32))
+		if changed or not m.ssh_info_written then
+			m.local_has_host = h_ok
+			m.local_has_user = u_ok
+			if h_ok then mem.copy(&m.local_host_key[0], &h_key[0], 32) else mem.zero(&m.local_host_key[0], 32) end
+			if u_ok then mem.copy(&m.local_user_key[0], &u_key[0], 32) else mem.zero(&m.local_user_key[0], 32) end
+			local info: [4]u8
+			info[0] = 48
+			if m.local_has_host then info[0] = 49 end
+			info[1] = 32
+			info[2] = 48
+			if m.local_has_user then info[2] = 49 end
+			info[3] = 10
+			_write_atomic("ssh.info", "ssh.info.new", &info[0], 4)
+			m.ssh_info_written = true
+			if changed then m.ssh_pub_dirty = true end
+		end
+	end
+	if m.ssh_pub_dirty and now < m.control.expires then
+		local msg: [directory.SSH_PUB_SIZE]u8
+		local n = directory.encode_ssh_pub(&msg[0], m.local_has_host, &m.local_host_key[0], m.local_has_user, &m.local_user_key[0])
+		if n == directory.SSH_PUB_SIZE and control(m, &msg[0], directory.SSH_PUB_SIZE) then
+			m.ssh_pub_dirty = false
+		end
+	end
+end
+
 function tick(m: *Mesh, now: u64): bool
 	// A NAT rebind needs a fresh confirmation before the 30-second leases lapse.
 	if m.map_timeout ~= 0 and now >= m.map_timeout then
@@ -176,12 +348,17 @@ function tick(m: *Mesh, now: u64): bool
 		m.map_timeout = 0
 	end
 	if not send_hub(m, peer.tick(&m.control, now, &m.outer[2])) then return false end
+	if m.service then _sync_local_ssh_keys(m, now) end
 	local refresh = now >= m.next_map and now < m.control.expires
 	if refresh then
 		m.next_map = now + 5000
 		if m.service then
 			m.roster[0] = 3
 			if random.fill_bytes(&m.roster[2], 14) ~= 0 or not control(m, &m.roster[0], 16) then return false end
+			mem.copy(&m.names_nonce[0], &m.roster[2], 14)
+			m.dir_expect = 0
+			m.dir_syncing = true
+			directory.clear(&m.dir_stage)
 		end
 	end
 	local i: usize = 0
@@ -261,6 +438,7 @@ function incoming(m: *Mesh, now: u64, buf: *u8): bool
 		if reply > 0 then
 			m.next_map = 0
 			m.map_timeout = now + 11000
+			if m.service then m.ssh_pub_dirty = true end
 		end
 		return send_hub(m, reply)
 	end
@@ -280,6 +458,29 @@ function incoming(m: *Mesh, now: u64, buf: *u8): bool
 				if m.routes[i].expires ~= 0 then withdraw(&m.routes[i]) end
 			end
 			i += 1
+		end
+	end
+	if m.service and m.plain[0] == directory.MSG_DIR and m.dir_syncing then
+		local next_slot: u8 = 0
+		if directory.decode_dir_page(&m.plain[0], len as usize, &m.names_nonce[0], m.dir_expect, &m.dir_stage, &next_slot) then
+			if next_slot == directory.DIR_COMPLETE then
+				m.dir_syncing = false
+				if not m.dir_synced or not directory.equal(&m.dir, &m.dir_stage) then
+					mem.copy(&m.dir as *u8, &m.dir_stage as *const u8, sizeof(directory.Directory))
+					m.dir_synced = true
+					directory.write_peers(&m.dir, "peers")
+					directory.write_known_hosts(&m.dir, m.slot, "known_hosts")
+					directory.write_authorized_keys(&m.dir, m.slot, "authorized_keys")
+					if m.use_hosts then directory.update_hosts_file(&m.dir, "/etc/hosts") end
+				end
+			elseif (next_slot as usize) < state.SLOTS then
+				m.dir_expect = next_slot as usize
+				local req: [16]u8
+				req[0] = directory.MSG_DIR
+				req[1] = next_slot
+				mem.copy(&req[2], &m.names_nonce[0], 14)
+				control(m, &req[0], 16)
+			end
 		end
 	end
 	if m.plain[0] == 1 then update(m, slot, len as usize, now) end
@@ -308,12 +509,39 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	if poll.open(&loop) < 0 then return cli.fail("cannot open poller\n") end
 	defer poll.close(&loop)
 	if poll.add(&loop, socket.fd as i64, poll.POLL_READ, 1) < 0 or poll.add(&loop, device.handle, poll.POLL_READ, 2) < 0 then return cli.fail("cannot watch UDP/TUN\n") end
+	defer _close_dns(m)
+	if m.service then
+		if m.iface_name[0] == 0 then
+			tun.name(device, &m.iface_name[0], 16)
+		end
+		directory.write_peers(&m.dir, "peers")
+		directory.write_known_hosts(&m.dir, m.slot, "known_hosts")
+		directory.write_authorized_keys(&m.dir, m.slot, "authorized_keys")
+		local dns_bind: udp.UdpAddr
+		local dns_port: u16 = 53
+		udp.addr_ipv4(127, 53, 10, 10, 53, &dns_bind)
+		local dns_ok = udp.bind_addr(&m.dns_sock, &dns_bind) == 0
+		if not dns_ok then
+			dns_port = 5354
+			udp.addr_ipv4(127, 53, 10, 10, 5354, &dns_bind)
+			dns_ok = udp.bind_addr(&m.dns_sock, &dns_bind) == 0
+		end
+		if dns_ok then
+			if udp.set_nonblock(&m.dns_sock, true) == 0 and poll.add(&loop, m.dns_sock.fd as i64, poll.POLL_READ, 3) == 0 then
+				m.dns_active = true
+				m.dns_port = dns_port
+			else
+				udp.close(&m.dns_sock)
+			end
+		end
+		_configure_os_dns(m)
+	end
 	local buf: [65535]u8
-	local events: [2]poll.PollEvent
+	local events: [4]poll.PollEvent
 	local next_tick: u64 = 0
 	local next_report: u64 = 0
 	while true do
-		local count = poll.wait(&loop, &events[0], 2, 100)
+		local count = poll.wait(&loop, &events[0], 4, 100)
 		if count == -4 then continue end
 		if count < 0 then return cli.fail("mesh poll failed\n") end
 		local now = clock.clock_monotonic_ns() / 1000000
@@ -345,6 +573,8 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 		while i < (count as usize) do
 			if events[i].user_data == 1 then
 				if not incoming(m, now, &buf[0]) then return cli.fail("mesh receive failed\n") end
+			elseif events[i].user_data == 3 then
+				_handle_dns(m)
 			elseif not outgoing(m, now, &buf[0]) then return cli.fail("mesh send failed\n") end
 			i += 1
 		end

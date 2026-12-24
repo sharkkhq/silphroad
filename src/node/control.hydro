@@ -8,6 +8,9 @@ import "std/os/linux_proc.asm" as proc
 import "lifecycle.asm" as lifecycle
 import "cli.asm" as cli
 
+// Length of the base64 form of a 51-byte OpenSSH Ed25519 public key blob.
+export const SSH_KEY_B64: usize = 68
+
 region text
 
 function peer_is(fd: i64, uid: u64): bool
@@ -16,17 +19,38 @@ function peer_is(fd: i64, uid: u64): bool
 	return lifecycle.credentials(fd, &cred[0], &size) == 0 and size == 12 and (cred[1] as u64) == uid
 end
 
+function _is_b64(c: u8): bool
+	if c >= 65 and c <= 90 then return true end
+	if c >= 97 and c <= 122 then return true end
+	if c >= 48 and c <= 57 then return true end
+	return c == 43 or c == 47
+end
+
+// A user SSH key travels as exactly 68 standard base64 characters.
+export function valid_ssh_key(target: *const u8): bool
+	if target == nil then return false end
+	if strings.len(target) ~= SSH_KEY_B64 then return false end
+	local i: usize = 0
+	while i < SSH_KEY_B64 do
+		if not _is_b64(target[i]) then return false end
+		i += 1
+	end
+	return true
+end
+
 export function allowed(action: *const u8, target: *const u8): bool
 	if strings.eq(action, "up") then return true end
+	if strings.eq(action, "ssh-key") then return valid_ssh_key(target) end
+	if strings.eq(action, "ssh-enable") or strings.eq(action, "ssh-disable") then return target == nil end
 	return target == nil and (strings.eq(action, "down") or strings.eq(action, "status") or strings.eq(action, "logout"))
 end
 
-function run(action: *const u8, target: *const u8, remote: bool, envp: **const u8): i64
+function run(action: *const u8, target: *const u8, remote: bool, operator: *const u8, envp: **const u8): i64
 	local path: [4096]u8
 	local n = osfs.readlinkat(-100, "/proc/self/exe", &path[0], 4096)
 	if n <= 0 or n >= 4096 then return cli.fail("cannot resolve client executable\n") end
 	path[n as usize] = 0
-	local args: [9]*const u8
+	local args: [10]*const u8
 	args[0] = "/bin/sh"
 	args[1] = "-c"
 	args[2] = lifecycle.script()
@@ -35,6 +59,7 @@ function run(action: *const u8, target: *const u8, remote: bool, envp: **const u
 	args[5] = action
 	args[6] = target
 	args[7] = nil
+	args[8] = nil
 	if strings.eq(action, "install") then
 		args[2] = lifecycle.installer()
 		args[5] = target
@@ -42,8 +67,9 @@ function run(action: *const u8, target: *const u8, remote: bool, envp: **const u
 	elseif remote then
 		if target == nil then args[6] = "" end
 		args[7] = "control"
+		args[8] = operator
 	end
-	args[8] = nil
+	args[9] = nil
 	proc.execve(args[0], &args[0], envp)
 	return cli.fail("cannot start /bin/sh\n")
 end
@@ -60,7 +86,7 @@ function serve(operator: *const u8, envp: **const u8): i64
 		if line[i] == 10 then
 			line[i] = 0
 			if not allowed(&line[0], target) then break end
-			return run(&line[0], target, true, envp)
+			return run(&line[0], target, true, operator, envp)
 		end
 		if line[i] == 32 and target == nil and i < 271 then
 			line[i] = 0
@@ -85,6 +111,8 @@ function confirm(fd: i64): bool
 end
 
 function request(action: *const u8, target: *const u8): i64
+	// Validate operator-supplied keys before they reach the root service.
+	if strings.eq(action, "ssh-key") and not valid_ssh_key(target) then return cli.fail("invalid SSH public key\n") end
 	local buf: [4096]u8
 	local n = strings.len(action)
 	mem.copy(&buf[0], action, n)
@@ -137,7 +165,12 @@ export function dispatch(action: *const u8, target: *const u8, envp: **const u8)
 		return request(action, target)
 	end
 	if strings.eq(action, "control") then return serve(target, envp) end
-	return run(action, target, false, envp)
+	if strings.eq(action, "ssh-key") and not valid_ssh_key(target) then return cli.fail("invalid SSH public key\n") end
+	if strings.eq(action, "ssh-disable") and target ~= nil then return cli.fail("ssh-disable takes no argument\n") end
+	if strings.eq(action, "ssh-enable") and target ~= nil then
+		if strings.len(target) == 0 then return cli.fail("ssh-enable requires a user name\n") end
+	end
+	return run(action, target, false, "", envp)
 end
 
 end

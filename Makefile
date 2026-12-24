@@ -28,11 +28,12 @@ build/directory.asm: src/node/directory.hydro build/state.asm build/transport.as
 build/dns.asm: src/node/dns.hydro build/directory.asm
 build/admin.asm: src/node/admin.hydro build/store.asm build/cli.asm
 build/join.asm: src/node/join.hydro build/peer.asm build/cli.asm build/state.asm
-build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm
-build/mesh.asm: src/node/mesh.hydro build/peer.asm build/cli.asm build/state.asm
+build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm build/directory.asm
+build/mesh.asm: src/node/mesh.hydro build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm
 build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.asm
 build/control.asm: src/node/control.hydro src/node/lifecycle.asm build/cli.asm
-build/node.asm: src/node/main.hydro build/control.asm src/node/lifecycle.asm build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm
+build/ssh.asm: src/node/ssh.hydro build/control.asm build/directory.asm build/cli.asm
+build/node.asm: src/node/main.hydro build/control.asm src/node/lifecycle.asm build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm build/directory.asm build/ssh.asm
 
 build/auth.asm: src/dashboard/auth.hydro
 build/request.asm: src/dashboard/request.hydro

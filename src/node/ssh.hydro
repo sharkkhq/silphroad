@@ -1,0 +1,565 @@
+// src/node/ssh.hydro — `silphroad ssh` management, key publication and launch helper.
+//
+// `ssh enable` and `ssh disable` reuse the operator control socket (or direct
+// root execution) so the root shell handler owns every privileged file change.
+// Connecting only reads the world-readable runtime directory and execs OpenSSH
+// with the Road known-hosts file, pinned host key aliases and the local key.
+
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/fmt.asm" as fmt
+import "std/os/fs.asm" as osfs
+import "std/os/linux_proc.asm" as proc
+import "cli.asm" as cli
+import "control.asm" as control
+import "directory.asm" as directory
+
+struct Peer
+	ip: [16]u8
+	name: [64]u8
+	ip_len: usize
+	name_len: usize
+end
+
+region text
+
+function _getenv(envp: **const u8, name: *const u8): *const u8
+	if envp == nil then return nil end
+	local nlen = strings.len(name)
+	local i: usize = 0
+	while i < 4096 do
+		local entry = envp[i]
+		if entry == nil then return nil end
+		if strings.len(entry) > nlen then
+			if entry[nlen] == 61 and mem.eq(entry, name, nlen) then return &entry[nlen + 1] end
+		end
+		i += 1
+	end
+	return nil
+end
+
+function _concat(out: *u8, cap: usize, a: *const u8, b: *const u8): bool
+	local alen = strings.len(a)
+	local blen = strings.len(b)
+	if alen + blen + 1 > cap then return false end
+	mem.copy(out, a, alen)
+	mem.copy(&out[alen], b, blen)
+	out[alen + blen] = 0
+	return true
+end
+
+function _lower(c: u8): u8
+	if c >= 65 and c <= 90 then return c + 32 end
+	return c
+end
+
+function _span_eq_ci(a: *const u8, b: *const u8, len: usize): bool
+	local i: usize = 0
+	while i < len do
+		if _lower(a[i]) ~= _lower(b[i]) then return false end
+		i += 1
+	end
+	return true
+end
+
+function _ends_ci(buf: *const u8, len: usize, suffix: *const u8, suffix_len: usize): bool
+	if len < suffix_len then return false end
+	return _span_eq_ci(&buf[len - suffix_len], suffix, suffix_len)
+end
+
+function _valid_user_char(c: u8): bool
+	if c >= 97 and c <= 122 then return true end
+	if c >= 65 and c <= 90 then return true end
+	if c >= 48 and c <= 57 then return true end
+	return c == 95 or c == 45 or c == 46
+end
+
+function _valid_host_char(c: u8): bool
+	if c >= 97 and c <= 122 then return true end
+	if c >= 65 and c <= 90 then return true end
+	if c >= 48 and c <= 57 then return true end
+	return c == 46 or c == 45 or c == 95
+end
+
+function _valid_ip(buf: *const u8, len: usize): bool
+	if len == 0 or len > 15 then return false end
+	local octets: usize = 0
+	local digits: usize = 0
+	local value: usize = 0
+	local i: usize = 0
+	while i < len do
+		local c = buf[i]
+		if c == 46 then
+			if digits == 0 then return false end
+			octets += 1
+			digits = 0
+			value = 0
+		elseif c >= 48 and c <= 57 then
+			digits += 1
+			if digits > 3 then return false end
+			value = value * 10 + ((c - 48) as usize)
+			if value > 255 then return false end
+		else
+			return false
+		end
+		i += 1
+	end
+	return digits > 0 and octets == 3
+end
+
+function _is_road_ip(buf: *const u8, len: usize): bool
+	if len < 9 or len > 11 then return false end
+	if not mem.eq(buf, "10.10.0.", 8) then return false end
+	local value: usize = 0
+	local i: usize = 8
+	while i < len do
+		local c = buf[i]
+		if c < 48 or c > 57 then return false end
+		value = value * 10 + ((c - 48) as usize)
+		i += 1
+	end
+	return value >= 1 and value <= 254
+end
+
+function _find_tool(envp: **const u8, name: *const u8, fallback: *const u8, out: *u8, cap: usize): usize
+	local n = proc.find_on_path(name, envp, out, cap)
+	if n == 0 then n = proc.find_on_path(fallback, envp, out, cap) end
+	return n
+end
+
+function _run_keygen(envp: **const u8, key_path: *const u8): bool
+	local exe: [4096]u8
+	if _find_tool(envp, "ssh-keygen", "/usr/bin/ssh-keygen", &exe[0], 4096) == 0 then return false end
+	local args: [9]*const u8
+	args[0] = &exe[0]
+	args[1] = "-q"
+	args[2] = "-t"
+	args[3] = "ed25519"
+	args[4] = "-N"
+	args[5] = ""
+	args[6] = "-f"
+	args[7] = key_path
+	args[8] = nil
+	local out: [64]u8
+	local status: i32 = 0
+	local got = proc.spawn_capture(&exe[0], &args[0], envp, &out[0], 64, &status)
+	if got < 0 then return false end
+	local code = (((status as i64) >> 8) & 0xff)
+	return code == 0
+end
+
+// Publish a base64 Ed25519 key as `silphroad ssh-key KEY` in a child process so
+// the privileged handler's own exec never replaces this process.
+function _publish_key(b64: *const u8, envp: **const u8): bool
+	local exe: [4096]u8
+	local n = osfs.readlinkat(-100, "/proc/self/exe", &exe[0], 4096)
+	if n <= 0 or n >= 4096 then
+		mem.copy(&exe[0], "/proc/self/exe", 14)
+		exe[14] = 0
+	else
+		exe[n as usize] = 0
+	end
+	local args: [4]*const u8
+	args[0] = "silphroad"
+	args[1] = "ssh-key"
+	args[2] = b64
+	args[3] = nil
+	local out: [64]u8
+	local status: i32 = 0
+	local got = proc.spawn_capture(&exe[0], &args[0], envp, &out[0], 64, &status)
+	if got < 0 then return false end
+	return (((status as i64) >> 8) & 0xff) == 0
+end
+
+// Ensure the caller's ~/.ssh/id_ed25519 exists and publish its base64 token.
+// Returns -1 on failure, 0 when already synced and 1 when a key was published.
+function _sync_user_ssh_key(envp: **const u8, force: bool): i64
+	local home = _getenv(envp, "HOME")
+	if home == nil then return -1 end
+	if strings.len(home) == 0 then return -1 end
+
+	local ssh_dir: [1024]u8
+	local key_path: [1024]u8
+	local pub_path: [1024]u8
+	if not _concat(&ssh_dir[0], 1024, home, "/.ssh") then return -1 end
+	if not _concat(&key_path[0], 1024, home, "/.ssh/id_ed25519") then return -1 end
+	if not _concat(&pub_path[0], 1024, home, "/.ssh/id_ed25519.pub") then return -1 end
+
+	if osfs.file_exists(&pub_path[0]) == 0 then
+		if osfs.file_exists(&key_path[0]) ~= 0 then return -1 end
+		if osfs.is_dir(&ssh_dir[0]) ~= 1 then
+			if osfs.mkdir(&ssh_dir[0], 0x1c0) ~= 0 then return -1 end
+		end
+		if not _run_keygen(envp, &key_path[0]) then return -1 end
+		if osfs.file_exists(&pub_path[0]) == 0 then return -1 end
+	end
+
+	local pub_buf: [512]u8
+	local n = osfs.read_file_buf(&pub_path[0], &pub_buf[0], 512)
+	if n <= 0 then return -1 end
+	local key: [32]u8
+	if not directory.parse_ed25519_pub(&pub_buf[0], n as usize, &key[0]) then return -1 end
+	local line: [80]u8
+	if directory.format_ed25519_pub(&key[0], &line[0], 80) ~= 80 then return -1 end
+	local b64: [69]u8
+	mem.copy(&b64[0], &line[12], 68)
+	b64[68] = 0
+
+	local cache_dir: [1024]u8
+	local cache_path: [1024]u8
+	if not _concat(&cache_dir[0], 1024, home, "/.cache") then return 0 end
+	if not _concat(&cache_path[0], 1024, home, "/.cache/silphroad-ssh.pub") then return 0 end
+	if not force then
+		local cached: [72]u8
+		local cn = osfs.read_file_buf(&cache_path[0], &cached[0], 72)
+		if cn >= 68 then
+			if mem.eq(&cached[0], &b64[0], 68) then return 0 end
+		end
+	end
+
+	if not _publish_key(&b64[0], envp) then return -1 end
+
+	if osfs.is_dir(&cache_dir[0]) ~= 1 then
+		osfs.mkdir(&cache_dir[0], 0x1c0)
+	end
+	osfs.write_file_all(&cache_path[0], &b64[0], 68)
+	return 1
+end
+
+function _find_peer(peers: *const u8, len: usize, label: *const u8, label_len: usize, out: *Peer): bool
+	if label_len == 0 then return false end
+	local pos: usize = 0
+	while pos < len do
+		local line_end = pos
+		while line_end < len and peers[line_end] ~= 10 do
+			line_end += 1
+		end
+		local p = pos
+		local slot_start = p
+		while p < line_end and peers[p] >= 48 and peers[p] <= 57 do
+			p += 1
+		end
+		if p > slot_start and p < line_end and peers[p] == 32 then
+			p += 1
+			local ip_start = p
+			while p < line_end and peers[p] ~= 32 do
+				p += 1
+			end
+			local ip_len = p - ip_start
+			if ip_len > 0 and ip_len < 16 and p < line_end and peers[p] == 32 then
+				p += 1
+				local name_start = p
+				while p < line_end and peers[p] ~= 32 and peers[p] ~= 13 do
+					p += 1
+				end
+				local name_len = p - name_start
+				if name_len > 0 and name_len < 64 and name_len == label_len then
+					if _span_eq_ci(&peers[name_start], label, name_len) then
+						if _valid_ip(&peers[ip_start], ip_len) then
+							mem.copy(&out.ip[0], &peers[ip_start], ip_len)
+							out.ip[ip_len] = 0
+							out.ip_len = ip_len
+							mem.copy(&out.name[0], &peers[name_start], name_len)
+							out.name[name_len] = 0
+							out.name_len = name_len
+							return true
+						end
+					end
+				end
+			end
+		end
+		pos = line_end + 1
+	end
+	return false
+end
+
+function _count_lines(path: *const u8): usize
+	local fd = osfs.open_ro(path)
+	if fd < 0 then return 0 end
+	defer osfs.close(fd)
+	local buf: [4096]u8
+	local total: usize = 0
+	local in_line: bool = false
+	while true do
+		local got = osfs.read(fd, &buf[0], 4096)
+		if got == -4 then
+			continue
+		end
+		if got <= 0 then break end
+		local i: usize = 0
+		while i < (got as usize) do
+			local c = buf[i]
+			if c == 10 then
+				if in_line then total += 1 end
+				in_line = false
+			elseif c ~= 13 and c ~= 32 and c ~= 9 then
+				in_line = true
+			end
+			i += 1
+		end
+	end
+	if in_line then total += 1 end
+	return total
+end
+
+function _print_num(v: usize)
+	local tmp: [20]u8
+	local n, ok = fmt.u64_dec(&tmp[0], 20, v as u64)
+	if ok then
+		if n > 0 then osfs.write(1, &tmp[0], n) end
+	end
+end
+
+function _status(): i64
+	local conf: [1024]u8
+	local n = osfs.read_file_buf("/etc/ssh/sshd_config.d/50-silphroad.conf", &conf[0], 1024)
+	local user: [64]u8
+	local user_len: usize = 0
+	if n > 0 then
+		local limit = n as usize
+		local pos: usize = 0
+		while pos < limit and user_len == 0 do
+			local line_end = pos
+			while line_end < limit and conf[line_end] ~= 10 do
+				line_end += 1
+			end
+			if line_end > pos + 6 and mem.eq(&conf[pos], "Match ", 6) then
+				local k = pos
+				while k + 5 <= line_end do
+					if mem.eq(&conf[k], "User ", 5) then
+						local start = k + 5
+						while start < line_end and (conf[start] == 32 or conf[start] == 9) do
+							start += 1
+						end
+						local stop = start
+						while stop < line_end and conf[stop] ~= 32 and conf[stop] ~= 9 and conf[stop] ~= 13 do
+							stop += 1
+						end
+						if stop > start and stop - start < 64 then
+							mem.copy(&user[0], &conf[start], stop - start)
+							user[stop - start] = 0
+							user_len = stop - start
+						end
+						break
+					end
+					k += 1
+				end
+			end
+			pos = line_end + 1
+		end
+	end
+	if user_len > 0 then
+		cli.print("Incoming Road SSH: Enabled (user ")
+		osfs.write(1, &user[0], user_len)
+		cli.print(")\n")
+	else
+		cli.print("Incoming Road SSH: Disabled\n")
+	end
+
+	local info: [64]u8
+	local in_n = osfs.read_file_buf("/run/silphroad-client/ssh.info", &info[0], 64)
+	if in_n > 0 then
+		local limit = in_n as usize
+		local host_ok = info[0] == 49
+		local user_ok: bool = false
+		local i: usize = 1
+		while i < limit and info[i] ~= 32 do
+			i += 1
+		end
+		if i + 1 < limit then user_ok = info[i + 1] == 49 end
+		cli.print("Hub SSH keys: host key ")
+		if host_ok then cli.print("published") else cli.print("not published") end
+		cli.print(", user key ")
+		if user_ok then cli.print("published") else cli.print("not published") end
+		cli.print("\n")
+	else
+		cli.print("Hub SSH keys: not published\n")
+	end
+
+	cli.print("Road peers with verified host keys: ")
+	_print_num(_count_lines("/run/silphroad-client/known_hosts"))
+	cli.print("\n")
+	cli.print("Road peers authorized for SSH: ")
+	_print_num(_count_lines("/run/silphroad-client/authorized_keys"))
+	cli.print("\n")
+	return 0
+end
+
+function _connect(argc: u64, argv: **const u8, envp: **const u8): i64
+	local spec = argv[2]
+	if spec == nil then return cli.fail("usage: silphroad ssh [user@]HOST [SSH_ARGS...]\n") end
+	local n = strings.len(spec)
+	if n == 0 or n > 240 or spec[0] == 45 then
+		return cli.fail("usage: silphroad ssh [user@]HOST [SSH_ARGS...]\n")
+	end
+
+	local at: usize = 0
+	local has_at: bool = false
+	local i: usize = 0
+	while i < n do
+		if spec[i] == 64 then
+			at = i
+			has_at = true
+			break
+		end
+		i += 1
+	end
+	local user: [128]u8
+	local user_len: usize = 0
+	local host_start: usize = 0
+	if has_at then
+		user_len = at
+		host_start = at + 1
+		if user_len == 0 or user_len > 100 then
+			return cli.fail("silphroad: invalid user in destination\n")
+		end
+		mem.copy(&user[0], spec, user_len)
+		user[user_len] = 0
+		local j: usize = 0
+		while j < user_len do
+			if not _valid_user_char(user[j]) then
+				return cli.fail("silphroad: invalid user in destination\n")
+			end
+			j += 1
+		end
+	end
+	local host_len = n - host_start
+	if host_len == 0 or host_len > 240 then return cli.fail("silphroad: invalid host name\n") end
+	local host: [256]u8
+	mem.copy(&host[0], &spec[host_start], host_len)
+	host[host_len] = 0
+	if host[0] == 45 then return cli.fail("silphroad: invalid host name\n") end
+	local j: usize = 0
+	while j < host_len do
+		if not _valid_host_char(host[j]) then return cli.fail("silphroad: invalid host name\n") end
+		j += 1
+	end
+
+	local hlen = host_len
+	while hlen > 0 and host[hlen - 1] == 46 do
+		hlen -= 1
+	end
+	local explicit_road = _ends_ci(&host[0], hlen, ".road", 5)
+	local label: [256]u8
+	local label_len = hlen
+	if explicit_road then label_len = hlen - 5 end
+	if label_len == 0 then
+		return cli.fail("silphroad: unknown Road peer; check silphroad status\n")
+	end
+	mem.copy(&label[0], &host[0], label_len)
+	label[label_len] = 0
+
+	local peers: [24576]u8
+	local peers_n = osfs.read_file_buf("/run/silphroad-client/peers", &peers[0], 24576)
+	local peer: Peer
+	mem.zero(&peer as *u8, sizeof(Peer))
+	local resolved: bool = false
+	if peers_n > 0 then
+		resolved = _find_peer(&peers[0], peers_n as usize, &label[0], label_len, &peer)
+	end
+	if not resolved then
+		if explicit_road then
+			return cli.fail("silphroad: unknown Road peer; check silphroad status\n")
+		end
+		if not _is_road_ip(&host[0], hlen) then
+			return cli.fail("silphroad: unknown Road peer (not in active Road directory); check silphroad status\n")
+		end
+		mem.copy(&peer.ip[0], &host[0], hlen)
+		peer.ip[hlen] = 0
+		peer.ip_len = hlen
+		peer.name_len = 0
+	end
+
+	local dest: [128]u8
+	if user_len > 0 then
+		mem.copy(&dest[0], &user[0], user_len)
+		dest[user_len] = 64
+		mem.copy(&dest[user_len + 1], &peer.ip[0], peer.ip_len)
+		dest[user_len + 1 + peer.ip_len] = 0
+	else
+		mem.copy(&dest[0], &peer.ip[0], peer.ip_len)
+		dest[peer.ip_len] = 0
+	end
+
+	if _sync_user_ssh_key(envp, false) == 1 then
+		local note = "silphroad: published your SSH key to the Road\n"
+		osfs.write(2, note, strings.len(note))
+	end
+
+	local ssh_exe: [4096]u8
+	if _find_tool(envp, "ssh", "/usr/bin/ssh", &ssh_exe[0], 4096) == 0 then
+		return cli.fail("silphroad: OpenSSH client (ssh) is not installed\n")
+	end
+	if argc > 44 then return cli.fail("silphroad: too many ssh arguments\n") end
+	local args: [56]*const u8
+	local k: usize = 0
+	args[k] = &ssh_exe[0]
+	k += 1
+	args[k] = "-o"
+	k += 1
+	args[k] = "GlobalKnownHostsFile=/run/silphroad-client/known_hosts /etc/ssh/ssh_known_hosts"
+	k += 1
+	local alias: [96]u8
+	if peer.name_len > 0 and peer.name_len < 64 then
+		mem.copy(&alias[0], "HostKeyAlias=", 13)
+		mem.copy(&alias[13], &peer.name[0], peer.name_len)
+		mem.copy(&alias[13 + peer.name_len], ".road", 5)
+		alias[18 + peer.name_len] = 0
+		args[k] = "-o"
+		k += 1
+		args[k] = &alias[0]
+		k += 1
+	end
+	local home = _getenv(envp, "HOME")
+	local id_path: [1024]u8
+	if home ~= nil and strings.len(home) > 0 then
+		if _concat(&id_path[0], 1024, home, "/.ssh/id_ed25519") then
+			if osfs.file_exists(&id_path[0]) ~= 0 then
+				args[k] = "-i"
+				k += 1
+				args[k] = &id_path[0]
+				k += 1
+			end
+		end
+	end
+	args[k] = &dest[0]
+	k += 1
+	local ai: usize = 3
+	while ai < (argc as usize) do
+		args[k] = argv[ai]
+		k += 1
+		ai += 1
+	end
+	args[k] = nil
+	proc.execve(&ssh_exe[0], &args[0], envp)
+	return cli.fail("silphroad: cannot start ssh\n")
+end
+
+export function run(argc: u64, argv: **const u8, envp: **const u8): i64
+	if argc < 3 then
+		return cli.fail("usage: silphroad ssh [enable [USER] | disable | status | [user@]HOST [SSH_ARGS...]]\n")
+	end
+	local verb = argv[2]
+	if strings.eq(verb, "enable") then
+		if argc > 4 then return cli.fail("usage: silphroad ssh enable [USER]\n") end
+		if proc.geteuid() ~= 0 then
+			_sync_user_ssh_key(envp, true)
+		end
+		local target: *const u8 = nil
+		if argc == 4 then target = argv[3] end
+		return control.dispatch("ssh-enable", target, envp)
+	end
+	if strings.eq(verb, "disable") then
+		if argc > 3 then return cli.fail("usage: silphroad ssh disable\n") end
+		return control.dispatch("ssh-disable", nil, envp)
+	end
+	if strings.eq(verb, "status") then
+		if argc > 3 then return cli.fail("usage: silphroad ssh status\n") end
+		return _status()
+	end
+	return _connect(argc, argv, envp)
+end
+
+end

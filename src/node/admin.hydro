@@ -98,13 +98,78 @@ function _presence(p: *cli.Presence): bool
 	return osfs.read_file_buf(".presence", p as *u8, sizeof(cli.Presence)) == (sizeof(cli.Presence) as isize) and now < p.until_sec and p.until_sec <= now + 12
 end
 
+function _print_dns_status()
+	local buf: [128]u8
+	local n = osfs.read_file_buf("dns.info", &buf[0], 128)
+	if n <= 0 then return end
+	local len = n as usize
+	while len > 0 and (buf[len - 1] == 10 or buf[len - 1] == 13) do len -= 1 end
+	local sp1, found1 = strings.find_byte(&buf[0], len, 32)
+	if not found1 or sp1 == 0 or sp1 + 1 >= len then return end
+	local sp2_rel, found2 = strings.find_byte(&buf[sp1 + 1], len - sp1 - 1, 32)
+	if not found2 or sp2_rel == 0 or sp1 + 1 + sp2_rel + 1 >= len then return end
+	local sp2 = sp1 + 1 + sp2_rel
+	if sp1 == 4 and mem.eq(&buf[0], "none", 4) then
+		cli.print("DNS: /etc/hosts (.road)\n")
+		return
+	end
+	cli.print("DNS: ")
+	osfs.write(1, &buf[0], sp1)
+	cli.print(":")
+	osfs.write(1, &buf[sp1 + 1], sp2_rel)
+	cli.print(" (.road, ")
+	osfs.write(1, &buf[sp2 + 1], len - sp2 - 1)
+	cli.print(")\n")
+end
+
+function _find_peer_name(buf: *const u8, len: usize, target_slot: usize, out_ptr: **const u8, out_len: *usize): bool
+	local pos: usize = 0
+	while pos < len do
+		local line_end = pos
+		while line_end < len and buf[line_end] ~= 10 do line_end += 1 end
+		local line_len = line_end - pos
+		if line_len > 0 then
+			local sp1, f1 = strings.find_byte(&buf[pos], line_len, 32)
+			if f1 and sp1 > 0 and sp1 + 1 < line_len then
+				local slot, ok = fmt.parse_u64(&buf[pos], sp1)
+				if ok and (slot as usize) == target_slot then
+					local rest_off = pos + sp1 + 1
+					local rest_len = line_len - sp1 - 1
+					local sp2, f2 = strings.find_byte(&buf[rest_off], rest_len, 32)
+					if f2 and sp2 + 1 < rest_len then
+						local nlen = rest_len - sp2 - 1
+						if nlen > 0 and nlen <= 63 then
+							out_ptr.* = &buf[rest_off + sp2 + 1]
+							out_len.* = nlen
+							return true
+						end
+					end
+				end
+			end
+		end
+		pos = line_end + 1
+	end
+	return false
+end
+
 export function connections(): i64
 	local p: cli.Presence
 	if not _presence(&p) then return cli.fail("No recent connection report.\n") end
 	if p.connected then cli.print("Hub: Connected\n") else cli.print("Hub: Reconnecting\n") end
+	_print_dns_status()
+	local pbuf: [24576]u8
+	local plen_raw = osfs.read_file_buf("peers", &pbuf[0], 24576)
+	local plen: usize = 0
+	if plen_raw > 0 then plen = plen_raw as usize end
 	local i: usize = 0
 	while i < state.SLOTS do
 		if p.peers[i] ~= 0 then
+			local name_ptr: *const u8 = nil
+			local name_len: usize = 0
+			if plen > 0 and _find_peer_name(&pbuf[0], plen, i, &name_ptr, &name_len) then
+				osfs.write(1, name_ptr, name_len)
+				cli.print("  ")
+			end
 			cli.address(i)
 			if p.peers[i] == 2 then cli.print("  Direct\n") else cli.print("  Relay\n") end
 		end
