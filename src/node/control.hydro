@@ -5,6 +5,7 @@ import "std/mem.asm" as mem
 import "std/str.asm" as strings
 import "std/os/fs.asm" as osfs
 import "std/os/net.asm" as net
+import "std/os/poll.asm" as poll
 import "std/os/linux_proc.asm" as proc
 import "lifecycle.asm" as lifecycle
 import "cli.asm" as cli
@@ -137,10 +138,20 @@ function confirm(fd: i64): bool
 	return net.send_all(fd, "n", 1) == 1
 end
 
+function progress_label(action: *const u8): *const u8
+	if strings.eq(action, "up") then return "Connecting to the Road" end
+	if strings.eq(action, "reup") then return "Restarting client" end
+	if strings.eq(action, "down") or strings.eq(action, "logout") then return "Disconnecting" end
+	if strings.eq(action, "update") then return "Updating Silph Road" end
+	if strings.eq(action, "update-check") then return "Checking for updates" end
+	if strings.eq(action, "ssh-enable") or strings.eq(action, "ssh-disable") then return "Configuring Road SSH" end
+	return nil
+end
+
 function request(action: *const u8, target: *const u8, envp: **const u8, fallback_local_check: bool): i64
 	// Validate operator-supplied keys before they reach the root service.
 	if strings.eq(action, "ssh-key") and not valid_ssh_key(target) then return cli.fail("invalid SSH public key\n") end
-	local buf: [4096]u8
+	local buf: [272]u8
 	local n = strings.len(action)
 	mem.copy(&buf[0], action, n)
 	if target ~= nil then
@@ -167,8 +178,36 @@ function request(action: *const u8, target: *const u8, envp: **const u8, fallbac
 	end
 	if not peer_is(fd, 0) then return cli.fail("untrusted operator socket\n") end
 	if net.send_all(fd, &buf[0], n + 1) ~= ((n + 1) as isize) then return cli.fail("cannot send operator request\n") end
-	// Text interleaved with prompt, success, failure, keepalive and commit markers.
+	local color = cli.terminal(envp, 1)
+	local label = progress_label(action)
+	local loop: poll.Poller
+	if color and label ~= nil and cli.terminal(envp, 2) and poll.open(&loop) >= 0 then
+		defer poll.close(&loop)
+		if poll.add(&loop, fd, poll.POLL_READ, 1) >= 0 then return receive(fd, action, color, &loop, label) end
+	end
+	return receive(fd, action, color, nil, nil)
+end
+
+function receive(fd: i64, action: *const u8, color: bool, loop: *poll.Poller, label: *const u8): i64
+	local buf: [4096]u8
+	local animate = loop ~= nil
+	if color and strings.eq(action, "status") then cli.styled(true, "[1;33m◆ ", "Silph Road\n") end
+	// Only animate between complete lines. A prompt may span multiple reads.
+	local boundary = true
+	local frame: usize = 0
+	local event: poll.PollEvent
 	while true do
+		if animate and boundary then
+			local ready = poll.wait(loop, &event, 1, 150)
+			if ready == 0 then
+				cli.spin(frame, label)
+				frame += 1
+				continue
+			end
+			if frame > 0 then cli.clear_progress() end
+			frame = 0
+			if ready < 0 then animate = false end
+		end
 		local count = osfs.read(fd, &buf[0], 4096)
 		if count <= 0 then break end
 		local start: usize = 0
@@ -178,9 +217,18 @@ function request(action: *const u8, target: *const u8, envp: **const u8, fallbac
 				if i > start and osfs.write(1, &buf[start], i - start) ~= ((i - start) as isize) then return 1 end
 				if buf[i] == 1 and (not strings.eq(action, "up") or not confirm(fd)) then return cli.fail("cannot confirm hub key\n") end
 				if buf[i] == 5 and (not strings.eq(action, "up") or net.send_all(fd, "y", 1) ~= 1) then return cli.fail("cannot confirm client startup\n") end
-				if buf[i] == 2 then return 0 end
-				if buf[i] == 3 then return 1 end
+				if buf[i] == 1 or buf[i] == 5 then boundary = true end
+				if buf[i] == 2 then
+					if color and label ~= nil then cli.styled(true, "[1;32m✓ ", "Done\n") end
+					return 0
+				end
+				if buf[i] == 3 then
+					if color then cli.styled(true, "[1;31m✗ ", "Command failed\n") end
+					return 1
+				end
 				start = i + 1
+			else
+				boundary = buf[i] == 10
 			end
 			i += 1
 		end

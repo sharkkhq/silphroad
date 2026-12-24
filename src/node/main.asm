@@ -2,6 +2,7 @@ import "std/host_exe.asm" as host
 import "std/mem.asm" as mem
 import "std/str.asm" as strings
 import "std/os/fs.asm" as osfs
+import "std/os/linux.asm" as linux
 import "std/os/linux_proc.asm" as proc
 import "lifecycle.asm" as lifecycle
 import "control.asm" as control
@@ -53,6 +54,7 @@ emit host.start_main(entry_fn=node.main)
 emit mem.text
 emit strings.text
 emit osfs.text
+emit linux.text
 emit proc.text
 emit lifecycle.text
 emit control.text

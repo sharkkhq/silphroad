@@ -4,6 +4,7 @@ import "std/mem.asm" as mem
 import "state.asm" as state
 import "std/str.asm" as strings
 import "std/os/fs.asm" as osfs
+import "std/os/linux.asm" as linux
 import "std/enc/codec.asm" as codec
 import "std/fmt.asm" as fmt
 
@@ -18,6 +19,50 @@ region text
 
 export function print(text: *const u8)
 	osfs.write(1, text, strings.len(text))
+end
+
+export function getenv(envp: **const u8, name: *const u8): *const u8
+	local n = strings.len(name)
+	local i: usize = 0
+	while envp ~= nil and envp[i] ~= nil do
+		local entry = envp[i]
+		if strings.len(entry) > n and entry[n] == 61 and mem.eq(entry, name, n) then return &entry[n + 1] end
+		i += 1
+	end
+	return nil
+end
+
+export function terminal(envp: **const u8, fd: i64): bool
+	if linux.isatty(fd) == 0 then return false end
+	local term = getenv(envp, "TERM")
+	local plain = getenv(envp, "NO_COLOR")
+	return term ~= nil and term[0] ~= 0 and not strings.eq(term, "dumb") and (plain == nil or plain[0] == 0)
+end
+
+function escape(fd: i64, code: *const u8)
+	local esc: u8 = 27
+	osfs.write(fd, &esc, 1)
+	osfs.write(fd, code, strings.len(code))
+end
+
+export function styled(enabled: bool, style: *const u8, text: *const u8)
+	if enabled then escape(1, style) end
+	print(text)
+	if enabled then escape(1, "[0m") end
+end
+
+export function spin(frame: usize, message: *const u8)
+	local frames = "|/-\\"
+	osfs.write(2, "\r", 1)
+	escape(2, "[1;33m")
+	osfs.write(2, &frames[frame % 4], 1)
+	escape(2, "[0m ")
+	osfs.write(2, message, strings.len(message))
+end
+
+export function clear_progress()
+	osfs.write(2, "\r", 1)
+	escape(2, "[K")
 end
 
 export function address(slot: usize)

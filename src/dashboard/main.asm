@@ -5,6 +5,7 @@ import "std/fmt.asm" as fmt
 import "std/parse.asm" as parse
 import "std/json.asm" as json
 import "std/os/fs.asm" as osfs
+import "std/os/linux.asm" as linux
 import "std/os/time.asm" as clock
 import "std/os/net.asm" as net
 import "std/os/poll.asm" as poll
@@ -39,6 +40,7 @@ emit parse.text
 emit json.text
 emit json.text_writer
 emit osfs.text
+emit linux.text
 emit clock.text
 emit net.text
 emit poll.text

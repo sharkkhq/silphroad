@@ -26,21 +26,6 @@ end
 
 region text
 
-function _getenv(envp: **const u8, name: *const u8): *const u8
-	if envp == nil then return nil end
-	local nlen = strings.len(name)
-	local i: usize = 0
-	while i < 4096 do
-		local entry = envp[i]
-		if entry == nil then return nil end
-		if strings.len(entry) > nlen then
-			if entry[nlen] == 61 and mem.eq(entry, name, nlen) then return &entry[nlen + 1] end
-		end
-		i += 1
-	end
-	return nil
-end
-
 function _concat(out: *u8, cap: usize, a: *const u8, b: *const u8): bool
 	local alen = strings.len(a)
 	local blen = strings.len(b)
@@ -202,7 +187,7 @@ end
 // Ensure the caller's ~/.ssh/id_ed25519 exists and publish its base64 token.
 // Returns -1 on failure, 0 when already synced and 1 when a key was published.
 function _sync_user_ssh_key(envp: **const u8, force: bool): i64
-	local home = _getenv(envp, "HOME")
+	local home = cli.getenv(envp, "HOME")
 	if home == nil then return -1 end
 	if strings.len(home) == 0 then return -1 end
 
@@ -342,7 +327,7 @@ function _print_num(v: usize)
 	end
 end
 
-function _status(): i64
+function _status(color: bool): i64
 	local conf: [1024]u8
 	local n = osfs.read_file_buf("/etc/ssh/sshd_config.d/50-silphroad.conf", &conf[0], 1024)
 	local user: [64]u8
@@ -381,11 +366,12 @@ function _status(): i64
 		end
 	end
 	if user_len > 0 then
-		cli.print("Incoming Road SSH: Enabled (user ")
+		cli.styled(color, "[1;32m● ", "Incoming Road SSH: Enabled")
+		cli.print(" (user ")
 		osfs.write(1, &user[0], user_len)
 		cli.print(")\n")
 	else
-		cli.print("Incoming Road SSH: Disabled\n")
+		cli.styled(color, "[1;33m○ ", "Incoming Road SSH: Disabled\n")
 	end
 
 	local info: [64]u8
@@ -543,17 +529,30 @@ function _connect(argc: u64, argv: **const u8, envp: **const u8): i64
 	local sync_res = _sync_user_ssh_key(envp, false)
 	if sync_res == 1 then
 		local note = "silphroad: published your SSH key to the Road; syncing...\n"
-		osfs.write(2, note, strings.len(note))
+		local animate = cli.terminal(envp, 2) and cli.terminal(envp, 1)
+		if not animate then osfs.write(2, note, strings.len(note)) end
 		// Wait for Hub confirmation (up to 6s) plus one peer roster interval (5s)
 		// so the first connection succeeds without manual retries.
 		local tries: usize = 0
 		while tries < 24 and not _daemon_user_key_published() do
+			if animate then cli.spin(tries, "Publishing SSH key") end
 			clock.sleep_ns(250000000)
 			tries += 1
 		end
 		if _daemon_user_key_published() then
-			clock.sleep_ns(5000000000)
+			if animate then
+				cli.clear_progress()
+				local frame: usize = 0
+				while frame < 20 do
+					cli.spin(frame, "Syncing SSH key with peers")
+					clock.sleep_ns(250000000)
+					frame += 1
+				end
+			else
+				clock.sleep_ns(5000000000)
+			end
 		end
+		if animate then cli.clear_progress() end
 	elseif sync_res < 0 then
 		local warn = "silphroad: note: could not publish local SSH key; continuing with ssh\n"
 		osfs.write(2, warn, strings.len(warn))
@@ -583,7 +582,7 @@ function _connect(argc: u64, argv: **const u8, envp: **const u8): i64
 		args[k] = &alias[0]
 		k += 1
 	end
-	local home = _getenv(envp, "HOME")
+	local home = cli.getenv(envp, "HOME")
 	local id_path: [1024]u8
 	if home ~= nil and strings.len(home) > 0 then
 		if _concat(&id_path[0], 1024, home, "/.ssh/id_ed25519") then
@@ -644,7 +643,7 @@ export function run(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 	if strings.eq(verb, "status") then
 		if argc > 3 then return cli.fail("usage: silphroad ssh status\n") end
-		return _status()
+		return _status(cli.terminal(envp, 1))
 	end
 	return _connect(argc, argv, envp)
 end

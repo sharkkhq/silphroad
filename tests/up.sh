@@ -80,6 +80,7 @@ case $1 in
         if [ "$2" = silphroad-client.service ] || [ "$2 $3" = '--now silphroad-client.service' ]; then touch /run/enabled; exit 0; fi
         exit 1;;
     restart)
+        if [ -e /run/slow-restart ]; then sleep 0.6; fi
         test "$2" = silphroad-client.service && touch /run/restarted;;
     disable) test "$2 $3" = '--now silphroad-client.service' && rm -f /run/enabled;;
     is-active) test -e /run/enabled;;
@@ -125,6 +126,11 @@ if [ -n "${OPERATOR-}" ]; then
     chmod 600 "$sock"
     client_cmd() { setpriv --reuid="$operator" /usr/local/bin/silphroad "$@"; }
     client_cmd status | grep -q 'Not registered'
+    tty_cmd() { TERM=xterm NO_COLOR=${plain-} script -qec "setpriv --reuid=$operator /usr/local/bin/silphroad $1" /dev/null </dev/null; }
+    tty_cmd status > tty.log
+    grep -Fq $'\033[1;33m' tty.log
+    plain=1 tty_cmd status > tty.log
+    if grep -q $'\033' tty.log; then echo 'NO_COLOR ignored' >&2; exit 1; fi
     reject setpriv --reuid=1001 /usr/local/bin/silphroad status
     chmod 666 "$sock"
     reject setpriv --reuid=1001 /usr/local/bin/silphroad status
@@ -178,6 +184,14 @@ kill "$other"
 wait "$other" || test $? = 143
 (cd /opt/elsewhere && "$bin" approve workstation <<<yes)
 wait "$up"
+if grep -q $'\033' log; then echo 'terminal escapes in redirected output' >&2; exit 1; fi
+if [ -n "${OPERATOR-}" ]; then
+    touch /run/slow-restart
+    tty_cmd reup > tty.log
+    rm /run/slow-restart /run/restarted
+    grep -Fq 'Restarting client' tty.log
+    grep -Fq $'\033[KClient restarted' tty.log
+fi
 # Only successful new reservations count against the per-source creation budget.
 for n in 3 4 5; do
     "$bin" genkey > next.key

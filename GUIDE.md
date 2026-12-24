@@ -6,6 +6,8 @@ A self-hosted private mesh in Sapphire and Hydro. A **Road** is one private netw
 
 **Status: experimental Linux x86-64 and ARM64 IPv4 mesh.** A self-hosted hub handles remote enrollment, expiring peer maps, UDP hole punching and relay fallback. Each node uses one TUN and one UDP socket. Static two-host tunnels also interoperate with Linux WireGuard. The mesh protocol is specific to Silph Road, not Tailscale or DERP. Not audited for production use.
 
+Interactive terminals show color, icons and progress during longer operations. Use `NO_COLOR=1 silphroad status` for plain text. Redirecting or piping output also disables these effects.
+
 ## Build
 
 Requires the [Sapphire](https://github.com/sharkkhq/sapphire) toolchain (`sapphire` + `hydro`). Fetch the latest release into a local directory with:

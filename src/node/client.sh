@@ -13,7 +13,20 @@ ssh_client_dir=/etc/ssh/ssh_config.d
 ssh_client_conf=$ssh_client_dir/50-silphroad.conf
 sshd_dir=/etc/ssh/sshd_config.d
 sshd_conf=$sshd_dir/50-silphroad.conf
-die() { echo "silphroad: $*" >&2; exit 1; }
+color=
+if [ -t 1 ] && [ -n "${TERM-}" ] && [ "$TERM" != dumb ] && [ -z "${NO_COLOR-}" ]; then color=yes; fi
+success() {
+    if [ "$color" ]; then printf '\033[1;32m✓\033[0m '; fi
+    printf '%s\n' "$1"
+}
+stage() {
+    if [ "$color" ] && [ -t 2 ]; then printf '\033[1;33m[%s]\033[0m %s\n' "$1" "$2" >&2; fi
+}
+die() {
+    if [ "$color" ] && [ -t 2 ]; then printf '\033[1;31m✗\033[0m ' >&2; fi
+    echo "silphroad: $*" >&2
+    exit 1
+}
 resolve() {
     host=${server%:*}
     port=51800
@@ -401,10 +414,12 @@ do_update_check() {
     fi
     detect_arch
     command -v sha256sum >/dev/null || die 'missing sha256sum'
+    stage '1/2' 'Checking installed client'
     uc_cur_sha=$(sha256sum "$uc_bin" | awk '{print $1}')
     if [ "$uc_src" = --github ] || case $uc_src in https://*) true;; *) false;; esac; then
         command -v curl >/dev/null || die 'missing curl'
         upd_tmp1=$(mktemp) || die 'cannot create temp file'
+        stage '2/2' 'Fetching release information'
         if [ "$uc_src" = --github ]; then
             curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --connect-timeout 15 --max-time 60 \
                 'https://github.com/sharkkhq/silphroad/releases/latest/download/version.json' -o "$upd_tmp1" \
@@ -420,7 +435,7 @@ do_update_check() {
         upd_tmp1=
         echo "Available: $manifest_ver ($uc_src)"
         if [ "$uc_cur_sha" = "$manifest_sha" ]; then
-            echo 'Status: Up to date'
+            success 'Status: Up to date'
         else
             echo "Status: Update available ($uc_cli_ver -> $manifest_ver)"
         fi
@@ -533,6 +548,7 @@ if [ "$action" = update ] || [ "$action" = update-force ]; then
         read_update_url || die 'no update URL configured; run: sudo silphroad update --set-url https://... (or pass a URL, --github, or local binary path)'
         upd_src=$pinned_url
     fi
+    stage '1/3' 'Staging client update'
     if [ "$upd_src" = --github ]; then
         upd_remote=1
         command -v curl >/dev/null || die 'missing curl'
@@ -569,6 +585,7 @@ if [ "$action" = update ] || [ "$action" = update-force ]; then
         upd_tmp2=$(mktemp "$upd_stage_dir/.cand.XXXXXXXX") || die 'cannot create temp file'
         cp "$upd_src" "$upd_tmp2" || die 'cannot stage candidate binary'
     fi
+    stage '2/3' 'Verifying client'
     cand=$upd_tmp2
     if [ "$upd_remote" = 1 ]; then
         printf '%s  %s\n' "$manifest_sha" "$cand" | sha256sum -c - >/dev/null || die 'SHA-256 verification failed'
@@ -598,7 +615,7 @@ if [ "$action" = update ] || [ "$action" = update-force ]; then
         read_runtime_versions
         if [ -n "$rt_svc_ver" ] && [ "$rt_svc_ver" != "$new_ver" ]; then up_to_date=0; fi
         if [ "$up_to_date" = 1 ]; then
-            echo "Already up to date ($new_ver)."
+            success "Already up to date ($new_ver)."
             exit 0
         fi
     fi
@@ -649,6 +666,7 @@ if [ "$action" = update ] || [ "$action" = update-force ]; then
         mv -f "$upd_tmp3" "$ai_dest" || return 1
         upd_tmp3=
     }
+    stage '3/3' 'Installing client'
     # Ignore SIGPIPE across the critical swap/restart window so client disconnect cannot abort mid-swap.
     trap '' PIPE
     if [ -f /usr/local/bin/silphroad ] || [ ! -d /opt/silphroad ]; then
@@ -710,9 +728,9 @@ EOF
         echo "Note: a silphroad hub process is running; restart your hub service to use $new_ver."
     fi
     if [ -n "$old_ver" ] && [ "$old_ver" != unknown ]; then
-        echo "Updated Silph Road: $old_ver -> $new_ver"
+        success "Updated Silph Road: $old_ver -> $new_ver"
     else
-        echo "Updated Silph Road to $new_ver"
+        success "Updated Silph Road to $new_ver"
     fi
     exit 0
 fi
@@ -737,6 +755,7 @@ if [ "$action" = register ]; then
     exit 0
 fi
 if [ "$action" = status ]; then
+    if [ "$color" ]; then printf '\033[1;33m◆ Silph Road\033[0m\n'; fi
     if [ ! -f "$home/identity" ]; then
         echo "Version: $("$self" version --short)"
         echo 'Not registered'
@@ -939,7 +958,7 @@ if [ "$action" = reup ]; then
     install_unit
     systemctl enable "$service"
     systemctl restart "$service"
-    echo "Client restarted (10.10.0.$((slot + 1))). Use silphroad status to check connectivity."
+    success "Client restarted (10.10.0.$((slot + 1))). Use silphroad status to check connectivity."
     exit 0
 fi
 if [ "$action" = ssh-key ]; then
@@ -962,12 +981,14 @@ if [ -f identity ]; then
     [ -z "$target" ] || [ "$target" = "$server" ] || die 'already pinned to another server; use logout before switching'
     [ -f node.key ] || die 'identity key missing; refusing to replace it'
     if systemctl is-active --quiet "$service"; then "$self" status; exit 0; fi
+    stage '1/3' 'Resolving hub'
     resolve
 else
     [ -n "$target" ] || die 'use silphroad up HOST'
     [ ! -e "$unit" ] && [ ! -e assignment ] || die 'existing service or assignment without identity'
     server=$target
     resolve
+    stage '1/3' 'Contacting hub'
     pin=$("$self" hub-key "$endpoint")
     printf 'Hub key for %s: %s\nCompare with the hub administrator. Type yes if it matches: ' "$server" "$pin"
     if [ "$control" = control ]; then
@@ -989,6 +1010,7 @@ fi
 "$self" check-client "$endpoint" "$pin" 1 1 0 < node.key
 printf 'Verify this device key when approving %s: ' "$name"
 "$self" pubkey < node.key
+stage '2/3' 'Checking registration'
 op=request
 if [ -f assignment ]; then op=lookup; fi
 while :; do
@@ -1014,8 +1036,9 @@ if [ "$control" = control ]; then
 fi
 printf '%s %s %s\n' "$2" "$3" "$4" > .assignment
 mv .assignment assignment
+stage '3/3' 'Starting client'
 install_bin
 install_unit
 systemctl daemon-reload
 systemctl enable --now "$service"
-echo "Approved: 10.10.0.$(($4 + 1)). Client started; use silphroad status to check connectivity."
+success "Approved: 10.10.0.$(($4 + 1)). Client started; use silphroad status to check connectivity."

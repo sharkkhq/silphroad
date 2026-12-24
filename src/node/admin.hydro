@@ -212,13 +212,13 @@ export function connections(): i64
 	return 0
 end
 
-function _devices(s: *state.State): i64
+function _devices(s: *state.State, color: bool): i64
 	local p: cli.Presence
 	local fresh = _presence(&p) and p.version == s.version
 	local vt: directory.VersionTable
 	mem.zero(&vt as *u8, sizeof(directory.VersionTable))
 	local have_ver = fresh and directory.read_versions_file(".versions", &vt)
-	cli.print("DEVICE\tADDRESS\tSTATUS\tVERSION\tPUBLIC KEY\n")
+	cli.styled(color, "[1;33m", "DEVICE\tADDRESS\tSTATUS\tVERSION\tPUBLIC KEY\n")
 	local i: usize = 0
 	while i < state.SLOTS do
 		local member = &s.slots[i]
@@ -227,8 +227,8 @@ function _devices(s: *state.State): i64
 			if name[0] == 0 then cli.print("(invited)") else cli.print(name) end
 			cli.print("\t")
 			cli.address(i)
-			if not member.approved then cli.print("\tPending approval\t")
-			elseif fresh and p.peers[i] ~= 0 then cli.print("\tConnected\t")
+			if not member.approved then cli.styled(color, "[1;33m", "\tPending approval\t")
+			elseif fresh and p.peers[i] ~= 0 then cli.styled(color, "[1;32m", "\tConnected\t")
 			else cli.print("\tApproved\t") end
 			if member.approved and have_ver and p.peers[i] ~= 0 and vt.peers[i].len > 0 then
 				cli.print(&vt.peers[i].text[0])
@@ -311,14 +311,14 @@ function _select_road(): i64
 	return 0
 end
 
-export function manage(cmd: *const u8, name: *const u8, directory: *const u8): i64
+export function manage(cmd: *const u8, name: *const u8, directory: *const u8, color: bool): i64
 	local s: state.State
 	defer mem.secure_zero(&s as *u8, sizeof(state.State))
 	if directory ~= nil then
 		if osfs.chdir(directory) ~= 0 then return cli.fail("cannot enter specified Road directory\n") end
 	elseif _select_road() ~= 0 then return 1 end
 	if not store.load(&s, false) then return cli.fail("cannot load road.db; check directory, permissions and database format\n") end
-	if strings.eq(cmd, "devices") then return _devices(&s) end
+	if strings.eq(cmd, "devices") then return _devices(&s, color) end
 	local slot: usize = state.SLOTS
 	local i: usize = 0
 	while i < state.SLOTS do
@@ -330,7 +330,7 @@ export function manage(cmd: *const u8, name: *const u8, directory: *const u8): i
 	local approving = strings.eq(cmd, "approve")
 	if approving then
 		if s.slots[slot].approved then return cli.fail("already approved\n") end
-		cli.print("Compare this entire key with the new device:\n")
+		cli.styled(color, "[1;33m◆ ", "Compare this entire key with the new device:\n")
 		if cli.print_key(&s.slots[slot].public_key[0]) ~= 0 then return 1 end
 		if s.connect_all then cli.print("This will allow connections to all approved devices.\n") end
 		cli.print("Key matches? Type yes to approve: ")
@@ -349,7 +349,7 @@ export function manage(cmd: *const u8, name: *const u8, directory: *const u8): i
 	local result: i64 = 0
 	if approving then result = state.approve(&s, slot) else result = state.remove(&s, slot) end
 	if result ~= state.OK or not store.save(dir, &s) then return cli.fail("cannot commit device change\n") end
-	if approving then cli.print("Approved\n") else cli.print("Removed\n") end
+	if approving then cli.styled(color, "[1;32m✓ ", "Approved\n") else cli.styled(color, "[1;33m− ", "Removed\n") end
 	return 0
 end
 
