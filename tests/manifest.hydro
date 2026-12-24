@@ -1,0 +1,533 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/net/udp.asm" as udp
+import "std/crypto/ed25519.asm" as ed25519
+import "manifest.asm" as manifest
+import "state.asm" as state
+
+region text
+
+function _fill_bytes(dst: *u8, base: u8)
+	local i: usize = 0
+	while i < 32 do
+		dst[i] = base + (i as u8)
+		i += 1
+	end
+end
+
+function _name(dst: *u8, text: *const u8, n: usize)
+	mem.zero(dst, 64)
+	mem.copy(dst, text, n)
+end
+
+function _endpoint(dst: *udp.UdpAddr, a: u8, b: u8, c: u8, d: u8, port: u16)
+	mem.zero(dst as *u8, sizeof(udp.UdpAddr))
+	dst.ip[0] = a
+	dst.ip[1] = b
+	dst.ip[2] = c
+	dst.ip[3] = d
+	dst.port = port
+	dst.family = udp.AF_IPV4
+end
+
+function _base(m: *manifest.Manifest)
+	mem.zero(m as *u8, sizeof(manifest.Manifest))
+	m.road_id = 42
+	m.revision = 1
+	m.viewer_slot = 5
+	_name(&m.viewer_name[0], "laptop", 6)
+	_fill_bytes(&m.viewer_key[0], 17)
+	m.peer_count = 2
+	local p0 = &m.peers[0]
+	p0.slot = 0
+	_name(&p0.name[0], "hub", 3)
+	_fill_bytes(&p0.public_key[0], 71)
+	_endpoint(&p0.endpoint, 192, 0, 2, 10, 51820)
+	local p1 = &m.peers[1]
+	p1.slot = 200
+	_name(&p1.name[0], "phone", 5)
+	_fill_bytes(&p1.public_key[0], 133)
+	_endpoint(&p1.endpoint, 198, 51, 100, 20, 51821)
+end
+
+function _owner(seed: *u8, pub: *u8, base: u8)
+	_fill_bytes(seed, base)
+	ed25519.pubkey(pub, seed)
+end
+
+function _sign_verify(): i64
+	local m: manifest.Manifest
+	_base(&m)
+	local seed: [32]u8
+	local pub: [32]u8
+	_owner(&seed[0], &pub[0], 10)
+	if manifest.sign(&m, &seed[0]) ~= manifest.OK then return 1 end
+	if manifest.verify(&m, &pub[0], 42) ~= manifest.OK then return 2 end
+	if manifest.verify(&m, &pub[0], 43) ~= manifest.ERR_STATE then return 3 end
+	if manifest.verify_for(&m, &pub[0], 42, 5, &m.viewer_key[0]) ~= manifest.OK then return 4 end
+	if manifest.verify_for(&m, &pub[0], 42, 6, &m.viewer_key[0]) ~= manifest.ERR_VIEWER then return 5 end
+	local wrong: [32]u8
+	mem.copy(&wrong[0], &m.viewer_key[0], 32)
+	wrong[0] ^= 1
+	if manifest.verify_for(&m, &pub[0], 42, 5, &wrong[0]) ~= manifest.ERR_VIEWER then return 6 end
+
+	// A non-owner key cannot authorize a view.
+	local other_seed: [32]u8
+	local other_pub: [32]u8
+	_owner(&other_seed[0], &other_pub[0], 180)
+	if manifest.verify(&m, &other_pub[0], 42) ~= manifest.ERR_SIGNATURE then return 7 end
+	local m2: manifest.Manifest
+	_base(&m2)
+	if manifest.sign(&m2, &other_seed[0]) ~= manifest.OK then return 8 end
+	if manifest.verify(&m2, &pub[0], 42) ~= manifest.ERR_SIGNATURE then return 9 end
+
+	// Weak/invalid pinned owner keys are rejected.
+	local zero: [32]u8
+	mem.zero(&zero[0], 32)
+	if manifest.verify(&m, &zero[0], 42) ~= manifest.ERR_KEY then return 10 end
+	local identity: [32]u8
+	mem.zero(&identity[0], 32)
+	identity[0] = 1
+	if manifest.verify(&m, &identity[0], 42) ~= manifest.ERR_KEY then return 11 end
+	if manifest.verify(nil, &pub[0], 42) ~= manifest.ERR_INVALID then return 12 end
+	if manifest.verify(&m, nil, 42) ~= manifest.ERR_INVALID then return 13 end
+	if manifest.verify(&m, &pub[0], 0) ~= manifest.ERR_STATE then return 14 end
+	if manifest.sign(nil, &seed[0]) ~= manifest.ERR_INVALID then return 15 end
+	if manifest.sign(&m, nil) ~= manifest.ERR_INVALID then return 16 end
+	if manifest.verify_for(&m, &pub[0], 42, 254, &m.viewer_key[0]) ~= manifest.ERR_VIEWER then return 17 end
+	if manifest.verify_for(&m, &pub[0], 42, 5, nil) ~= manifest.ERR_INVALID then return 18 end
+
+	// Tampering the digest, signature or signed body is rejected.
+	local t: manifest.Manifest
+	mem.copy(&t as *u8, &m as *const u8, sizeof(manifest.Manifest))
+	t.digest[0] ^= 1
+	if manifest.verify(&t, &pub[0], 42) ~= manifest.ERR_DIGEST then return 19 end
+	mem.copy(&t as *u8, &m as *const u8, sizeof(manifest.Manifest))
+	t.signature[0] ^= 1
+	if manifest.verify(&t, &pub[0], 42) ~= manifest.ERR_SIGNATURE then return 20 end
+	mem.copy(&t as *u8, &m as *const u8, sizeof(manifest.Manifest))
+	t.revision += 1
+	if manifest.verify(&t, &pub[0], 42) ~= manifest.ERR_DIGEST then return 21 end
+	mem.copy(&t as *u8, &m as *const u8, sizeof(manifest.Manifest))
+	t.peers[0].endpoint.port = 51899
+	if manifest.verify(&t, &pub[0], 42) ~= manifest.ERR_DIGEST then return 22 end
+	mem.copy(&t as *u8, &m as *const u8, sizeof(manifest.Manifest))
+	t.viewer_key[0] ^= 1
+	if manifest.verify(&t, &pub[0], 42) ~= manifest.ERR_DIGEST then return 23 end
+
+	// An empty peer view is valid.
+	local empty: manifest.Manifest
+	mem.zero(&empty as *u8, sizeof(manifest.Manifest))
+	empty.road_id = 42
+	empty.revision = 1
+	empty.viewer_slot = 5
+	_name(&empty.viewer_name[0], "solo", 4)
+	_fill_bytes(&empty.viewer_key[0], 17)
+	if manifest.sign(&empty, &seed[0]) ~= manifest.OK then return 24 end
+	if manifest.verify(&empty, &pub[0], 42) ~= manifest.OK then return 25 end
+	if empty.peer_count ~= 0 then return 26 end
+	return 0
+end
+
+function _validation(): i64
+	local seed: [32]u8
+	local pub: [32]u8
+	_owner(&seed[0], &pub[0], 10)
+	local bad: manifest.Manifest
+
+	_base(&bad)
+	bad.peers[1].slot = bad.peers[0].slot
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_SLOT then return 101 end
+	_base(&bad)
+	bad.peers[0].slot = bad.viewer_slot
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_SLOT then return 102 end
+	_base(&bad)
+	bad.peers[0].slot = 254
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_SLOT then return 103 end
+	_base(&bad)
+	bad.viewer_slot = 254
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_VIEWER then return 104 end
+	_base(&bad)
+	_name(&bad.peers[1].name[0], "hub", 3)
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_NAME then return 105 end
+	_base(&bad)
+	_name(&bad.peers[0].name[0], "laptop", 6)
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_NAME then return 106 end
+	_base(&bad)
+	_name(&bad.peers[0].name[0], "Hub", 3)
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_NAME then return 107 end
+	_base(&bad)
+	_name(&bad.peers[0].name[0], "-hub", 4)
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_NAME then return 108 end
+	_base(&bad)
+	mem.zero(&bad.peers[0].name[0], 64)
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_NAME then return 109 end
+	_base(&bad)
+	local i: usize = 0
+	while i < 64 do
+		bad.peers[0].name[i] = 97
+		i += 1
+	end
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_NAME then return 110 end
+	_base(&bad)
+	_name(&bad.peers[0].name[0], "hub", 3)
+	bad.peers[0].name[4] = 1
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_NAME then return 111 end
+	_base(&bad)
+	mem.copy(&bad.peers[1].public_key[0], &bad.peers[0].public_key[0], 32)
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_KEY then return 112 end
+	_base(&bad)
+	mem.copy(&bad.peers[0].public_key[0], &bad.viewer_key[0], 32)
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_KEY then return 113 end
+	_base(&bad)
+	mem.zero(&bad.viewer_key[0], 32)
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_KEY then return 114 end
+	_base(&bad)
+	mem.zero(&bad.peers[1].public_key[0], 32)
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_KEY then return 115 end
+	_base(&bad)
+	bad.peers[0].endpoint.family = udp.AF_IPV6
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_ENDPOINT then return 116 end
+	_base(&bad)
+	bad.peers[0].endpoint.port = 0
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_ENDPOINT then return 117 end
+	_base(&bad)
+	bad.peers[0].endpoint.ip[0] = 0
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_ENDPOINT then return 118 end
+	_base(&bad)
+	bad.peers[0].endpoint.ip[0] = 224
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_ENDPOINT then return 119 end
+	_base(&bad)
+	bad.peers[0].endpoint.ip[4] = 1
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_ENDPOINT then return 120 end
+	_base(&bad)
+	bad.peers[0].endpoint._pad = 1
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_ENDPOINT then return 121 end
+	_base(&bad)
+	bad.peer_count = 254
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_INVALID then return 122 end
+	_base(&bad)
+	bad.revision = 0
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_REVISION then return 123 end
+	_base(&bad)
+	bad.road_id = 0
+	if manifest.sign(&bad, &seed[0]) ~= manifest.ERR_STATE then return 124 end
+
+	// Boundary: a 63-byte lowercase name is valid.
+	_base(&bad)
+	i = 0
+	while i < 63 do
+		bad.peers[0].name[i] = 97
+		i += 1
+	end
+	bad.peers[0].name[63] = 0
+	if manifest.sign(&bad, &seed[0]) ~= manifest.OK then return 125 end
+	if manifest.verify(&bad, &pub[0], 42) ~= manifest.OK then return 126 end
+	return 0
+end
+
+function _wire(): i64
+	if manifest.MAX_PEERS ~= 253 then return 201 end
+	if manifest.HEADER_SIZE ~= 128 then return 202 end
+	if manifest.PEER_SIZE ~= 103 then return 203 end
+	if manifest.TRAILER_SIZE ~= 96 then return 204 end
+	if manifest.wire_size(0) ~= 224 then return 205 end
+	if manifest.wire_size(2) ~= 430 then return 206 end
+	if manifest.wire_size(manifest.MAX_PEERS) ~= manifest.MAX_WIRE_BYTES then return 207 end
+	if manifest.wire_size(254) ~= 0 then return 208 end
+
+	local seed: [32]u8
+	local pub: [32]u8
+	_owner(&seed[0], &pub[0], 10)
+	local m: manifest.Manifest
+	_base(&m)
+	if manifest.sign(&m, &seed[0]) ~= manifest.OK then return 209 end
+	if manifest.encoded_size(&m) ~= 430 then return 210 end
+	local buf: [512]u8
+	if manifest.encode(&m, &buf[0], 429) ~= -1 then return 211 end
+	if manifest.encode(&m, &buf[0], 512) ~= 430 then return 212 end
+	local d: manifest.Manifest
+	if manifest.decode(nil, 430, &d) ~= manifest.ERR_INVALID then return 213 end
+	if manifest.decode(&buf[0], 430, &d) ~= manifest.OK then return 214 end
+	if d.road_id ~= 42 or d.revision ~= 1 or (d.viewer_slot as usize) ~= 5 then return 215 end
+	if d.peer_count ~= 2 then return 216 end
+	if not mem.eq(&d.viewer_name[0], "laptop", 6) or d.viewer_name[6] ~= 0 then return 217 end
+	if not mem.eq(&d.viewer_key[0], &m.viewer_key[0], 32) then return 218 end
+	if d.peers[0].slot ~= 0 or d.peers[1].slot ~= 200 then return 219 end
+	if not mem.eq(&d.peers[1].name[0], "phone", 5) then return 220 end
+	if not mem.eq(&d.peers[1].public_key[0], &m.peers[1].public_key[0], 32) then return 221 end
+	if not udp.addr_eq(&d.peers[0].endpoint, &m.peers[0].endpoint) then return 222 end
+	if not mem.eq(&d.digest[0], &m.digest[0], 32) then return 223 end
+	if not mem.eq(&d.signature[0], &m.signature[0], 64) then return 224 end
+	if manifest.peer_index(&d, 0) ~= 0 then return 225 end
+	if manifest.peer_index(&d, 200) ~= 1 then return 226 end
+	if manifest.peer_index(&d, 5) ~= -1 then return 227 end
+	if manifest.peer_index(&d, 254) ~= -1 then return 228 end
+	if manifest.verify_bytes(&buf[0], 430, &pub[0], 42, &d) ~= manifest.OK then return 229 end
+	if manifest.verify_bytes(&buf[0], 430, &pub[0], 43, &d) ~= manifest.ERR_STATE then return 230 end
+	if d.road_id ~= 0 or d.peer_count ~= 0 then return 231 end
+
+	// Malformed headers and lengths.
+	buf[0] ^= 1
+	if manifest.decode(&buf[0], 430, &d) ~= manifest.ERR_FORMAT then return 232 end
+	if manifest.encode(&m, &buf[0], 512) ~= 430 then return 233 end
+	buf[8] = 2
+	if manifest.decode(&buf[0], 430, &d) ~= manifest.ERR_FORMAT then return 234 end
+	if manifest.encode(&m, &buf[0], 512) ~= 430 then return 235 end
+	buf[10] = 1
+	if manifest.decode(&buf[0], 430, &d) ~= manifest.ERR_FORMAT then return 236 end
+	if manifest.encode(&m, &buf[0], 512) ~= 430 then return 237 end
+	buf[30] = 1
+	if manifest.decode(&buf[0], 430, &d) ~= manifest.ERR_FORMAT then return 238 end
+	if manifest.encode(&m, &buf[0], 512) ~= 430 then return 239 end
+	buf[29] = 254
+	if manifest.decode(&buf[0], 430, &d) ~= manifest.ERR_FORMAT then return 240 end
+	if manifest.encode(&m, &buf[0], 512) ~= 430 then return 241 end
+	if manifest.decode(&buf[0], 429, &d) ~= manifest.ERR_FORMAT then return 242 end
+	buf[430] = 0
+	if manifest.decode(&buf[0], 431, &d) ~= manifest.ERR_FORMAT then return 243 end
+	if manifest.encode(&m, &buf[0], 512) ~= 430 then return 244 end
+
+	// Non-canonical peer name padding is rejected at parse time.
+	buf[manifest.HEADER_SIZE + 1 + 4] = 1
+	if manifest.decode(&buf[0], 430, &d) ~= manifest.ERR_NAME then return 245 end
+	if manifest.encode(&m, &buf[0], 512) ~= 430 then return 246 end
+
+	// A valid tampered body decodes but fails digest authentication; tampered
+	// signature fails the Ed25519 check and wipes the output view.
+	buf[manifest.HEADER_SIZE + 97] = 193
+	if manifest.verify_bytes(&buf[0], 430, &pub[0], 42, &d) ~= manifest.ERR_DIGEST then return 247 end
+	if d.road_id ~= 0 or d.peer_count ~= 0 then return 248 end
+	if manifest.encode(&m, &buf[0], 512) ~= 430 then return 249 end
+	buf[429] ^= 1
+	if manifest.verify_bytes(&buf[0], 430, &pub[0], 42, &d) ~= manifest.ERR_SIGNATURE then return 250 end
+	if d.road_id ~= 0 or d.peer_count ~= 0 then return 251 end
+
+	// encode refuses structurally invalid content.
+	local bad: manifest.Manifest
+	mem.copy(&bad as *u8, &m as *const u8, sizeof(manifest.Manifest))
+	bad.peers[1].name[0] = bad.peers[0].name[0]
+	_name(&bad.peers[1].name[0], "hub", 3)
+	if manifest.encode(&bad, &buf[0], 512) ~= -1 then return 252 end
+	return 0
+end
+
+function _rollback(): i64
+	local seed: [32]u8
+	local pub: [32]u8
+	_owner(&seed[0], &pub[0], 10)
+	local m1: manifest.Manifest
+	_base(&m1)
+	if manifest.sign(&m1, &seed[0]) ~= manifest.OK then return 301 end
+	local m1_alt: manifest.Manifest
+	mem.copy(&m1_alt as *u8, &m1 as *const u8, sizeof(manifest.Manifest))
+	m1_alt.peers[0].endpoint.port = 51899
+	if manifest.sign(&m1_alt, &seed[0]) ~= manifest.OK then return 302 end
+	local m2: manifest.Manifest
+	mem.copy(&m2 as *u8, &m1 as *const u8, sizeof(manifest.Manifest))
+	m2.revision = 2
+	if manifest.sign(&m2, &seed[0]) ~= manifest.OK then return 303 end
+	local m2_alt: manifest.Manifest
+	mem.copy(&m2_alt as *u8, &m2 as *const u8, sizeof(manifest.Manifest))
+	_name(&m2_alt.peers[0].name[0], "hub2", 4)
+	if manifest.sign(&m2_alt, &seed[0]) ~= manifest.OK then return 304 end
+	local m3: manifest.Manifest
+	mem.copy(&m3 as *u8, &m2 as *const u8, sizeof(manifest.Manifest))
+	m3.revision = 3
+	m3.peers[1].endpoint.port = 51822
+	if manifest.sign(&m3, &seed[0]) ~= manifest.OK then return 305 end
+	if mem.eq(&m1.digest[0], &m1_alt.digest[0], 32) then return 306 end
+	if mem.eq(&m2.digest[0], &m2_alt.digest[0], 32) then return 307 end
+
+	local rb: manifest.Rollback
+	mem.zero(&rb as *u8, sizeof(manifest.Rollback))
+	if manifest.reset_rollback(nil) then return 308 end
+	if not manifest.reset_rollback(&rb) then return 309 end
+
+	// Rejected deliveries never initialize or mutate the rollback record.
+	if manifest.accept_for(&rb, &m1, &pub[0], 42, 6, &m1.viewer_key[0]) ~= manifest.ERR_VIEWER then return 310 end
+	if rb.revision ~= 0 then return 311 end
+	if manifest.accept_for(&rb, &m1, &pub[0], 42, 5, &m1.viewer_key[0]) ~= manifest.OK then return 312 end
+	if rb.road_id ~= 42 or rb.revision ~= 1 then return 313 end
+	if not mem.eq(&rb.digest[0], &m1.digest[0], 32) then return 314 end
+	if manifest.accept_for(&rb, &m1, &pub[0], 42, 5, &m1.viewer_key[0]) ~= manifest.OK then return 315 end
+	if rb.revision ~= 1 then return 316 end
+
+	// Same revision with a different digest is a split/rollback attempt.
+	if manifest.accept(&rb, &m1_alt, &pub[0], 42) ~= manifest.ERR_ROLLBACK then return 317 end
+	if rb.revision ~= 1 or not mem.eq(&rb.digest[0], &m1.digest[0], 32) then return 318 end
+	if manifest.accept(&rb, &m2, &pub[0], 42) ~= manifest.OK then return 319 end
+	if rb.revision ~= 2 or not mem.eq(&rb.digest[0], &m2.digest[0], 32) then return 320 end
+	if manifest.accept(&rb, &m1, &pub[0], 42) ~= manifest.ERR_ROLLBACK then return 321 end
+	if manifest.accept(&rb, &m2_alt, &pub[0], 42) ~= manifest.ERR_ROLLBACK then return 322 end
+	if rb.revision ~= 2 or not mem.eq(&rb.digest[0], &m2.digest[0], 32) then return 323 end
+
+	// Cross-Road views and wrong local identity are rejected without mutation.
+	local other: manifest.Manifest
+	mem.copy(&other as *u8, &m2 as *const u8, sizeof(manifest.Manifest))
+	other.road_id = 43
+	other.revision = 3
+	if manifest.sign(&other, &seed[0]) ~= manifest.OK then return 324 end
+	if manifest.accept(&rb, &other, &pub[0], 43) ~= manifest.ERR_STATE then return 325 end
+	if manifest.accept(&rb, &other, &pub[0], 42) ~= manifest.ERR_STATE then return 326 end
+	if manifest.accept_for(&rb, &m3, &pub[0], 42, 5, &m1.peers[0].public_key[0]) ~= manifest.ERR_VIEWER then return 327 end
+	if rb.road_id ~= 42 or rb.revision ~= 2 then return 328 end
+
+	// Wrong owner signature fails before rollback state is touched.
+	local other_seed: [32]u8
+	local other_pub: [32]u8
+	_owner(&other_seed[0], &other_pub[0], 180)
+	local forged: manifest.Manifest
+	mem.copy(&forged as *u8, &m3 as *const u8, sizeof(manifest.Manifest))
+	if manifest.sign(&forged, &other_seed[0]) ~= manifest.OK then return 329 end
+	if manifest.accept(&rb, &forged, &pub[0], 42) ~= manifest.ERR_SIGNATURE then return 330 end
+	if rb.revision ~= 2 then return 331 end
+
+	if manifest.accept_for(&rb, &m3, &pub[0], 42, 5, &m1.viewer_key[0]) ~= manifest.OK then return 332 end
+	if rb.revision ~= 3 or not mem.eq(&rb.digest[0], &m3.digest[0], 32) then return 333 end
+
+	// Reset makes the record fresh again.
+	if not manifest.reset_rollback(&rb) then return 334 end
+	if rb.road_id ~= 0 or rb.revision ~= 0 then return 335 end
+	if manifest.accept(&rb, &m1, &pub[0], 42) ~= manifest.OK then return 336 end
+
+	// Wire-level accept_bytes updates only on full success and zeroes out on failure.
+	if not manifest.reset_rollback(&rb) then return 337 end
+	local buf: [512]u8
+	if manifest.encode(&m1, &buf[0], 512) ~= 430 then return 338 end
+	local out: manifest.Manifest
+	if manifest.accept_bytes(&rb, &buf[0], 430, &pub[0], 42, 5, &m1.viewer_key[0], &out) ~= manifest.OK then return 339 end
+	if rb.revision ~= 1 or out.peer_count ~= 2 or (out.viewer_slot as usize) ~= 5 then return 340 end
+	if manifest.encode(&m1_alt, &buf[0], 512) ~= 430 then return 341 end
+	if manifest.accept_bytes(&rb, &buf[0], 430, &pub[0], 42, 5, &m1.viewer_key[0], &out) ~= manifest.ERR_ROLLBACK then return 342 end
+	if rb.revision ~= 1 or not mem.eq(&rb.digest[0], &m1.digest[0], 32) then return 343 end
+	if out.road_id ~= 0 or out.peer_count ~= 0 then return 344 end
+	if manifest.encode(&m2, &buf[0], 512) ~= 430 then return 345 end
+	buf[429] ^= 1
+	if manifest.accept_bytes(&rb, &buf[0], 430, &pub[0], 42, 5, &m1.viewer_key[0], &out) ~= manifest.ERR_SIGNATURE then return 346 end
+	if rb.revision ~= 1 or out.road_id ~= 0 then return 347 end
+	if manifest.encode(&m2, &buf[0], 512) ~= 430 then return 348 end
+	if manifest.accept_bytes(&rb, &buf[0], 430, &pub[0], 42, 6, &m1.viewer_key[0], &out) ~= manifest.ERR_VIEWER then return 349 end
+	if rb.revision ~= 1 or out.road_id ~= 0 then return 350 end
+	return 0
+end
+
+function _state_case(): i64
+	local s: state.State
+	mem.zero(&s as *u8, sizeof(state.State))
+	if state.initialize(&s, 42, false, false) ~= state.OK then return 401 end
+	local k0: [32]u8
+	local k1: [32]u8
+	local k2: [32]u8
+	local k4: [32]u8
+	local k5: [32]u8
+	_fill_bytes(&k0[0], 17)
+	_fill_bytes(&k1[0], 71)
+	_fill_bytes(&k2[0], 133)
+	_fill_bytes(&k4[0], 190)
+	_fill_bytes(&k5[0], 220)
+	local e0: udp.UdpAddr
+	local e1: udp.UdpAddr
+	local e2: udp.UdpAddr
+	local e4: udp.UdpAddr
+	local e5: udp.UdpAddr
+	_endpoint(&e0, 192, 0, 2, 10, 51820)
+	_endpoint(&e1, 192, 0, 2, 20, 51821)
+	_endpoint(&e2, 192, 0, 2, 30, 51822)
+	_endpoint(&e4, 192, 0, 2, 40, 51824)
+	_endpoint(&e5, 192, 0, 2, 50, 51825)
+	local slot: usize = 0
+	if state.register_node(&s, "laptop", 6, &k0[0], &e0, 100, true, &slot) ~= state.OK or slot ~= 0 then return 402 end
+	if state.approve(&s, 0) ~= state.OK then return 403 end
+	if state.register_node(&s, "desk", 4, &k1[0], &e1, 100, true, &slot) ~= state.OK or slot ~= 1 then return 404 end
+	if state.approve(&s, 1) ~= state.OK then return 405 end
+	if state.register_node(&s, "phone", 5, &k2[0], &e2, 100, true, &slot) ~= state.OK or slot ~= 2 then return 406 end
+	if state.approve(&s, 2) ~= state.OK then return 407 end
+	if state.register_node(&s, "pending", 7, &k4[0], &e4, 100, true, &slot) ~= state.OK or slot ~= 3 then return 408 end
+	if state.grant(&s, 0, 1) ~= state.OK then return 409 end
+
+	local seed: [32]u8
+	local pub: [32]u8
+	_owner(&seed[0], &pub[0], 10)
+	local m: manifest.Manifest
+	if manifest.issue_for_state(&s, 0, 7, &seed[0], &m) ~= manifest.OK then return 410 end
+	if manifest.verify(&m, &pub[0], 42) ~= manifest.OK then return 411 end
+	if manifest.verify_for(&m, &pub[0], 42, 0, &k0[0]) ~= manifest.OK then return 412 end
+	if m.road_id ~= 42 or m.revision ~= 7 or (m.viewer_slot as usize) ~= 0 then return 413 end
+	if m.peer_count ~= 1 then return 414 end
+	if not mem.eq(&m.viewer_name[0], "laptop", 6) then return 415 end
+	if not mem.eq(&m.viewer_key[0], &k0[0], 32) then return 416 end
+	if m.peers[0].slot ~= 1 or not mem.eq(&m.peers[0].name[0], "desk", 4) then return 417 end
+	if not mem.eq(&m.peers[0].public_key[0], &k1[0], 32) then return 418 end
+	if not udp.addr_eq(&m.peers[0].endpoint, &e1) then return 419 end
+	if m.peers[0].endpoint.family ~= udp.AF_IPV4 or m.peers[0].endpoint.port ~= 51821 then return 420 end
+	if manifest.peer_index(&m, 1) ~= 0 or manifest.peer_index(&m, 2) ~= -1 then return 421 end
+
+	// The directed grant is one-way: slot 1 sees no peers until granted.
+	local m1: manifest.Manifest
+	if manifest.issue_for_state(&s, 1, 7, &seed[0], &m1) ~= manifest.OK then return 422 end
+	if manifest.verify(&m1, &pub[0], 42) ~= manifest.OK then return 423 end
+	if m1.peer_count ~= 0 then return 424 end
+	if state.grant(&s, 1, 0) ~= state.OK then return 425 end
+	if manifest.issue_for_state(&s, 1, 7, &seed[0], &m1) ~= manifest.OK then return 426 end
+	if m1.peer_count ~= 1 or m1.peers[0].slot ~= 0 then return 427 end
+	if not mem.eq(&m1.peers[0].name[0], "laptop", 6) then return 428 end
+
+	// Peers are ordered by ascending slot.
+	if state.grant(&s, 0, 2) ~= state.OK then return 429 end
+	if manifest.issue_for_state(&s, 0, 8, &seed[0], &m) ~= manifest.OK then return 430 end
+	if m.peer_count ~= 2 then return 431 end
+	if m.peers[0].slot ~= 1 or m.peers[1].slot ~= 2 then return 432 end
+	if m.revision ~= 8 then return 433 end
+
+	// Invalid callers/outputs are rejected and out is zeroed.
+	local bad: manifest.Manifest
+	mem.zero(&bad as *u8, sizeof(manifest.Manifest))
+	bad.road_id = 99
+	if manifest.issue_for_state(&s, 0, 0, &seed[0], &bad) ~= manifest.ERR_REVISION then return 434 end
+	if bad.road_id ~= 0 then return 435 end
+	bad.road_id = 99
+	if manifest.issue_for_state(&s, 254, 7, &seed[0], &bad) ~= manifest.ERR_VIEWER then return 436 end
+	if bad.road_id ~= 0 then return 437 end
+	bad.road_id = 99
+	if manifest.issue_for_state(&s, 3, 7, &seed[0], &bad) ~= manifest.ERR_VIEWER then return 438 end
+	if bad.road_id ~= 0 then return 439 end
+	if manifest.issue_for_state(&s, 0, 7, &seed[0], nil) ~= manifest.ERR_INVALID then return 440 end
+	if manifest.issue_for_state(nil, 0, 7, &seed[0], &bad) ~= manifest.ERR_INVALID then return 441 end
+	if manifest.issue_for_state(&s, 0, 7, nil, &bad) ~= manifest.ERR_INVALID then return 442 end
+
+	// A legacy enrolled slot without a registered name cannot be issued.
+	if state.invite(&s, 4) ~= state.OK then return 443 end
+	local invite: [32]u8
+	mem.copy(&invite[0], &s.slots[4].invitation[0], 32)
+	if state.enroll(&s, 4, &invite[0], &k5[0], &e5) ~= state.OK then return 444 end
+	if state.approve(&s, 4) ~= state.OK then return 445 end
+	if manifest.issue_for_state(&s, 4, 7, &seed[0], &bad) ~= manifest.ERR_NAME then return 446 end
+	if bad.road_id ~= 0 then return 447 end
+
+	// An issued state view feeds the persistent local rollback record.
+	local rb: manifest.Rollback
+	mem.zero(&rb as *u8, sizeof(manifest.Rollback))
+	local buf: [512]u8
+	if manifest.encode(&m, &buf[0], 512) ~= 430 then return 448 end
+	if manifest.accept_bytes(&rb, &buf[0], 430, &pub[0], 42, 0, &k0[0], &bad) ~= manifest.OK then return 449 end
+	if rb.revision ~= 8 or bad.peer_count ~= 2 then return 450 end
+	return 0
+end
+
+export function run(): i64
+	local rc = _sign_verify()
+	if rc ~= 0 then return rc end
+	rc = _validation()
+	if rc ~= 0 then return rc end
+	rc = _wire()
+	if rc ~= 0 then return rc end
+	rc = _rollback()
+	if rc ~= 0 then return rc end
+	rc = _state_case()
+	if rc ~= 0 then return rc end
+	return 0
+end
+
+end

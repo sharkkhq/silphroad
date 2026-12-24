@@ -1,0 +1,559 @@
+// src/road/manifest.hydro — Owner-signed standalone per-device membership views.
+//
+// A view is a self-contained, canonical binary document addressed to one device
+// (viewer slot, canonical name and 32-byte node public key). It lists the
+// approved peers visible to that viewer under the Road's directed grants, each
+// with its slot, canonical name, node public key and an IPv4 UDP endpoint hint.
+//
+// The owner signs every view directly with RFC 8032 Ed25519 from Sapphire's
+// std/crypto/ed25519.asm. Verifiers pin the 32-byte owner public key out of
+// band; there is no delegate certificate, parent view, member signature or
+// recursive chain — a view is valid only under the pinned owner key.
+//
+// Wire format (all multi-byte integers little-endian, no implicit padding):
+//   header (128 bytes):
+//     [0..8)    magic "SLPHVIEW"
+//     [8..10)   wire version = 1 (u16)
+//     [10..12)  flags = 0 (u16; nonzero is rejected; no extensions/delegation)
+//     [12..20)  road_id (u64, nonzero)
+//     [20..28)  revision (u64, nonzero)
+//     [28]      viewer_slot (u8, 0..253)
+//     [29]      peer_count (u8, 0..253)
+//     [30..32)  reserved = 0 (u16)
+//     [32..96)  viewer_name ([64]u8, lowercase [a-z0-9-] NUL-terminated, zero-padded)
+//     [96..128) viewer_key ([32]u8, nonzero)
+//   peer_count records (103 bytes each):
+//     [0]       slot (u8, 0..253, != viewer_slot, unique)
+//     [1..65)   name ([64]u8, canonical, unique)
+//     [65..97)  public_key ([32]u8, nonzero, unique)
+//     [97..101) IPv4 address bytes (u8 x4; first octet 1..223)
+//     [101..103) UDP port (u16, nonzero)
+//   trailer (96 bytes):
+//     digest [32]u8    = SHA-256(canonical header || peer records)
+//     signature [64]u8 = Ed25519(owner_seed, "SILPHROAD-VIEW1\0" || digest)
+//
+// Verification requires: a valid pinned owner Ed25519 key, exact wire length,
+// digest match, canonical unique slots/names/keys, valid IPv4 UDP hints, and a
+// signature over the domain-separated digest. accept()/accept_for() add
+// revision/digest rollback protection: revisions are monotonic for one Road,
+// re-delivering the exact accepted revision+digest is idempotent, an older
+// revision or the same revision with a different digest is rejected without
+// changing the rollback record.
+//
+// Owner CLI: fill a Manifest (or call issue_for_state), call sign(), then
+// encode() into a caller-owned buffer (encoded_size()/MAX_WIRE_BYTES bound it).
+// Device: decode(), then accept_for()/accept_bytes() with the pinned owner key,
+// Road ID, local viewer slot/key and persistent Rollback record.
+
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/net/udp.asm" as udp
+import "std/crypto/sha256.asm" as sha
+import "std/crypto/ed25519.asm" as ed25519
+import "road.asm" as membership
+import "state.asm" as state
+
+export const MAX_PEERS: usize = 253
+export const HEADER_SIZE: usize = 128
+export const PEER_SIZE: usize = 103
+export const DIGEST_SIZE: usize = 32
+export const SIGNATURE_SIZE: usize = 64
+export const TRAILER_SIZE: usize = 96
+export const MAX_WIRE_BYTES: usize = HEADER_SIZE + MAX_PEERS * PEER_SIZE + TRAILER_SIZE
+export const WIRE_VERSION: u16 = 1
+
+export const OK: i64 = 0
+export const ERR_INVALID: i64 = -1      // nil pointer or out-of-range count/argument
+export const ERR_STATE: i64 = -2        // Road ID mismatch or rollback tied to another Road
+export const ERR_NAME: i64 = -3         // invalid, missing, non-canonical or duplicate name
+export const ERR_KEY: i64 = -4          // zero/duplicate member key or invalid owner key
+export const ERR_ENDPOINT: i64 = -5     // invalid IPv4 UDP endpoint hint
+export const ERR_VIEWER: i64 = -6       // invalid viewer slot or local identity mismatch
+export const ERR_SLOT: i64 = -7         // out-of-range or duplicate slot
+export const ERR_REVISION: i64 = -8     // zero revision
+export const ERR_DIGEST: i64 = -9       // body digest mismatch
+export const ERR_SIGNATURE: i64 = -10   // owner Ed25519 signature failed
+export const ERR_ROLLBACK: i64 = -11    // stale revision or same-revision split digest
+export const ERR_FORMAT: i64 = -12      // malformed wire magic/version/flags/length
+
+export struct Peer
+	slot: u8
+	name: [64]u8
+	public_key: [32]u8
+	endpoint: udp.UdpAddr
+end
+
+export struct Manifest
+	road_id: u64
+	revision: u64
+	viewer_slot: u8
+	viewer_name: [64]u8
+	viewer_key: [32]u8
+	peer_count: usize
+	peers: [MAX_PEERS]Peer
+	digest: [32]u8
+	signature: [64]u8
+end
+
+// Persistent rollback record. A zeroed record is fresh; reset_rollback() clears it.
+export struct Rollback
+	road_id: u64
+	revision: u64
+	digest: [32]u8
+end
+
+region text
+
+function _put_u16(dst: *u8, off: usize, v: u16)
+	dst[off] = (v & 0xFF) as u8
+	dst[off + 1] = ((v >> 8) & 0xFF) as u8
+end
+
+function _get_u16(src: *const u8, off: usize): u16
+	return (src[off] as u16) | ((src[off + 1] as u16) << 8)
+end
+
+function _put_u64(dst: *u8, off: usize, v: u64)
+	local i: usize = 0
+	while i < 8 do
+		dst[off + i] = ((v >> ((i * 8) as u64)) & 0xFF) as u8
+		i += 1
+	end
+end
+
+function _get_u64(src: *const u8, off: usize): u64
+	local v: u64 = 0
+	local i: usize = 0
+	while i < 8 do
+		v |= (src[off + i] as u64) << ((i * 8) as u64)
+		i += 1
+	end
+	return v
+end
+
+function _key_zero(k: *const u8): bool
+	local acc: u8 = 0
+	local i: usize = 0
+	while i < 32 do
+		acc |= k[i]
+		i += 1
+	end
+	return acc == 0
+end
+
+// Reject all-zero, non-canonical and small-order Ed25519 public keys so a
+// pinned owner key cannot be the identity/torsion point. Member keys are
+// Curve25519 node keys and are checked separately for nonzero/unique only.
+function _valid_ed25519_pubkey(pub: *const u8): bool
+	local w0: u64 = _get_u64(pub, 0)
+	local w1: u64 = _get_u64(pub, 8)
+	local w2: u64 = _get_u64(pub, 16)
+	local w3: u64 = _get_u64(pub, 24) & 0x7FFFFFFFFFFFFFFF
+	if w0 <= 1 and w1 == 0 and w2 == 0 and w3 == 0 then return false end
+	if w0 >= 0xFFFFFFFFFFFFFFEC and w1 == 0xFFFFFFFFFFFFFFFF and
+		w2 == 0xFFFFFFFFFFFFFFFF and w3 == 0x7FFFFFFFFFFFFFFF then
+		return false
+	end
+	if w0 == 0x4FD84D3D706A17C7 and w1 == 0x0F67100D760B3CBA and
+		w2 == 0xC6CC392CFA53202A and w3 == 0x7A03AC9277FDC74E then
+		return false
+	end
+	if w0 == 0xB027B2C28F95E826 and w1 == 0xF098EFF289F4C345 and
+		w2 == 0x3933C6D305ACDFD5 and w3 == 0x05FC536D880238B1 then
+		return false
+	end
+	return true
+end
+
+function _name_field_ok(name: *const u8): bool
+	local zero: usize = 64
+	local i: usize = 0
+	while i < 64 do
+		if name[i] == 0 then
+			zero = i
+			break
+		end
+		i += 1
+	end
+	if zero == 64 or zero == 0 then return false end
+	local j: usize = zero
+	while j < 64 do
+		if name[j] ~= 0 then return false end
+		j += 1
+	end
+	return state.valid_name(name, zero)
+end
+
+function _endpoint_ok(e: *const udp.UdpAddr): bool
+	if e.family ~= udp.AF_IPV4 or e.port == 0 then return false end
+	if e.ip[0] == 0 or e.ip[0] >= 224 then return false end
+	if e._pad ~= 0 then return false end
+	local i: usize = 4
+	while i < 16 do
+		if e.ip[i] ~= 0 then return false end
+		i += 1
+	end
+	return true
+end
+
+// Validate all semantic invariants of an in-memory view except its digest and
+// signature. Used by sign(), verify(), decode() and encode().
+function _validate_content(m: *const Manifest): i64
+	if m == nil then return ERR_INVALID end
+	if m.road_id == 0 then return ERR_STATE end
+	if m.revision == 0 then return ERR_REVISION end
+	if m.peer_count > MAX_PEERS then return ERR_INVALID end
+	if (m.viewer_slot as usize) >= state.SLOTS then return ERR_VIEWER end
+	if not _name_field_ok(&m.viewer_name[0]) then return ERR_NAME end
+	if _key_zero(&m.viewer_key[0]) then return ERR_KEY end
+	local i: usize = 0
+	while i < m.peer_count do
+		local p = &m.peers[i]
+		if (p.slot as usize) >= state.SLOTS then return ERR_SLOT end
+		if p.slot == m.viewer_slot then return ERR_SLOT end
+		if not _name_field_ok(&p.name[0]) then return ERR_NAME end
+		if _key_zero(&p.public_key[0]) then return ERR_KEY end
+		if not _endpoint_ok(&p.endpoint) then return ERR_ENDPOINT end
+		if mem.eq(&p.name[0], &m.viewer_name[0], 64) then return ERR_NAME end
+		if mem.eq(&p.public_key[0], &m.viewer_key[0], 32) then return ERR_KEY end
+		local j: usize = 0
+		while j < i do
+			local q = &m.peers[j]
+			if q.slot == p.slot then return ERR_SLOT end
+			if mem.eq(&q.name[0], &p.name[0], 64) then return ERR_NAME end
+			if mem.eq(&q.public_key[0], &p.public_key[0], 32) then return ERR_KEY end
+			j += 1
+		end
+		i += 1
+	end
+	return OK
+end
+
+function _pack_header(m: *const Manifest, dst: *u8)
+	mem.copy(dst, "SLPHVIEW", 8)
+	_put_u16(dst, 8, WIRE_VERSION)
+	_put_u16(dst, 10, 0)
+	_put_u64(dst, 12, m.road_id)
+	_put_u64(dst, 20, m.revision)
+	dst[28] = m.viewer_slot
+	dst[29] = m.peer_count as u8
+	_put_u16(dst, 30, 0)
+	mem.copy(&dst[32], &m.viewer_name[0], 64)
+	mem.copy(&dst[96], &m.viewer_key[0], 32)
+end
+
+function _pack_peer(p: *const Peer, dst: *u8)
+	dst[0] = p.slot
+	mem.copy(&dst[1], &p.name[0], 64)
+	mem.copy(&dst[65], &p.public_key[0], 32)
+	dst[97] = p.endpoint.ip[0]
+	dst[98] = p.endpoint.ip[1]
+	dst[99] = p.endpoint.ip[2]
+	dst[100] = p.endpoint.ip[3]
+	_put_u16(dst, 101, p.endpoint.port)
+end
+
+function _body_digest(m: *const Manifest, out: *u8)
+	local ctx: sha.Sha256Ctx
+	local hdr: [HEADER_SIZE]u8
+	local peer: [PEER_SIZE]u8
+	sha.init(&ctx)
+	_pack_header(m, &hdr[0])
+	sha.update(&ctx, &hdr[0], HEADER_SIZE)
+	local i: usize = 0
+	while i < m.peer_count do
+		_pack_peer(&m.peers[i], &peer[0])
+		sha.update(&ctx, &peer[0], PEER_SIZE)
+		i += 1
+	end
+	sha.finish(&ctx, out)
+end
+
+function _fill_sign_message(digest: *const u8, out48: *u8)
+	mem.copy(out48, "SILPHROAD-VIEW1", 15)
+	out48[15] = 0
+	mem.copy(&out48[16], digest, DIGEST_SIZE)
+end
+
+function _fail_out(out: *Manifest, err: i64): i64
+	mem.zero(out as *u8, sizeof(Manifest))
+	return err
+end
+
+// Sign a structurally valid view in place with the owner's 32-byte Ed25519 seed.
+// Computes digest over the canonical body and writes digest + signature. The
+// owner public key is derived from the seed; callers must also pin it on the
+// verifier. Returns OK or a validation error; digest/signature are cleared first.
+export function sign(m: *Manifest, owner_seed: *const u8): i64
+	if m == nil or owner_seed == nil then return ERR_INVALID end
+	mem.zero(&m.digest[0], DIGEST_SIZE)
+	mem.zero(&m.signature[0], SIGNATURE_SIZE)
+	local rc = _validate_content(m)
+	if rc ~= OK then return rc end
+	local pub: [32]u8
+	ed25519.pubkey(&pub[0], owner_seed)
+	if not _valid_ed25519_pubkey(&pub[0]) then return ERR_KEY end
+	_body_digest(m, &m.digest[0])
+	local msg: [48]u8
+	_fill_sign_message(&m.digest[0], &msg[0])
+	local sp: ed25519.SignParams
+	sp.sig = (&m.signature[0]) as u64
+	sp.msg = (&msg[0]) as u64
+	sp.msg_len = 48
+	sp.seed = owner_seed as u64
+	sp.pub = (&pub[0]) as u64
+	ed25519.sign(&sp)
+	return OK
+end
+
+// Build and sign a view for `viewer` from Road coordinator state. Membership
+// comes from approved enrolled slots with a directed viewer->peer grant and
+// membership.visible(); peers are emitted in ascending slot order. Every
+// included member (including the viewer) must have a valid registered name.
+export function issue_for_state(s: *const state.State, viewer: usize, revision: u64, owner_seed: *const u8, out: *Manifest): i64
+	if out == nil then return ERR_INVALID end
+	mem.zero(out as *u8, sizeof(Manifest))
+	if s == nil or owner_seed == nil then return _fail_out(out, ERR_INVALID) end
+	if s.road_id == 0 then return _fail_out(out, ERR_STATE) end
+	if revision == 0 then return _fail_out(out, ERR_REVISION) end
+	if viewer >= state.SLOTS then return _fail_out(out, ERR_VIEWER) end
+	if not s.slots[viewer].enrolled or not s.slots[viewer].approved then
+		return _fail_out(out, ERR_VIEWER)
+	end
+	local viewer_member: membership.Member
+	viewer_member.road_id = s.road_id
+	viewer_member.node_id = (viewer + 1) as u64
+	viewer_member.approved = true
+	out.road_id = s.road_id
+	out.revision = revision
+	out.viewer_slot = viewer as u8
+	mem.copy(&out.viewer_name[0], &s.registrations[viewer].name[0], 64)
+	mem.copy(&out.viewer_key[0], &s.slots[viewer].public_key[0], 32)
+	local count: usize = 0
+	local i: usize = 0
+	while i < state.SLOTS do
+		if i ~= viewer and s.slots[i].enrolled and s.slots[i].approved then
+			local peer_member: membership.Member
+			peer_member.road_id = s.road_id
+			peer_member.node_id = (i + 1) as u64
+			peer_member.approved = true
+			if membership.visible(&viewer_member, &peer_member, state._is_granted(s, viewer, i)) then
+				if count >= MAX_PEERS then return _fail_out(out, ERR_INVALID) end
+				local p = &out.peers[count]
+				p.slot = i as u8
+				mem.copy(&p.name[0], &s.registrations[i].name[0], 64)
+				mem.copy(&p.public_key[0], &s.slots[i].public_key[0], 32)
+				mem.copy(&p.endpoint as *u8, &s.slots[i].endpoint as *const u8, sizeof(udp.UdpAddr))
+				count += 1
+			end
+		end
+		i += 1
+	end
+	out.peer_count = count
+	local rc = sign(out, owner_seed)
+	if rc ~= OK then return _fail_out(out, rc) end
+	return OK
+end
+
+// Total canonical wire bytes for a given peer count, or 0 when > MAX_PEERS.
+export function wire_size(peer_count: usize): usize
+	if peer_count > MAX_PEERS then return 0 end
+	return HEADER_SIZE + peer_count * PEER_SIZE + TRAILER_SIZE
+end
+
+export function encoded_size(m: *const Manifest): usize
+	if m == nil or m.peer_count > MAX_PEERS then return 0 end
+	return wire_size(m.peer_count)
+end
+
+// Serialize a signed view to canonical wire bytes. Returns bytes written or -1
+// on invalid content or insufficient capacity. Encoding does not authenticate;
+// callers should sign() first and verifiers use verify()/accept().
+export function encode(m: *const Manifest, out: *u8, cap: usize): isize
+	if m == nil or out == nil then return -1 end
+	if _validate_content(m) ~= OK then return -1 end
+	local size = wire_size(m.peer_count)
+	if size == 0 or cap < size then return -1 end
+	local hdr: [HEADER_SIZE]u8
+	_pack_header(m, &hdr[0])
+	mem.copy(out, &hdr[0], HEADER_SIZE)
+	local pos: usize = HEADER_SIZE
+	local peer: [PEER_SIZE]u8
+	local i: usize = 0
+	while i < m.peer_count do
+		_pack_peer(&m.peers[i], &peer[0])
+		mem.copy(&out[pos], &peer[0], PEER_SIZE)
+		pos += PEER_SIZE
+		i += 1
+	end
+	mem.copy(&out[pos], &m.digest[0], DIGEST_SIZE)
+	pos += DIGEST_SIZE
+	mem.copy(&out[pos], &m.signature[0], SIGNATURE_SIZE)
+	pos += SIGNATURE_SIZE
+	return pos as isize
+end
+
+function _decode_into(data: *const u8, len: usize, out: *Manifest): i64
+	if len < HEADER_SIZE + TRAILER_SIZE then return ERR_FORMAT end
+	if not mem.eq(data, "SLPHVIEW", 8) then return ERR_FORMAT end
+	if _get_u16(data, 8) ~= WIRE_VERSION then return ERR_FORMAT end
+	if _get_u16(data, 10) ~= 0 then return ERR_FORMAT end
+	if _get_u16(data, 30) ~= 0 then return ERR_FORMAT end
+	local n = data[29] as usize
+	if n > MAX_PEERS then return ERR_FORMAT end
+	if wire_size(n) ~= len then return ERR_FORMAT end
+	out.road_id = _get_u64(data, 12)
+	out.revision = _get_u64(data, 20)
+	out.viewer_slot = data[28]
+	out.peer_count = n
+	mem.copy(&out.viewer_name[0], &data[32], 64)
+	mem.copy(&out.viewer_key[0], &data[96], 32)
+	local pos: usize = HEADER_SIZE
+	local i: usize = 0
+	while i < n do
+		local p = &out.peers[i]
+		p.slot = data[pos]
+		mem.copy(&p.name[0], &data[pos + 1], 64)
+		mem.copy(&p.public_key[0], &data[pos + 65], 32)
+		mem.zero(&p.endpoint as *u8, sizeof(udp.UdpAddr))
+		p.endpoint.ip[0] = data[pos + 97]
+		p.endpoint.ip[1] = data[pos + 98]
+		p.endpoint.ip[2] = data[pos + 99]
+		p.endpoint.ip[3] = data[pos + 100]
+		p.endpoint.port = _get_u16(data, pos + 101)
+		p.endpoint.family = udp.AF_IPV4
+		p.endpoint._pad = 0
+		pos += PEER_SIZE
+		i += 1
+	end
+	mem.copy(&out.digest[0], &data[pos], DIGEST_SIZE)
+	pos += DIGEST_SIZE
+	mem.copy(&out.signature[0], &data[pos], SIGNATURE_SIZE)
+	pos += SIGNATURE_SIZE
+	if pos ~= len then return ERR_FORMAT end
+	return _validate_content(out)
+end
+
+// Parse canonical wire bytes into out. Does not check digest or signature;
+// call verify()/verify_bytes() or accept()/accept_bytes() before trusting it.
+// out is zeroed on every failure.
+export function decode(data: *const u8, len: usize, out: *Manifest): i64
+	if out == nil then return ERR_INVALID end
+	mem.zero(out as *u8, sizeof(Manifest))
+	if data == nil then return ERR_INVALID end
+	local rc = _decode_into(data, len, out)
+	if rc ~= OK then mem.zero(out as *u8, sizeof(Manifest)) end
+	return rc
+end
+
+// Validate semantics, digest and pinned owner Ed25519 signature for road_id.
+export function verify(m: *const Manifest, owner_pub: *const u8, road_id: u64): i64
+	if m == nil or owner_pub == nil then return ERR_INVALID end
+	if road_id == 0 then return ERR_STATE end
+	if not _valid_ed25519_pubkey(owner_pub) then return ERR_KEY end
+	local rc = _validate_content(m)
+	if rc ~= OK then return rc end
+	if m.road_id ~= road_id then return ERR_STATE end
+	local digest: [32]u8
+	_body_digest(m, &digest[0])
+	if not mem.ct_eq(&digest[0], &m.digest[0], DIGEST_SIZE) then return ERR_DIGEST end
+	local msg: [48]u8
+	_fill_sign_message(&digest[0], &msg[0])
+	if not ed25519.verify(&m.signature[0], &msg[0], 48, owner_pub) then
+		return ERR_SIGNATURE
+	end
+	return OK
+end
+
+// verify() plus per-device binding to the local viewer slot and 32-byte key.
+export function verify_for(m: *const Manifest, owner_pub: *const u8, road_id: u64, viewer_slot: usize, viewer_key: *const u8): i64
+	if m == nil or owner_pub == nil or viewer_key == nil then return ERR_INVALID end
+	if viewer_slot >= state.SLOTS then return ERR_VIEWER end
+	local rc = verify(m, owner_pub, road_id)
+	if rc ~= OK then return rc end
+	if (m.viewer_slot as usize) ~= viewer_slot then return ERR_VIEWER end
+	if not mem.ct_eq(&m.viewer_key[0], viewer_key, 32) then return ERR_VIEWER end
+	return OK
+end
+
+// Decode + verify, zeroing out on any failure.
+export function verify_bytes(data: *const u8, len: usize, owner_pub: *const u8, road_id: u64, out: *Manifest): i64
+	if out == nil then return ERR_INVALID end
+	local rc = decode(data, len, out)
+	if rc ~= OK then return rc end
+	rc = verify(out, owner_pub, road_id)
+	if rc ~= OK then mem.zero(out as *u8, sizeof(Manifest)) end
+	return rc
+end
+
+function _commit(rb: *Rollback, m: *const Manifest): i64
+	if rb.revision == 0 then
+		rb.road_id = m.road_id
+		rb.revision = m.revision
+		mem.copy(&rb.digest[0], &m.digest[0], DIGEST_SIZE)
+		return OK
+	end
+	if rb.road_id ~= m.road_id then return ERR_STATE end
+	if m.revision < rb.revision then return ERR_ROLLBACK end
+	if m.revision == rb.revision then
+		if mem.ct_eq(&rb.digest[0], &m.digest[0], DIGEST_SIZE) then return OK end
+		return ERR_ROLLBACK
+	end
+	rb.revision = m.revision
+	mem.copy(&rb.digest[0], &m.digest[0], DIGEST_SIZE)
+	return OK
+end
+
+// Clear a rollback record to the fresh (never accepted a view) state.
+export function reset_rollback(rb: *Rollback): bool
+	if rb == nil then return false end
+	mem.zero(rb as *u8, sizeof(Rollback))
+	return true
+end
+
+// verify() then enforce revision/digest rollback rules and commit on success.
+// Re-delivering the current revision+digest is idempotent OK; lower revision or
+// same revision with different digest returns ERR_ROLLBACK without mutation.
+export function accept(rb: *Rollback, m: *const Manifest, owner_pub: *const u8, road_id: u64): i64
+	if rb == nil then return ERR_INVALID end
+	local rc = verify(m, owner_pub, road_id)
+	if rc ~= OK then return rc end
+	return _commit(rb, m)
+end
+
+export function accept_for(rb: *Rollback, m: *const Manifest, owner_pub: *const u8, road_id: u64, viewer_slot: usize, viewer_key: *const u8): i64
+	if rb == nil then return ERR_INVALID end
+	local rc = verify_for(m, owner_pub, road_id, viewer_slot, viewer_key)
+	if rc ~= OK then return rc end
+	return _commit(rb, m)
+end
+
+// Decode + accept_for for wire bytes delivered to a device. out is zeroed on
+// every failure; rb is unchanged unless the whole verification and rollback
+// check succeeds.
+export function accept_bytes(rb: *Rollback, data: *const u8, len: usize, owner_pub: *const u8, road_id: u64, viewer_slot: usize, viewer_key: *const u8, out: *Manifest): i64
+	if out == nil then return ERR_INVALID end
+	if rb == nil then
+		mem.zero(out as *u8, sizeof(Manifest))
+		return ERR_INVALID
+	end
+	local rc = decode(data, len, out)
+	if rc ~= OK then return rc end
+	rc = accept_for(rb, out, owner_pub, road_id, viewer_slot, viewer_key)
+	if rc ~= OK then mem.zero(out as *u8, sizeof(Manifest)) end
+	return rc
+end
+
+// Index of the peer with `slot` in m.peers, or -1.
+export function peer_index(m: *const Manifest, slot: usize): isize
+	if m == nil or slot >= state.SLOTS or m.peer_count > MAX_PEERS then return -1 end
+	local i: usize = 0
+	while i < m.peer_count do
+		if (m.peers[i].slot as usize) == slot then return i as isize end
+		i += 1
+	end
+	return -1
+end
+
+end

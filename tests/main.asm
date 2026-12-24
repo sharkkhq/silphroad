@@ -31,6 +31,11 @@ import "directory_tests.asm" as dir_tests
 import "dns_tests.asm" as dns_tests
 import "services.asm" as services
 import "services_tests.asm" as services_tests
+import "std/crypto/sha256.asm" as sha256
+import "std/crypto/sha512.asm" as sha512
+import "std/crypto/ed25519.asm" as ed25519
+import "manifest.asm" as manifest
+import "manifest_tests.asm" as manifest_tests
 import "tests.asm" as suite
 
 org host.ORG_BASE
@@ -77,6 +82,15 @@ emit services.text
 emit services.rodata
 emit services_tests.text
 emit services_tests.rodata
+emit sha256.text
+emit sha512.text
+emit sha512.rodata
+emit ed25519.text
+emit ed25519.rodata
+emit manifest.text
+emit manifest.rodata
+emit manifest_tests.text
+emit manifest_tests.rodata
 emit suite.text
 align host.PAGE_SIZE
 text_end:

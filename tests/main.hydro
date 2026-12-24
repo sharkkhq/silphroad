@@ -1,6 +1,7 @@
 module_version 0, 1, 0
 
 import "road.asm" as road
+import "manifest_tests.asm" as manifest_tests
 import "map_tests.asm" as map_tests
 import "state_tests.asm" as state_tests
 import "link.asm" as link
@@ -13,6 +14,8 @@ import "services_tests.asm" as services_tests
 region text
 
 export function main(): i64
+	local manifest_result = manifest_tests.run()
+	if manifest_result ~= 0 then return manifest_result end
 	local map_result = map_tests.run()
 	if map_result ~= 0 then return map_result end
 	local state_result = state_tests.run()

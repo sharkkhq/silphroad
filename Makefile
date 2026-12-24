@@ -67,6 +67,9 @@ build/link.asm: src/link/derp.hydro
 build/transport.asm: src/link/transport.hydro
 build/peer.asm: src/link/peer.hydro build/transport.asm
 build/store.asm: src/road/store.hydro build/state.asm
+build/manifest.asm: src/road/manifest.hydro build/state.asm
+build/standalone.asm: src/node/standalone.hydro build/manifest.asm build/cli.asm
+build/manifest_tests.asm: tests/manifest.hydro build/manifest.asm
 build/cli.asm: src/node/cli.hydro build/state.asm
 build/directory.asm: src/node/directory.hydro build/state.asm build/transport.asm
 build/dns.asm: src/node/dns.hydro build/directory.asm
@@ -93,7 +96,7 @@ build/state_tests.asm: tests/state.hydro build/state.asm
 build/directory_tests.asm: tests/directory.hydro build/directory.asm build/state.asm build/transport.asm
 build/services_tests.asm: tests/services.hydro build/services.asm
 build/dns_tests.asm: tests/dns.hydro build/dns.asm build/directory.asm
-build/tests.asm: tests/main.hydro build/services_tests.asm build/map_tests.asm build/state_tests.asm build/link.asm build/transport_tests.asm build/peer_tests.asm build/directory_tests.asm build/dns_tests.asm
+build/tests.asm: tests/main.hydro build/manifest_tests.asm build/services_tests.asm build/map_tests.asm build/state_tests.asm build/link.asm build/transport_tests.asm build/peer_tests.asm build/directory_tests.asm build/dns_tests.asm
 
 build/%.asm: $(HYDRO) | build
 	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard --reproducible -o $@.tmp
