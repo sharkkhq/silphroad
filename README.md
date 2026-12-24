@@ -52,12 +52,14 @@ sudo silphroad up jumpgate     # or: sudo silphroad up 74.208.170.85
 
 Hostnames use the system IPv4 resolver; use `HOST:PORT` for a nonstandard port. **Compare the entire hub key** against the administrator's copy or the trusted HTTPS dashboard before typing `yes`. Discovery alone cannot authenticate a server. The client pins that key, creates its own private key locally, and shows its public key. Leave the terminal open.
 
-**In another terminal in the hub's Road directory:**
+**In another terminal on the hub, as the user running it:**
 
 ```sh
 silphroad devices
 silphroad approve workstation
 ```
+
+`devices`, `approve` and `remove` use `road.db` in the current directory first. Otherwise they look for a single running `silphroad hub` owned by your user via Linux `/proc`. For multiple hubs, a stopped hub or a restricted `/proc`, select the directory explicitly: `silphroad --dir /path/to/road approve workstation`. Use the directory containing `road.db`, not the executable. Other `road` commands still operate in the current directory.
 
 Compare the displayed key with the one on the device before confirming, or refresh the dashboard and approve there. Hostnames are self-reported labels, not proof of identity. The hub verifies possession of the key over an encrypted join session. A pending device cannot receive maps or relay traffic. Its reservation expires after ten minutes; retry `up` with the same key if needed. A Road allows 32 simultaneous interactive reservations and four new reservations per source bucket per minute, with separate per-source and global packet budgets. Shared addresses or hash collisions can share a limit. Invitations are never displaced. The hub itself is not a peer unless you run `up` there too, using a separate device identity.
 

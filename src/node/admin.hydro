@@ -6,6 +6,7 @@ import "std/fmt.asm" as fmt
 import "std/enc/codec.asm" as codec
 import "std/net/udp.asm" as udp
 import "std/os/fs.asm" as osfs
+import "std/os/linux_proc.asm" as proc
 import "std/os/time.asm" as clock
 import "cli.asm" as cli
 import "state.asm" as state
@@ -134,10 +135,81 @@ function _devices(s: *state.State): i64
 	return 0
 end
 
-export function manage(cmd: *const u8, name: *const u8): i64
+// Keep the proc directory open so PID reuse cannot redirect the final chdir.
+function _hub_process(pid: i32): bool
+	local buf: [8192]u8
+	local status_fd = osfs.openat(pid, "status", 0, 0) as i64
+	if status_fd < 0 then return false end
+	local n = osfs.read(status_fd, &buf[0], 8192)
+	osfs.close(status_fd)
+	if n < 16 or not mem.eq(&buf[0], "Name:\tsilphroad\n", 16) then return false end
+	local pos, found = strings.find_substr(&buf[0], n as usize, "\nUid:\t", 6)
+	if not found then return false end
+	pos += 6
+	while true do
+		local start = pos
+		while pos < (n as usize) and buf[pos] >= 48 and buf[pos] <= 57 do pos += 1 end
+		local uid, ok = fmt.parse_u64(&buf[start], pos - start)
+		if not ok or uid ~= (proc.geteuid() as u64) or pos >= (n as usize) then return false end
+		if buf[pos] == 10 then break end
+		if buf[pos] ~= 9 then return false end
+		pos += 1
+	end
+	local args = osfs.openat(pid, "cmdline", 0, 0) as i64
+	if args < 0 then return false end
+	n = osfs.read(args, &buf[0], 8192)
+	osfs.close(args)
+	if n <= 0 then return false end
+	local first, terminated = strings.find_byte(&buf[0], n as usize, 0)
+	return terminated and first + 5 < (n as usize) and mem.eq(&buf[first + 1], "hub", 4)
+end
+
+function _select_road(): i64
+	local db = osfs.open_ro("road.db")
+	if db >= 0 then
+		osfs.close(db)
+		return 0
+	end
+	if db ~= -2 then return cli.fail("cannot open local road.db; check permissions\n") end
+	local walker: osfs.DirWalker
+	local entry: osfs.DirWalkEntry
+	local scratch: [16384]u8
+	if osfs.dir_walk_init(&walker, "/proc", &scratch[0], 16384, 1) ~= 0 then return cli.fail("cannot inspect running hubs; use silphroad --dir PATH\n") end
+	defer osfs.dir_walk_close(&walker)
+	local selected: i64 = -1
+	while true do
+		local result = osfs.dir_walk_next(&walker, &entry)
+		if result < 0 then return cli.fail("cannot enumerate running hubs; use silphroad --dir PATH\n") end
+		if result == 0 then break end
+		local path = entry.path_ptr as *const u8
+		if path[6] >= 48 and path[6] <= 57 then
+			local pid = osfs.open_ro(path)
+			if pid >= 0 then
+				if _hub_process(pid as i32) then
+					if selected >= 0 then return cli.fail("multiple hubs running; use silphroad --dir PATH to select one\n") end
+					selected = pid
+				else osfs.close(pid) end
+			end
+		end
+	end
+	if selected < 0 then return cli.fail("no local road.db or running hub found; run as the hub owner or use silphroad --dir PATH\n") end
+	defer osfs.close(selected)
+	local target: [40]u8
+	mem.copy(&target[0], "/proc/self/fd/", 14)
+	local digits, valid = fmt.u64_dec(&target[14], 20, selected as u64)
+	if not valid then return cli.fail("cannot resolve hub process\n") end
+	mem.copy(&target[14 + digits], "/cwd", 5)
+	if osfs.chdir(&target[0]) ~= 0 then return cli.fail("cannot enter running hub directory; use silphroad --dir PATH\n") end
+	return 0
+end
+
+export function manage(cmd: *const u8, name: *const u8, directory: *const u8): i64
 	local s: state.State
 	defer mem.secure_zero(&s as *u8, sizeof(state.State))
-	if not store.load(&s, false) then return cli.fail("run in the hub directory containing road.db\n") end
+	if directory ~= nil then
+		if osfs.chdir(directory) ~= 0 then return cli.fail("cannot enter specified Road directory\n") end
+	elseif _select_road() ~= 0 then return 1 end
+	if not store.load(&s, false) then return cli.fail("cannot load road.db; check directory, permissions and database format\n") end
 	if strings.eq(cmd, "devices") then return _devices(&s) end
 	local slot: usize = state.SLOTS
 	local i: usize = 0

@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-exec unshare -Urnmu --propagation private bash -euo pipefail -c "$(cat <<'ISOLATED'
+exec unshare -Urnmupf --mount-proc --propagation private bash -euo pipefail -c "$(cat <<'ISOLATED'
 bin=$PWD/build/silphroad
 api=$PWD/build/dashboard
 for dir in /run /var/lib /opt /etc/systemd/system; do mount -t tmpfs tmpfs "$dir"; done
@@ -58,7 +58,8 @@ wait_for grep -q 'Waiting for' log
 test ! -e "$unit"
 test "$(stat -c %a "$key")" = 600
 node=$("$bin" pubkey < "$key")
-"$bin" devices | grep -F workstation | grep -F 'Pending approval' | grep -Fq "$node"
+mkdir /opt/elsewhere
+(cd /opt/elsewhere && "$bin" devices) | grep -F workstation | grep -F 'Pending approval' | grep -Fq "$node"
 reject "$bin" approve workstation <<<no
 "$bin" genkey > second.key
 second=$("$bin" pubkey < second.key)
@@ -69,7 +70,17 @@ test "$("$bin" request "$hub" "$pub" laptop < second.key)" = '0 42 3 1'
 request road | grep -Fq '"name":"laptop"'
 request approve --json "{\"slot\":1,\"public_key\":\"$second\"}" >/dev/null
 reject "$bin" road map 1 30 0
-"$bin" approve workstation <<<yes
+reject "$bin" --dir /opt/elsewhere approve workstation <<<yes
+mkdir /opt/other
+(cd /opt/other && "$bin" road init 43 all && exec "$bin" hub 127.0.0.1:51801 < /opt/hub.key) &
+other=$!
+wait_for test -e /opt/other/.presence
+(cd /opt/elsewhere && ! "$bin" devices 2>error && grep -q 'multiple hubs' error)
+(cd /opt/elsewhere && "$bin" --dir /opt devices) | grep -q workstation
+"$bin" devices | grep -q workstation
+kill "$other"
+wait "$other" || test $? = 143
+(cd /opt/elsewhere && "$bin" approve workstation <<<yes)
 wait "$up"
 "$bin" road map 0 30 1 >/dev/null
 "$bin" road map 1 30 0 >/dev/null
@@ -111,7 +122,7 @@ for attempt in 1 2; do
     if [ "$attempt" = 1 ]; then "$bin" up; fi
     test "$("$bin" pubkey < "$key")" = "$node"
 done
-"$bin" remove workstation
+(cd /opt/elsewhere && "$bin" remove workstation)
 reject "$bin" lookup "$hub" "$pub" workstation < "$key"
 reject "$bin" up
 reject "$bin" road map 1 30 0
