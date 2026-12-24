@@ -1,10 +1,26 @@
 SAPPHIRE_ROOT ?= $(HOME)/Sharkk/sapphire-wt/silphroad
 HYDRO := $(SAPPHIRE_ROOT)/hydro
 SAPPHIRE := $(SAPPHIRE_ROOT)/sapphire
+ARCH ?= $(shell uname -m)
+ifeq ($(ARCH),aarch64)
+TARGET := aapcs64
+else ifeq ($(ARCH),x86_64)
+TARGET := sysv_x64
+else
+$(error Unsupported architecture: $(ARCH))
+endif
 
 .PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration
 .PHONY: dashboard preview up-integration operator-integration dns-ssh-integration
-all: road link node dashboard
+all: road link node
+ifeq ($(ARCH),x86_64)
+all: dashboard
+else
+.PHONY: dashboard-unsupported
+build/dashboard: dashboard-unsupported
+dashboard-unsupported:
+	$(error Dashboard downloads require ARCH=x86_64)
+endif
 dashboard: build/dashboard
 preview: dashboard
 	sh preview.sh
@@ -54,8 +70,12 @@ build/%.asm: $(HYDRO) | build
 
 build/silphroad: src/node/main.asm build/node.asm src/node/client.sh src/node/install.sh
 build/tests: tests/main.asm build/tests.asm
-build/silphroad build/tests build/dashboard: $(SAPPHIRE)
-	$(SAPPHIRE) build $(firstword $(filter %.asm,$^)) -t sysv_x64 -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard -o $@.new
+build/.target-$(TARGET): | build
+	rm -f build/.target-sysv_x64 build/.target-aapcs64
+	touch $@
+
+build/silphroad build/tests build/dashboard: $(SAPPHIRE) build/.target-$(TARGET)
+	$(SAPPHIRE) build $(firstword $(filter %.asm,$^)) -t $(TARGET) -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard -o $@.new
 	chmod +x $@.new
 	mv $@.new $@
 

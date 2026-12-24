@@ -2,7 +2,7 @@
 
 A self-hosted private mesh in Sapphire and Hydro. A **Road** is one private network. **Link** is the peer transport, usable without a Road or an account.
 
-**Status: experimental Linux x86-64 IPv4 mesh.** A self-hosted hub handles remote enrollment, expiring peer maps, UDP hole punching and relay fallback. Each node uses one TUN and one UDP socket. Static two-host tunnels also interoperate with Linux WireGuard. The mesh protocol is specific to Silph Road, not Tailscale or DERP. Not audited for production use.
+**Status: experimental Linux x86-64 and ARM64 IPv4 mesh.** A self-hosted hub handles remote enrollment, expiring peer maps, UDP hole punching and relay fallback. Each node uses one TUN and one UDP socket. Static two-host tunnels also interoperate with Linux WireGuard. The mesh protocol is specific to Silph Road, not Tailscale or DERP. Not audited for production use.
 
 ## Build
 
@@ -11,8 +11,8 @@ Use [Sapphire's std/silphroad branch](https://github.com/sharkkhq/sapphire/tree/
 ```sh
 make road    # Road policy, maps and local storage
 make link    # DERP, transport and peer modules
-make node    # build/silphroad
-make dashboard # build/dashboard, including the client and web assets
+make node    # native build/silphroad (override with ARCH=aarch64 or ARCH=x86_64)
+make dashboard # x86-64 only; includes the client and web assets
 make preview # local dashboard with disposable sample devices
 make test    # offline suite, no privileges needed
 make dashboard-test       # HTTP API with real Road state (test tools: Node.js 22+, flock)
@@ -82,7 +82,7 @@ Connected service clients automatically receive permitted device names and SSH p
 
 The systemd socket `/run/silphroad-control.sock` (0600) starts a short-lived root handler per command. Both ends verify the peer UID. Only `up`, `reup`, `down`, `status`, `logout`, `ssh-enable` (strictly for the operator's own UID), `ssh-disable`, and `ssh-key` (validated Ed25519 public key) are accepted; hub administration stays separate. To revoke operator access without stopping the tunnel, run `sudo systemctl disable --now silphroad-control.socket`. Reinstall to enable it again.
 
-Interactive setup uses Linux x86-64, root for installation, TUN, systemd, `/bin/sh`, standard utilities, `flock` and `getent` for hostnames. The shell integration is embedded in the executable; the tunnel needs no external helpers. State lives in `/var/lib/silphroad` (root only). One authenticated roster poll every five seconds replaces a request for each possible peer. Only individually validated maps authorize traffic. The assignment pins the version from the last `up`; later lease versions are tracked in memory. Use `journalctl -u silphroad-client` for service errors.
+Interactive setup uses Linux x86-64 or ARM64, root for installation, TUN, systemd, `/bin/sh`, standard utilities, `flock` and `getent` for hostnames. The shell integration is embedded in the executable; the tunnel needs no external helpers. State lives in `/var/lib/silphroad` (root only). One authenticated roster poll every five seconds replaces a request for each possible peer. Only individually validated maps authorize traffic. The assignment pins the version from the last `up`; later lease versions are tracked in memory. Use `journalctl -u silphroad-client` for service errors.
 
 ## Dashboard and one-command installation
 

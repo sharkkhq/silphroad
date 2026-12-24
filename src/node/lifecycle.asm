@@ -72,6 +72,7 @@ connect:
 	end
 endpoint:
 	byte 1, 0, "/run/silphroad-control.sock", 0
+align 4
 credentials:
 	do
 		let a1 @ abi.arg1, a2 @ abi.arg2, a4 @ abi.arg4
@@ -95,6 +96,7 @@ installer:
 install_source:
 	incbin "src/node/install.sh"
 	byte 0
+align 4
 script:
 	do
 		let ptr @ abi.ret0

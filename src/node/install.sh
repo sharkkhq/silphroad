@@ -10,7 +10,10 @@ operator=${2-${SUDO_USER-}}
 [ -n "$operator" ] || die 'expected an operator or SUDO_USER'
 case $self in /*) ;; *) die 'expected an absolute executable path';; esac
 [ -f "$self" ] && [ -r "$self" ] && [ -s "$self" ] || die 'invalid executable'
-[ "$(uname -sm)" = 'Linux x86_64' ] || die 'requires Linux x86-64'
+case $(uname -sm) in
+    'Linux x86_64'|'Linux aarch64') ;;
+    *) die 'requires Linux x86-64 or ARM64' ;;
+esac
 command -v getent >/dev/null || die 'missing getent'
 uid=$(id -u -- "$operator") || die "unknown operator: $operator"
 case $uid in ''|0|0*|*[!0-9]*) die "operator must be a nonroot user: $operator";; esac
