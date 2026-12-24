@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
 ### Added
 - Standalone Linux preview: owner-signed offline enrollment, per-device permissions, direct IPv4 mesh and local `.road` DNS without a hub. Membership updates require manual transfer.
 
