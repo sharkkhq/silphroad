@@ -2,6 +2,7 @@ module_version 0, 1, 0
 
 import "std/mem.asm" as mem
 import "std/str.asm" as strings
+import "std/fmt.asm" as fmt
 import "std/os/fs.asm" as osfs
 import "control.asm" as control
 import "std/os/poll.asm" as poll
@@ -23,6 +24,7 @@ import "store.asm" as store
 import "peer.asm" as peer
 import "discover.asm" as discovery
 import "transport.asm" as transport
+import "version.asm" as ver
 
 struct Node
 	link: peer.Peer
@@ -128,6 +130,21 @@ function run(node: *Node): i64
 end
 
 export function main(argc: u64, argv: **const u8, envp: **const u8): i64
+	if argc == 2 and (strings.eq(argv[1], "version") or strings.eq(argv[1], "--version") or strings.eq(argv[1], "-V")) then
+		cli.print("silphroad ")
+		cli.print(ver.full())
+		cli.print(" (protocol ")
+		local pbuf: [20]u8
+		local pn, ok = fmt.u64_dec(&pbuf[0], 20, ver.protocol())
+		if ok then osfs.write(1, &pbuf[0], pn) end
+		cli.print(")\n")
+		return 0
+	end
+	if argc == 3 and strings.eq(argv[1], "version") and strings.eq(argv[2], "--short") then
+		cli.print(ver.full())
+		cli.print("\n")
+		return 0
+	end
 	if argc >= 2 and strings.eq(argv[1], "ssh") then return ssh.run(argc, argv, envp) end
 	if argc == 2 and strings.eq(argv[1], "dns-cleanup") then
 		if directory.clean_hosts_file("/etc/hosts") then return 0 end
@@ -202,7 +219,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		if not address(argv[5], &node.ours) or not address(argv[6], &node.theirs) or udp.addr_eq(&node.ours, &node.theirs) then return cli.fail("expected distinct tunnel IPv4 addresses\n") end
 		if strings.len(argv[7]) ~= 44 or not cli.decode(argv[7], &node.link.public_peer[0]) or not cli.read_key(key) then return cli.fail("invalid key\n") end
 	else
-		return cli.fail("usage: silphroad install [USER] | up [HOST[:PORT]] | reup | down | status | logout | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices | approve NAME | remove NAME) | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
+		return cli.fail("usage: silphroad version [--short] | install [USER] | up [HOST[:PORT]] | reup | down | status | logout | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices | approve NAME | remove NAME) | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
 	end
 	local bind: udp.UdpAddr
 	if automatic then

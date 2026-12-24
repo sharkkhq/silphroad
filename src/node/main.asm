@@ -39,6 +39,7 @@ import "node.asm" as node
 import "std/net/stun.asm" as stun
 import "std/hash/crc32.asm" as crc32
 import "discover.asm" as discovery
+import "version.asm" as ver
 
 org host.ORG_BASE
 emit host.header_wx(entry=host._start, text_end=text_end, mem_end=mem_end)
@@ -98,6 +99,7 @@ emit crc32.text
 emit crc32.rodata
 emit discovery.text
 emit discovery.rodata
+emit ver.text
 align host.PAGE_SIZE
 text_end:
 emit host.footer

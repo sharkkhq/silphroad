@@ -18,6 +18,7 @@ import "peer.asm" as peer
 import "transport.asm" as transport
 import "directory.asm" as directory
 import "dns.asm" as road_dns
+import "version.asm" as ver
 
 // Reserve an outer transport header, tag and one padded relay header.
 export const MTU: usize = transport.MAX_PAYLOAD - 48
@@ -82,6 +83,13 @@ export struct Mesh
 	last_ctrl_idx: u32
 	next_ssh_check: u64
 	next_ssh_pub: u64
+	version_synced: bool
+	hub_ver_len: u8
+	hub_proto: u16
+	hub_ver: [41]u8
+	next_ver_pub: u64
+	hub_ver_seen: u64
+	hub_ver_deadline: u64
 	dns_rx: [512]u8
 	dns_tx: [512]u8
 end
@@ -328,6 +336,23 @@ function _write_ssh_info(m: *Mesh)
 	m.ssh_info_written = true
 end
 
+function _write_version_info(m: *Mesh)
+	directory.write_client_version_info(ver.full(), ver.protocol() as u16, m.hub_ver_len > 0, &m.hub_ver[0], m.hub_proto, "version.info")
+end
+
+function _publish_version(m: *Mesh, now: u64)
+	if not m.service or m.control.expires == 0 or now >= m.control.expires or m.version_synced or now < m.next_ver_pub then
+		return
+	end
+	local my_ver = ver.full()
+	local msg: [directory.VERSION_MSG_SIZE]u8
+	local n = directory.encode_version(&msg[0], ver.protocol() as u16, my_ver, strings.len(my_ver))
+	if n == directory.VERSION_MSG_SIZE then
+		control(m, &msg[0], directory.VERSION_MSG_SIZE)
+	end
+	m.next_ver_pub = now + 5000
+end
+
 function _flush_dir_files(m: *Mesh)
 	local ok = directory.write_peers(&m.dir, "peers")
 	if not directory.write_known_hosts(&m.dir, m.slot, "known_hosts") then ok = false end
@@ -351,6 +376,9 @@ function _sync_local_ssh_keys(m: *Mesh, now: u64)
 		m.last_ctrl_idx = m.control.current.local_index
 		m.ssh_pub_confirmed = false
 		m.next_ssh_pub = 0
+		m.version_synced = false
+		m.next_ver_pub = 0
+		if m.hub_ver_len > 0 and m.hub_ver_deadline == 0 then m.hub_ver_deadline = now + 15000 end
 		_write_ssh_info(m)
 	end
 	if now >= m.next_ssh_check then
@@ -415,6 +443,17 @@ function tick(m: *Mesh, now: u64): bool
 		end
 		if m.dir_files_dirty then _flush_dir_files(m) end
 		_sync_local_ssh_keys(m, now)
+		if m.hub_ver_len > 0 and ((m.last_reply ~= 0 and now >= m.last_reply + 15000) or (m.last_reply == 0 and now >= m.hub_ver_seen + 15000) or (not m.version_synced and m.hub_ver_deadline ~= 0 and now >= m.hub_ver_deadline)) then
+			m.hub_ver_len = 0
+			m.hub_proto = 0
+			m.hub_ver_seen = 0
+			m.hub_ver_deadline = 0
+			mem.zero(&m.hub_ver[0], 41)
+			m.version_synced = false
+			m.next_ver_pub = 0
+			_write_version_info(m)
+		end
+		_publish_version(m, now)
 		if m.dir_syncing and m.dir_expect > 0 and now < m.dir_deadline and now >= m.dir_page_retry and now < m.control.expires then
 			local req: [16]u8
 			req[0] = directory.MSG_DIR
@@ -520,6 +559,9 @@ function incoming(m: *Mesh, now: u64, buf: *u8): bool
 			if m.service then
 				m.ssh_pub_confirmed = false
 				m.next_ssh_pub = 0
+				m.version_synced = false
+				m.next_ver_pub = 0
+				if m.hub_ver_len > 0 and m.hub_ver_deadline == 0 then m.hub_ver_deadline = now + 15000 end
 			end
 		end
 		return send_hub(m, reply)
@@ -541,6 +583,25 @@ function incoming(m: *Mesh, now: u64, buf: *u8): bool
 			end
 			i += 1
 		end
+	end
+	if m.service and m.plain[0] == directory.MSG_VERSION and len == (directory.VERSION_MSG_SIZE as i64) then
+		local h_proto: u16 = 0
+		local h_ver: [41]u8
+		local h_len: u8 = 0
+		if directory.decode_version(&m.plain[0], len as usize, &h_proto, &h_ver[0], &h_len) then
+			local changed = h_len ~= m.hub_ver_len or h_proto ~= m.hub_proto or not mem.eq(&m.hub_ver[0], &h_ver[0], h_len as usize)
+			m.hub_ver_len = h_len
+			m.hub_proto = h_proto
+			mem.zero(&m.hub_ver[0], 41)
+			mem.copy(&m.hub_ver[0], &h_ver[0], (h_len as usize) + 1)
+			m.version_synced = true
+			m.hub_ver_seen = now
+			m.hub_ver_deadline = 0
+			if changed then
+				_write_version_info(m)
+			end
+		end
+		return true
 	end
 	if m.service and m.plain[0] == directory.MSG_DIR and m.dir_syncing then
 		local next_slot: u8 = 0
@@ -604,6 +665,7 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 		directory.write_peers(&m.dir, "peers")
 		directory.write_known_hosts(&m.dir, m.slot, "known_hosts")
 		directory.write_authorized_keys(&m.dir, m.slot, "authorized_keys")
+		_write_version_info(m)
 		local dns_bind: udp.UdpAddr
 		local dns_port: u16 = 53
 		udp.addr_ipv4(127, 53, 10, 10, 53, &dns_bind)

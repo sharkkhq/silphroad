@@ -47,20 +47,20 @@ build/store.asm: src/road/store.hydro build/state.asm
 build/cli.asm: src/node/cli.hydro build/state.asm
 build/directory.asm: src/node/directory.hydro build/state.asm build/transport.asm
 build/dns.asm: src/node/dns.hydro build/directory.asm
-build/admin.asm: src/node/admin.hydro build/store.asm build/cli.asm
+build/admin.asm: src/node/admin.hydro build/store.asm build/cli.asm build/directory.asm build/version.asm
 build/join.asm: src/node/join.hydro build/peer.asm build/cli.asm build/state.asm
-build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm build/directory.asm
-build/mesh.asm: src/node/mesh.hydro build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm
+build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm build/directory.asm build/version.asm
+build/mesh.asm: src/node/mesh.hydro build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm build/version.asm
 build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.asm
 build/control.asm: src/node/control.hydro src/node/lifecycle.asm build/cli.asm
 build/ssh.asm: src/node/ssh.hydro build/control.asm build/directory.asm build/cli.asm
-build/node.asm: src/node/main.hydro build/control.asm src/node/lifecycle.asm build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm build/directory.asm build/ssh.asm
+build/node.asm: src/node/main.hydro build/control.asm src/node/lifecycle.asm build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm build/directory.asm build/ssh.asm build/version.asm
 
 build/auth.asm: src/dashboard/auth.hydro
 build/request.asm: src/dashboard/request.hydro
-build/api.asm: src/dashboard/api.hydro build/request.asm build/store.asm build/cli.asm
-build/dashboard.asm: src/dashboard/main.hydro src/dashboard/assets.asm build/auth.asm build/api.asm build/cli.asm
-build/dashboard: src/dashboard/main.asm build/dashboard.asm build/auth.asm build/silphroad dashboard/index.html dashboard/app.js dashboard/style.css dashboard/install.sh $(wildcard dashboard/fonts/*)
+build/api.asm: src/dashboard/api.hydro build/request.asm build/store.asm build/cli.asm build/directory.asm build/version.asm
+build/dashboard.asm: src/dashboard/main.hydro src/dashboard/assets.asm build/auth.asm build/api.asm build/cli.asm build/version.asm
+build/dashboard: src/dashboard/main.asm build/dashboard.asm build/auth.asm build/directory.asm build/version.asm build/silphroad dashboard/index.html dashboard/app.js dashboard/style.css dashboard/install.sh $(wildcard dashboard/fonts/*)
 
 build/transport_tests.asm: tests/transport.hydro build/transport.asm
 build/peer_tests.asm: tests/peer.hydro build/peer.asm
@@ -73,7 +73,7 @@ build/tests.asm: tests/main.hydro build/map_tests.asm build/state_tests.asm buil
 build/%.asm: $(HYDRO) | build
 	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard --reproducible -o $@
 
-build/silphroad: src/node/main.asm build/node.asm src/node/client.sh src/node/install.sh
+build/silphroad: src/node/main.asm build/node.asm build/version.asm src/node/client.sh src/node/install.sh
 build/tests: tests/main.asm build/tests.asm
 build/.target-$(TARGET): | build
 	rm -f build/.target-sysv_x64 build/.target-aapcs64

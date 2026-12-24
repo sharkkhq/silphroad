@@ -12,6 +12,8 @@ import "cli.asm" as cli
 import "state.asm" as state
 import "store.asm" as store
 import "map.asm" as maps
+import "directory.asm" as directory
+import "version.asm" as ver
 
 region text
 
@@ -155,7 +157,39 @@ end
 export function connections(): i64
 	local p: cli.Presence
 	if not _presence(&p) then return cli.fail("No recent connection report.\n") end
-	if p.connected then cli.print("Hub: Connected\n") else cli.print("Hub: Reconnecting\n") end
+	local c_ver: directory.VersionEntry
+	local h_ver: directory.VersionEntry
+	mem.zero(&c_ver as *u8, sizeof(directory.VersionEntry))
+	mem.zero(&h_ver as *u8, sizeof(directory.VersionEntry))
+	directory.read_client_version_info("version.info", &c_ver, &h_ver)
+	local bin_ver = ver.full()
+	cli.print("Version: ")
+	cli.print(bin_ver)
+	if c_ver.len > 0 and not strings.eq(bin_ver, &c_ver.text[0]) then
+		cli.print(" (service running ")
+		cli.print(&c_ver.text[0])
+		cli.print(" — run silphroad reup)\n")
+	else
+		cli.print("\n")
+	end
+	if p.connected then
+		if h_ver.len > 0 then
+			cli.print("Hub: Connected (")
+			cli.print(&h_ver.text[0])
+			cli.print(")")
+			local cmp_ver = bin_ver
+			if c_ver.len > 0 then cmp_ver = &c_ver.text[0] end
+			if not strings.eq(cmp_ver, &h_ver.text[0]) then
+				cli.print(" [differs from client — run silphroad update]\n")
+			else
+				cli.print("\n")
+			end
+		else
+			cli.print("Hub: Connected\n")
+		end
+	else
+		cli.print("Hub: Reconnecting\n")
+	end
 	_print_dns_status()
 	local pbuf: [24576]u8
 	local plen_raw = osfs.read_file_buf("peers", &pbuf[0], 24576)
@@ -181,7 +215,10 @@ end
 function _devices(s: *state.State): i64
 	local p: cli.Presence
 	local fresh = _presence(&p) and p.version == s.version
-	cli.print("DEVICE\tADDRESS\tSTATUS\tPUBLIC KEY\n")
+	local vt: directory.VersionTable
+	mem.zero(&vt as *u8, sizeof(directory.VersionTable))
+	local have_ver = fresh and directory.read_versions_file(".versions", &vt)
+	cli.print("DEVICE\tADDRESS\tSTATUS\tVERSION\tPUBLIC KEY\n")
 	local i: usize = 0
 	while i < state.SLOTS do
 		local member = &s.slots[i]
@@ -193,6 +230,12 @@ function _devices(s: *state.State): i64
 			if not member.approved then cli.print("\tPending approval\t")
 			elseif fresh and p.peers[i] ~= 0 then cli.print("\tConnected\t")
 			else cli.print("\tApproved\t") end
+			if member.approved and have_ver and p.peers[i] ~= 0 and vt.peers[i].len > 0 then
+				cli.print(&vt.peers[i].text[0])
+			else
+				cli.print("-")
+			end
+			cli.print("\t")
 			if cli.print_key(&member.public_key[0]) ~= 0 then return 1 end
 		end
 		i += 1
