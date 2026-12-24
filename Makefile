@@ -3,7 +3,7 @@ HYDRO := $(SAPPHIRE_ROOT)/hydro
 SAPPHIRE := $(SAPPHIRE_ROOT)/sapphire
 
 .PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration
-.PHONY: dashboard preview
+.PHONY: dashboard preview up-integration
 all: road link node dashboard
 dashboard: build/dashboard
 preview: dashboard
@@ -23,13 +23,13 @@ build/link.asm: src/link/derp.hydro
 build/transport.asm: src/link/transport.hydro
 build/peer.asm: src/link/peer.hydro build/transport.asm
 build/store.asm: src/road/store.hydro build/state.asm
-build/cli.asm: src/node/cli.hydro
+build/cli.asm: src/node/cli.hydro build/state.asm
 build/admin.asm: src/node/admin.hydro build/store.asm build/cli.asm
 build/join.asm: src/node/join.hydro build/peer.asm build/cli.asm build/state.asm
 build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm
 build/mesh.asm: src/node/mesh.hydro build/peer.asm build/cli.asm build/state.asm
 build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.asm
-build/node.asm: src/node/main.hydro build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm
+build/node.asm: src/node/main.hydro src/node/lifecycle.asm build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm
 
 build/request.asm: src/dashboard/request.hydro
 build/api.asm: src/dashboard/api.hydro build/request.asm build/store.asm
@@ -45,7 +45,7 @@ build/tests.asm: tests/main.hydro build/map_tests.asm build/state_tests.asm buil
 build/%.asm: $(HYDRO) | build
 	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard --reproducible -o $@
 
-build/silphroad: src/node/main.asm build/node.asm
+build/silphroad: src/node/main.asm build/node.asm src/node/client.sh
 build/tests: tests/main.asm build/tests.asm
 build/silphroad build/tests build/dashboard: $(SAPPHIRE)
 	$(SAPPHIRE) build $(firstword $(filter %.asm,$^)) -t sysv_x64 -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard -o $@.new
@@ -66,6 +66,9 @@ mesh-integration: node
 dashboard-test: dashboard
 	node --check dashboard/app.js
 	node tests/dashboard.mjs
+
+up-integration: dashboard
+	bash tests/up.sh
 
 install-integration: dashboard
 	bash tests/install.sh

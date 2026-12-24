@@ -92,6 +92,87 @@ function status(s: *state.State): i64
 	return 0
 end
 
+function _presence(p: *cli.Presence): bool
+	local now = clock.clock_realtime_ns() / 1000000000
+	return osfs.read_file_buf(".presence", p as *u8, sizeof(cli.Presence)) == (sizeof(cli.Presence) as isize) and now < p.until_sec and p.until_sec <= now + 12
+end
+
+export function connections(): i64
+	local p: cli.Presence
+	if not _presence(&p) then return cli.fail("No recent connection report.\n") end
+	if p.connected then cli.print("Hub: Connected\n") else cli.print("Hub: Reconnecting\n") end
+	local i: usize = 0
+	while i < state.SLOTS do
+		if p.peers[i] ~= 0 then
+			cli.address(i)
+			if p.peers[i] == 2 then cli.print("  Direct\n") else cli.print("  Relay\n") end
+		end
+		i += 1
+	end
+	return 0
+end
+
+function _devices(s: *state.State): i64
+	local p: cli.Presence
+	local fresh = _presence(&p) and p.version == s.version
+	cli.print("DEVICE\tADDRESS\tSTATUS\tPUBLIC KEY\n")
+	local i: usize = 0
+	while i < state.SLOTS do
+		local member = &s.slots[i]
+		if member.enrolled then
+			local name = &s.registrations[i].name[0]
+			if name[0] == 0 then cli.print("(invited)") else cli.print(name) end
+			cli.print("\t")
+			cli.address(i)
+			if not member.approved then cli.print("\tPending approval\t")
+			elseif fresh and p.peers[i] ~= 0 then cli.print("\tConnected\t")
+			else cli.print("\tApproved\t") end
+			if cli.print_key(&member.public_key[0]) ~= 0 then return 1 end
+		end
+		i += 1
+	end
+	return 0
+end
+
+export function manage(cmd: *const u8, name: *const u8): i64
+	local s: state.State
+	defer mem.secure_zero(&s as *u8, sizeof(state.State))
+	if not store.load(&s, false) then return cli.fail("run in the hub directory containing road.db\n") end
+	if strings.eq(cmd, "devices") then return _devices(&s) end
+	local slot: usize = state.SLOTS
+	local i: usize = 0
+	while i < state.SLOTS do
+		if s.slots[i].enrolled and strings.eq(&s.registrations[i].name[0], name) then slot = i end
+		i += 1
+	end
+	if name[0] == 64 and not _slot(&name[1], &slot) then return cli.fail("invalid @slot\n") end
+	if name[0] == 0 or slot >= state.SLOTS or not s.slots[slot].enrolled then return cli.fail("unknown device; see silphroad devices\n") end
+	local approving = strings.eq(cmd, "approve")
+	if approving then
+		if s.slots[slot].approved then return cli.fail("already approved\n") end
+		cli.print("Compare this entire key with the new device:\n")
+		if cli.print_key(&s.slots[slot].public_key[0]) ~= 0 then return 1 end
+		if s.connect_all then cli.print("This will allow connections to all approved devices.\n") end
+		cli.print("Key matches? Type yes to approve: ")
+		local answer: [8]u8
+		if osfs.read(0, &answer[0], 8) ~= 4 or not mem.eq(&answer[0], "yes\n", 4) then return cli.fail("not approved\n") end
+	end
+	// Never wait on a human under the Road lock or commit against a changed snapshot.
+	local version = s.version
+	local road = s.road_id
+	local key: [32]u8
+	mem.copy(&key[0], &s.slots[slot].public_key[0], 32)
+	local dir = osfs.open_ro(".")
+	if dir < 0 then return cli.fail("cannot open Road directory\n") end
+	defer osfs.close(dir)
+	if osfs.flock(dir, osfs.LOCK_EX) ~= 0 or not store.load(&s, false) or s.version ~= version or s.road_id ~= road or not mem.eq(&key[0], &s.slots[slot].public_key[0], 32) then return cli.fail("Road changed; check devices and retry\n") end
+	local result: i64 = 0
+	if approving then result = state.approve(&s, slot) else result = state.remove(&s, slot) end
+	if result ~= state.OK or not store.save(dir, &s) then return cli.fail("cannot commit device change\n") end
+	if approving then cli.print("Approved\n") else cli.print("Removed\n") end
+	return 0
+end
+
 export function run(argc: u64, argv: **const u8): i64
 	if argc < 3 then return usage() end
 	local cmd = argv[2]

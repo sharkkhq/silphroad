@@ -44,6 +44,8 @@ export struct Mesh
 	checked: u64
 	next_map: u64
 	map_timeout: u64
+	report: bool
+	last_reply: u64
 	routes: [state.SLOTS]Route
 	socket: *udp.UdpSocket
 	device: *tun.Tun
@@ -141,6 +143,7 @@ function update(m: *Mesh, slot: usize, size: usize, now: u64)
 	if not r.wanted or size ~= ((16 + sizeof(maps.Map) + 15) / 16) * 16 or not mem.eq(&r.request[0], &m.plain[0], 16) then return end
 	r.request[0] = 0
 	m.map_timeout = now + 11000
+	m.last_reply = now
 	local lease: maps.Map
 	mem.copy(&lease as *u8, &m.plain[16], sizeof(maps.Map))
 	if lease.version ~= 0 and lease.version < m.floor then return end
@@ -285,6 +288,7 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	local buf: [65535]u8
 	local events: [2]poll.PollEvent
 	local next_tick: u64 = 0
+	local next_report: u64 = 0
 	while true do
 		local count = poll.wait(&loop, &events[0], 2, 100)
 		if count == -4 then continue end
@@ -296,6 +300,23 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 		if now >= next_tick then
 			if not tick(m, now) then return cli.fail("mesh handshake or control send failed\n") end
 			next_tick = now + 100
+		end
+		if m.report and now >= next_report then
+			local report: cli.Presence
+			mem.zero(&report as *u8, sizeof(cli.Presence))
+			report.version = m.floor
+			report.connected = m.last_reply ~= 0 and now < m.last_reply + 15000
+			local slot: usize = 0
+			while slot < state.SLOTS do
+				local route = &m.routes[slot]
+				if sec < route.expires and now < route.deadline and now < route.link.expires then
+					report.peers[slot] = 1
+					if now < route.direct_until then report.peers[slot] = 2 end
+				end
+				slot += 1
+			end
+			cli.publish(&report, sec)
+			next_report = now + 2000
 		end
 		local i: usize = 0
 		while i < (count as usize) do

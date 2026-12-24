@@ -1,12 +1,41 @@
 module_version 0, 1, 0
 
 import "std/mem.asm" as mem
+import "state.asm" as state
 import "std/str.asm" as strings
 import "std/os/fs.asm" as osfs
 import "std/enc/codec.asm" as codec
 import "std/fmt.asm" as fmt
 
+export struct Presence
+	until_sec: u64
+	version: u64
+	connected: bool
+	peers: [state.SLOTS]u8
+end
+
 region text
+
+export function print(text: *const u8)
+	osfs.write(1, text, strings.len(text))
+end
+
+export function address(slot: usize)
+	local buf: [3]u8
+	local n, ok = fmt.u64_dec(&buf[0], 3, (slot + 1) as u64)
+	if ok then
+		print("10.10.0.")
+		osfs.write(1, &buf[0], n)
+	end
+end
+
+// Best-effort telemetry, never an authorization input.
+export function publish(p: *Presence, now: u64)
+	p.until_sec = now + 12
+	if osfs.write_file_all(".presence.new", p as *const u8, sizeof(Presence)) ~= 0 or osfs.rename(".presence.new", ".presence") ~= 0 then
+		fail("cannot update connection status\n")
+	end
+end
 
 export function fail(msg: *const u8): i64
 	osfs.write(2, msg, strings.len(msg))

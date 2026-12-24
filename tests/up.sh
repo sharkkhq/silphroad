@@ -1,0 +1,115 @@
+#!/bin/bash
+set -euo pipefail
+exec unshare -Urnmu --propagation private bash -euo pipefail -c "$(cat <<'ISOLATED'
+bin=$PWD/build/silphroad
+api=$PWD/build/dashboard
+for dir in /run /var/lib /opt /etc/systemd/system; do mount -t tmpfs tmpfs "$dir"; done
+cd /opt
+hostname workstation
+ip link set lo up
+ip netns add laptop
+ip link add host0 type veth peer name node0 netns laptop
+ip addr add 192.0.2.1/24 dev host0
+ip link set host0 up
+ip -n laptop addr add 192.0.2.2/24 dev node0
+ip -n laptop link set node0 up
+ip -n laptop link set lo up
+echo '192.0.2.1 jumpgate' > hosts
+mount --bind /opt/hosts /etc/hosts
+getent ahostsv4 jumpgate >/dev/null
+# Exercise the generated unit's actual ExecStart separately, without a host service manager.
+cat > systemctl <<'EOF'
+#!/bin/sh
+case $1 in
+    list-units|daemon-reload) exit 0;;
+    enable) test "$2 $3" = '--now silphroad-client.service' && touch /run/enabled;;
+    disable) test "$2 $3" = '--now silphroad-client.service' && rm -f /run/enabled;;
+    is-active) test -e /run/enabled;;
+    *) exit 1;;
+esac
+EOF
+chmod +x systemctl
+mount --bind /opt/systemctl /usr/bin/systemctl
+reject() { if "$@" >/dev/null 2>&1; then echo "unexpected success: $1 $2" >&2; exit 1; fi; }
+wait_for() {
+    for i in {1..240}; do if "$@"; then return; fi; sleep .1; done
+    echo "timeout waiting for $*" >&2
+    exit 1
+}
+trap 'jobs -pr | xargs -r kill' EXIT
+"$bin" road init 42 all
+"$bin" genkey > hub.key
+pub=$("$bin" pubkey < hub.key)
+hub=192.0.2.1:51800
+"$bin" hub 0.0.0.0:51800 < hub.key &
+"$bin" genkey > admin.key
+"$api" https://example.com "$hub" "$pub" < admin.key > listen &
+wait_for grep -q Listening listen
+request() {
+    printf 'user = "admin:%s"\n' "$(cat admin.key)" | curl -qfsS -K - "http://127.0.0.1:8080/api/$@"
+}
+key=/var/lib/silphroad/node.key
+unit=/etc/systemd/system/silphroad-client.service
+reject "$bin" up jumpgate <<<no
+test ! -e "$key"
+"$bin" up jumpgate <<<yes > log &
+up=$!
+wait_for grep -q 'Waiting for' log
+test ! -e "$unit"
+test "$(stat -c %a "$key")" = 600
+node=$("$bin" pubkey < "$key")
+"$bin" devices | grep -F workstation | grep -F 'Pending approval' | grep -Fq "$node"
+reject "$bin" approve workstation <<<no
+"$bin" genkey > second.key
+second=$("$bin" pubkey < second.key)
+reject "$bin" request "$hub" "$pub" workstation < second.key
+reject "$bin" request "$hub" "$pub" 'bad name' < second.key
+test "$("$bin" request "$hub" "$pub" workstation < "$key")" = '0 42 2 0'
+test "$("$bin" request "$hub" "$pub" laptop < second.key)" = '0 42 3 1'
+request road | grep -Fq '"name":"laptop"'
+request approve --json "{\"slot\":1,\"public_key\":\"$second\"}" >/dev/null
+reject "$bin" road map 1 30 0
+"$bin" approve workstation <<<yes
+wait "$up"
+"$bin" road map 0 30 1 >/dev/null
+"$bin" road map 1 30 0 >/dev/null
+systemd-analyze verify "$unit"
+mkdir -m700 /run/silphroad-client
+start=$(sed -n 's/^ExecStart=//p' "$unit")
+ip netns exec laptop "$bin" client 192.0.2.1:51800 "$pub" 42 5 1 0 < second.key &
+connected() { "$bin" status 2>/dev/null | grep -q 'Hub: Connected'; }
+peer_ready() { "$bin" status | grep -Fq 10.10.0.2; }
+seen() { "$bin" devices | grep -q 'workstation.*Connected'; }
+for attempt in 1 2; do
+    (cd /run/silphroad-client && exec $start) &
+    client=$!
+    wait_for connected
+    wait_for seen
+    wait_for ping -c1 -W1 -q 10.10.0.2 >/dev/null
+    wait_for peer_ready
+    kill "$client"
+    wait "$client" || test $? = 143
+    "$bin" down
+    rm -f /run/silphroad-client/.presence
+    test ! -e /run/enabled
+    "$bin" status | grep -q Disconnected
+    reject "$bin" up 127.0.0.1
+    if [ "$attempt" = 1 ]; then "$bin" up; fi
+    test "$("$bin" pubkey < "$key")" = "$node"
+done
+"$bin" remove workstation
+reject "$bin" lookup "$hub" "$pub" workstation < "$key"
+reject "$bin" up
+reject "$bin" road map 1 30 0
+"$bin" logout
+test ! -e "$key" && test ! -e "$unit"
+"$bin" status | grep -q 'Not registered'
+# Only successful new reservations count against the per-source creation budget.
+for n in 3 4 5; do
+    "$bin" genkey > next.key
+    if [ "$n" = 5 ]; then reject "$bin" request "$hub" "$pub" "node$n" < next.key
+    else "$bin" request "$hub" "$pub" "node$n" < next.key >/dev/null; fi
+done
+echo 'PASS: pin, pending registration, approval, automatic grants, live peers, reconnect, removal and throttling'
+ISOLATED
+)"

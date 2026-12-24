@@ -42,6 +42,7 @@ struct Client
 	pending_endpoint: udp.UdpAddr
 	active: bool
 	connected: bool
+	seen: u64
 	has_pending: bool
 end
 
@@ -525,6 +526,7 @@ function _handle_transport(hub: *Hub, now: u64, slot: usize, wire_len: usize, or
 	end
 	local len = peer.receive(&c.link, now, wire, wire_len, &hub.plain[0])
 	if len < 0 then return end
+	c.seen = now
 	if pending then
 		_unbind_endpoint(hub, origin, slot)
 		mem.copy(&c.endpoint as *u8, origin as *const u8, sizeof(udp.UdpAddr))
@@ -599,11 +601,24 @@ export function run(bind_text: *const u8): i64
 	defer poll.close(&loop)
 	if poll.add(&loop, hub.socket.fd as i64, poll.POLL_READ, 1) < 0 then return cli.fail("cannot watch UDP\n") end
 	local events: [1]poll.PollEvent
+	local next_report: u64 = 0
 	while true do
 		if not _reload(&hub) then return cli.fail("road.db missing, corrupt or rolled back\n") end
 		local now = clock.clock_monotonic_ns() / 1000000
 		_tick_all(&hub, now)
 		_tick_join(&hub, now)
+		if now >= next_report then
+			local report: cli.Presence
+			mem.zero(&report as *u8, sizeof(cli.Presence))
+			report.version = hub.state.version
+			local i: usize = 0
+			while i < state.SLOTS do
+				if _is_connected(&hub.clients[i], now) and now < hub.clients[i].seen + 15000 then report.peers[i] = 1 end
+				i += 1
+			end
+			cli.publish(&report, hub.checked)
+			next_report = now + 5000
+		end
 		local count = poll.wait(&loop, &events[0], 1, POLL_TIMEOUT_MS)
 		if count == -4 then count = 0 end // EINTR
 		if count < 0 then return cli.fail("poll failed\n") end
