@@ -14,11 +14,19 @@ On each Linux device (x86-64 or ARM64, systemd and TUN), run this as your regula
 curl -fsSL https://raw.githubusercontent.com/sharkkhq/silphroad/main/scripts/install.sh | sh
 ```
 
-The [installer](scripts/install.sh) downloads the latest release, checks its SHA-256 checksum, then asks for `sudo` to install. Everyday commands run without `sudo`.
+The [installer](scripts/install.sh) checks the latest release's SHA-256 checksum, then asks for `sudo` to install. Everyday commands run without `sudo`. Already installed? [Update the client](GUIDE.md#versioning-and-updates) instead of reinstalling.
+
+Already know your hub? Install and join in one step **instead** (replace `road.example.com`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sharkkhq/silphroad/main/scripts/install.sh | sh -s -- road.example.com
+```
 
 ## Join a Road
 
 Need a network first? [Start your own hub](GUIDE.md#connect-a-device) or ask your Road administrator for the hub address and public key.
+
+If you installed without a hub, run:
 
 ```sh
 silphroad up road.example.com
@@ -28,10 +36,12 @@ Replace `road.example.com` with your hub's hostname or IP. Compare the **full hu
 
 ## Connect by name
 
+On v0.2.1, use `silphroad status` and `silphroad services` separately. Newer builds also support the overview and live view below.
+
 ```sh
-silphroad status       # See your devices and connection paths
-silphroad services     # Find shared services
-silphroad ssh desktop  # Connect to a permitted device named desktop
+silphroad                # Devices, connection paths and shared services
+silphroad status --watch # Follow changes live
+silphroad ssh desktop    # Connect to a permitted device named desktop
 ```
 
 For incoming SSH, run `silphroad ssh enable` on the destination with OpenSSH Server installed. Other apps can use `desktop.road` directly.

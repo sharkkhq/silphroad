@@ -31,7 +31,7 @@ make ci-test # offline unit tests for CI, fetcher and release scripts
 make dashboard-test       # HTTP API with real Road state (test tools: Node.js 22+, flock)
 make release-artifacts-all # unified multi-arch dist/ (x86_64 + arm64 + dashboard + SHA256SUMS)
 make up-integration       # isolated interactive onboarding, service restart, live traffic and removal (nft, systemd-analyze)
-make operator-integration # operator install and non-root onboarding (also needs --map-auto subuids/subgids, setpriv, systemd-socket-activate)
+make operator-integration # quick install and non-root onboarding (also needs --map-auto subuids/subgids, setpriv, script, systemd-socket-activate)
 make firewall-integration # managed inbound rules and TCP/UDP traffic under default-deny INPUT (iptables)
 make dns-ssh-integration  # live UDP DNS, PTR, /etc/hosts fallback, operator SSH boundary and real OpenSSH over the Road
 make install-integration  # isolated installer, hub and TUN; requires Node.js, systemd-analyze, systemd-ask-password, curl, script
@@ -93,7 +93,7 @@ silphroad hub 0.0.0.0:51800 < hub.key
 
 **Existing hub:** back up `road.db` and `hub.key`, update the dashboard and hub together, and restart them in the original directory. Do not initialize again or change keys. `silphroad road policy all` lets each newly approved device connect to every already approved device, including invitation-based devices. Use `manual` instead for explicit grants. Policy changes never rewrite existing pairs. Older Roads stay manual unless you opt in. `road init ID manual` and `road init ID all` start with all addresses available; legacy `road init ID` reserves the first two for invitations.
 
-**On the new device:** use the [one-line installer](README.md#install) or install your local build as shown below. Skip the `install` command if you already ran the one-liner.
+**On the new device:** use the [one-line installer](README.md#install) or install your local build as shown below. Skip `install` if you already ran the one-liner. If you supplied a hub to the installer, it runs `up` for you in the same terminal.
 
 ```sh
 sudo ./build/silphroad install    # once, or sudo ./silphroad install after downloading
@@ -148,7 +148,19 @@ Connected service clients automatically receive permitted device names and SSH p
 
 The systemd socket `/run/silphroad-control.sock` (0600) starts a short-lived root handler per command. Both ends verify the peer UID. Only `up`, `reup`, `down`, `status`, `logout`, `register` (preconfigured listeners), `update` (pinned source), `update-check`, `ssh-enable` (strictly for the operator's own UID), `ssh-disable`, and `ssh-key` (validated Ed25519 public key) are accepted; hub administration stays separate. To revoke operator access without stopping the tunnel, run `sudo systemctl disable --now silphroad-control.socket`. Reinstall to enable it again.
 
-Interactive setup uses Linux x86-64 or ARM64, root for installation, TUN, systemd, `/bin/sh`, standard utilities, `flock` and `getent` for hostnames. The shell integration is embedded in the executable; the tunnel needs no external helpers. State lives in `/var/lib/silphroad` (root only). One authenticated roster poll every five seconds replaces a request for each possible peer. Only individually validated maps authorize traffic. The assignment pins the version from the last `up`; later lease versions are tracked in memory. Use `journalctl -u silphroad-client` for service errors.
+Interactive setup uses Linux x86-64 or ARM64, root for installation, TUN, systemd, `/bin/sh`, standard utilities, `flock` and `getent` for hostnames. The shell integration is embedded in the executable; the tunnel needs no external helpers. State lives in `/var/lib/silphroad` (root only). One authenticated roster poll every five seconds replaces a request for each possible peer. Only individually validated maps authorize traffic. The assignment pins the version from the last `up`; later lease versions are tracked in memory. Use `silphroad logs` for service errors.
+
+## Monitor a client
+
+Run `silphroad` for a snapshot of the interactive client and services advertised by your peers. `silphroad status` and `silphroad services` remain available separately.
+
+```sh
+silphroad status --watch       # Refresh until Ctrl-C
+silphroad logs --since '10 minutes ago'
+silphroad logs --follow        # Stream new entries until Ctrl-C
+```
+
+Logs cover the interactive and invitation-based client units and use your existing system journal permissions. If you can't see system entries, ask an administrator to run `sudo silphroad logs` rather than granting general journal access.
 
 ## Versioning and updates
 
@@ -156,12 +168,12 @@ The canonical semantic version lives in `VERSION` (with release history in `CHAN
 
 - **Inspect versions:** run `silphroad version` (`--version`, `-V`, or `version --short`) and `dashboard --version` (`-V`, `version`).
 - **Fleet visibility:** connected clients exchange `MSG_VERSION` with the hub. Run `silphroad status` on a device (reports CLI version, running service version mismatches requiring `silphroad reup`, and hub version mismatches) or `silphroad devices` on the hub. The dashboard exposes `GET /version.json` (unauthenticated, with `version`, `semver`, `commit`, `protocol`, and `linux_x86_64` SHA-256), includes `hub_version` and per-device `version` in `GET /api/road`, and flags outdated devices in the **Network** and **Devices** tabs.
-- **Update clients:**
+- **Update clients:** Fresh `silphroad install` setups use GitHub Releases by default. The dashboard installer pins its HTTPS origin instead. Reinstalling does not change an existing or deliberately cleared source. The source belongs to the installation, not the device identity, so `logout` keeps it.
   - `silphroad update --check [HTTPS_ORIGIN|--github]` — read-only version check against the configured server (or an explicit `https://` origin / `--github`) without executing or modifying binaries.
   - `sudo silphroad update --set-url https://road.example.com` — pin an HTTPS update origin (stored root-only in `/var/lib/silphroad/update-url`, or written automatically to `/opt/silphroad/update-url` by `install.sh`). Clear with `sudo silphroad update --clear-url`.
-  - `silphroad update` — authorized operators can update from the pinned root-configured HTTPS origin (SHA-256 and version verified over TLS 1.2+, ELF/exec validation, atomic replacement, and automatic rollback if swap or service restart fails).
+  - `silphroad update` — authorized operators can update from the root-configured source (SHA-256 and version verified over TLS 1.2+, ELF/exec validation, atomic replacement, and automatic rollback if swap or service restart fails).
   - `sudo silphroad update ./build/silphroad` — install a local binary directly (pass `--force` to bypass the `Already up to date` check and force a reinstall/restart).
-  - `sudo silphroad update --github` — fetch the latest release from GitHub Releases.
+  - `sudo silphroad update --github` — fetch the latest GitHub release once. On older installations, upgrade first, then run `sudo silphroad update --set-url --github` to remember GitHub for future checks and updates.
   - `silphroad reup` — restart `silphroad-client.service` locally after replacing the binary.
 - **Cut a release (CI/CD — GitHub & Gitea compatible):** add the `## [X.Y.Z]` heading to `CHANGELOG.md`, run `sh scripts/release.sh prepare X.Y.Z` to update `VERSION`, commit, tag `vX.Y.Z`, and push the tag (`git push origin main vX.Y.Z`). `.github/workflows/release.yml` verifies the tag against `VERSION` and `CHANGELOG.md`, builds and tests `x86_64` and `aarch64` (under `qemu-aarch64`), packages unified multi-arch `dist/` (`make release-artifacts-all`), and publishes all 6 assets idempotently via `scripts/publish_release.py` on either GitHub Actions or Gitea Actions. `.github/workflows/ci.yml` runs the same build, `make check`, `make test`, `make dashboard-test`, `make ci-test`, ARM64 QEMU verification, and dry-run release packaging on every push and PR.
 
@@ -367,12 +379,12 @@ Exit codes on failure are distinct nonzero values: `1` invalid arguments, `2` bi
 
 ## Limitations
 
-- `mesh` requires an explicit peer list, a reachable IPv4 UDP hub and synchronized clocks. No private peer DNS, service-level grants, TCP fallback or Tailscale control-plane compatibility.
+- Low-level `mesh` requires an explicit peer list, a reachable IPv4 UDP hub and synchronized clocks. Use the interactive client for automatic peer discovery, private DNS and local service policies. There is no TCP fallback or Tailscale control-plane compatibility.
 - `road.db` is not encrypted and relies on directory permissions. Local `managed` maps remain unsigned trusted files; `mesh` authenticates the hub instead.
 - `managed` creates a TUN interface with `CAP_NET_ADMIN`; it sets MTU 1248 and does not configure addresses/routes.
 - Manual `dial`/`listen` cannot be combined with `managed`; choose one mode.
 - Tunnel traffic is IPv4 only, and addresses are pinned to the local/peer tunnel addresses in the map.
-- The node runs on Linux x86-64. Windows 11 runtime coverage is limited to the [Link suites](tests/windows/README.md), not Wintun or the daemon.
+- The node runs on Linux x86-64 and ARM64. The dashboard and its bundled download are x86-64 only. Windows 11 runtime coverage is limited to the [Link suites](tests/windows/README.md), not Wintun or the daemon.
 
 ## Boundaries
 

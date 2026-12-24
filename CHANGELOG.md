@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Fresh CLI installs remember GitHub Releases for `update` and `update --check`. Administrators can select GitHub with `sudo silphroad update --set-url --github`.
+- Pass a hub to the GitHub installer to start interactive enrollment immediately after installation.
+- Run `silphroad` for an overview, `silphroad status --watch` for live changes or `silphroad logs` to inspect the system journal.
+
 ## [0.2.1] - 2026-12-24
 
 ### Added
