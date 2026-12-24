@@ -56,7 +56,13 @@
 
         <div id="setup" hidden>
           <h3>Add a Linux device</h3>
-          <p>You'll need administrator access on the new computer. Silph Road starts automatically after installation.</p>
+          <p><a href="/silphroad-linux-x86_64" download="silphroad">Download Silph Road</a> on the new computer. Open a terminal in the download folder and run:</p>
+          <pre class="code-box">chmod +x silphroad
+<code id="up-command"></code></pre>
+          <p>Only say yes if the hub key matches this one:</p>
+          <code id="setup-key" class="mono-value key-value"></code>
+          <p>Refresh this page and compare the device key before approving. Silph Road starts automatically after that.</p>
+          <h3>Use an invitation instead</h3>
           <details>
             <summary>System requirements</summary>
             <p>Use 64-bit Intel or AMD Linux with systemd and TUN support. The setup command uses sudo, curl and standard shell tools. Silph Road chooses a free port and checks that your network isn’t already using 10.10.0.0/24.</p>

@@ -97,6 +97,7 @@ function _write_snapshot(cfg: *const Config, s: *const state.State, dst: *u8, ca
 	if not _write_u64_str_field(&w, "version", s.version) then return -500 end
 	if not _write_cstr_field(&w, "hub", cfg.hub) then return -500 end
 	if not _write_cstr_field(&w, "hub_key", cfg.hub_key) then return -500 end
+	if s.connect_all and not _write_cstr_field(&w, "policy", "all") then return -500 end
 
 	if not json.writer_key(&w, "members", 7) or not json.writer_array_begin(&w) then return -500 end
 	local i: usize = 0
@@ -107,6 +108,8 @@ function _write_snapshot(cfg: *const Config, s: *const state.State, dst: *u8, ca
 			if not json.writer_key(&w, "slot", 4) or not json.writer_u64(&w, i as u64) then return -500 end
 			if not json.writer_key(&w, "approved", 8) or not json.writer_bool(&w, member.approved) then return -500 end
 
+			local name = &s.registrations[i].name[0]
+			if name[0] ~= 0 and not _write_cstr_field(&w, "name", name) then return -500 end
 			local pub_b64: [44]u8
 			local plen, pok = codec.base64_encode(&member.public_key[0], 32, &pub_b64[0], 44)
 			if not pok or plen ~= 44 then return -500 end

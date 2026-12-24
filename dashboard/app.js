@@ -218,6 +218,7 @@
         ).sort((a, b) => a - b);
         return {
           slot: Number(m.slot),
+          name: typeof m.name === "string" ? m.name : "",
           public_key: typeof m.public_key === "string" ? m.public_key : "",
           approved: Boolean(m.approved),
           grants,
@@ -239,6 +240,7 @@
       id: raw && raw.id !== undefined && raw.id !== null ? String(raw.id) : "—",
       version: raw && raw.version !== undefined && raw.version !== null ? String(raw.version) : "—",
       hub: raw && typeof raw.hub === "string" ? raw.hub : "",
+      connectAll: raw?.policy === "all",
       hub_key: raw && typeof raw.hub_key === "string" ? raw.hub_key : "",
       members,
       invited
@@ -261,7 +263,7 @@
   }
 
   function device(slot) {
-    return "Device " + (slot + 1);
+    return state.road?.members.find(m => m.slot === slot)?.name || "Device " + (slot + 1);
   }
 
   function nextAvailableSlot(road) {
@@ -353,6 +355,8 @@
     const invitations = road.invited.length;
     els.roadCounts.textContent = `${approvedCount} approved · ${pendingCount} waiting for approval · ${invitations} unused invitation${invitations === 1 ? "" : "s"}`;
 
+    document.getElementById("up-command").textContent = "sudo ./silphroad up " + road.hub.replace(/:51800$/, "");
+    document.getElementById("setup-key").textContent = road.hub_key;
     if (road.hub) {
       els.hubEndpoint.textContent = road.hub;
       els.copyHubBtn.hidden = false;
@@ -441,6 +445,7 @@
       keyBox.appendChild(el("code", "mono-value key-value", member.public_key || "—"));
       card.appendChild(keyBox);
 
+      if (road.connectAll) card.appendChild(el("p", null, "Approval allows connections to every approved device."));
       const verifyRow = el("div", "verify-row");
       const checkLabel = el("label", "verify-check");
       const checkbox = document.createElement("input");
@@ -758,7 +763,7 @@
       showNotice(
         "success",
         device(slot) + " approved",
-        "Choose Manage to allow connections to other approved devices."
+        state.road.connectAll ? "Connections to all approved devices allowed." : "Choose Manage to allow connections to other approved devices."
       );
       await loadRoad({ keepNotice: true });
     } catch (err) {
