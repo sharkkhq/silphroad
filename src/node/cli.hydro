@@ -15,7 +15,114 @@ export struct Presence
 	peers: [state.SLOTS]u8
 end
 
+export struct Peer
+	slot: usize
+	ip: [16]u8
+	name: [64]u8
+	ip_len: usize
+	name_len: usize
+end
+
 region text
+
+function _lower(c: u8): u8
+	if c >= 65 and c <= 90 then return c + 32 end
+	return c
+end
+
+function _span_eq_ci(a: *const u8, b: *const u8, len: usize): bool
+	local i: usize = 0
+	while i < len do
+		if _lower(a[i]) ~= _lower(b[i]) then return false end
+		i += 1
+	end
+	return true
+end
+
+export function ends_ci(buf: *const u8, len: usize, suffix: *const u8, suffix_len: usize): bool
+	if len < suffix_len then return false end
+	return _span_eq_ci(&buf[len - suffix_len], suffix, suffix_len)
+end
+
+export function valid_host_char(c: u8): bool
+	if c >= 97 and c <= 122 then return true end
+	if c >= 65 and c <= 90 then return true end
+	if c >= 48 and c <= 57 then return true end
+	return c == 46 or c == 45 or c == 95
+end
+
+function _valid_ip(buf: *const u8, len: usize): bool
+	if len == 0 or len > 15 then return false end
+	local octets: usize = 0
+	local digits: usize = 0
+	local value: usize = 0
+	local i: usize = 0
+	while i < len do
+		local c = buf[i]
+		if c == 46 then
+			if digits == 0 then return false end
+			octets += 1
+			digits = 0
+			value = 0
+		elseif c >= 48 and c <= 57 then
+			digits += 1
+			if digits > 3 then return false end
+			value = value * 10 + ((c - 48) as usize)
+			if value > 255 then return false end
+		else
+			return false
+		end
+		i += 1
+	end
+	return digits > 0 and octets == 3
+end
+
+export function find_peer(peers: *const u8, len: usize, label: *const u8, label_len: usize, out: *Peer): bool
+	if label_len == 0 then return false end
+	local pos: usize = 0
+	while pos < len do
+		local line_end = pos
+		while line_end < len and peers[line_end] ~= 10 do
+			line_end += 1
+		end
+		local p = pos
+		local slot_start = p
+		while p < line_end and peers[p] >= 48 and peers[p] <= 57 do
+			p += 1
+		end
+		if p > slot_start and p < line_end and peers[p] == 32 then
+			p += 1
+			local ip_start = p
+			while p < line_end and peers[p] ~= 32 do
+				p += 1
+			end
+			local ip_len = p - ip_start
+			if ip_len > 0 and ip_len < 16 and p < line_end and peers[p] == 32 then
+				p += 1
+				local name_start = p
+				while p < line_end and peers[p] ~= 32 and peers[p] ~= 13 do
+					p += 1
+				end
+				local name_len = p - name_start
+				if name_len > 0 and name_len < 64 and name_len == label_len then
+					if _span_eq_ci(&peers[name_start], label, name_len) then
+						if _valid_ip(&peers[ip_start], ip_len) then
+							mem.copy(&out.ip[0], &peers[ip_start], ip_len)
+							out.ip[ip_len] = 0
+							out.ip_len = ip_len
+							mem.copy(&out.name[0], &peers[name_start], name_len)
+							out.name[name_len] = 0
+							out.name_len = name_len
+							return true
+						end
+					end
+				end
+			end
+		end
+		pos = line_end + 1
+	end
+	return false
+end
 
 export function print(text: *const u8)
 	osfs.write(1, text, strings.len(text))
