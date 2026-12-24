@@ -26,6 +26,8 @@ import "admin.asm" as admin
 import "join.asm" as join
 import "hub.asm" as hub
 import "mesh.asm" as mesh
+import "rtnetlink.asm" as rtnetlink
+import "interface.asm" as iface
 import "node.asm" as node
 import "std/net/stun.asm" as stun
 import "std/hash/crc32.asm" as crc32
@@ -68,6 +70,9 @@ emit hub.text
 emit hub.rodata
 emit mesh.text
 emit mesh.rodata
+emit rtnetlink.text
+emit iface.text
+emit iface.rodata
 emit node.text
 emit node.rodata
 emit stun.text

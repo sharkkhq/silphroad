@@ -24,7 +24,8 @@ build/admin.asm: src/node/admin.hydro build/store.asm build/cli.asm
 build/join.asm: src/node/join.hydro build/peer.asm build/cli.asm build/state.asm
 build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm
 build/mesh.asm: src/node/mesh.hydro build/peer.asm build/cli.asm build/state.asm
-build/node.asm: src/node/main.hydro build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm
+build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.asm
+build/node.asm: src/node/main.hydro build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm
 
 build/transport_tests.asm: tests/transport.hydro build/transport.asm
 build/peer_tests.asm: tests/peer.hydro build/peer.asm
@@ -33,12 +34,12 @@ build/state_tests.asm: tests/state.hydro build/state.asm
 build/tests.asm: tests/main.hydro build/map_tests.asm build/state_tests.asm build/link.asm build/transport_tests.asm build/peer_tests.asm
 
 build/%.asm: $(HYDRO) | build
-	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build --reproducible -o $@
+	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build -I src/node --reproducible -o $@
 
 build/silphroad: src/node/main.asm build/node.asm
 build/tests: tests/main.asm build/tests.asm
 build/silphroad build/tests: $(SAPPHIRE)
-	$(SAPPHIRE) build $(firstword $(filter %.asm,$^)) -t sysv_x64 -I $(SAPPHIRE_ROOT) -I build -o $@.new
+	$(SAPPHIRE) build $(firstword $(filter %.asm,$^)) -t sysv_x64 -I $(SAPPHIRE_ROOT) -I build -I src/node -o $@.new
 	chmod +x $@.new
 	mv $@.new $@
 

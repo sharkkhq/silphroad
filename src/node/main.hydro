@@ -14,6 +14,7 @@ import "admin.asm" as admin
 import "hub.asm" as hub
 import "join.asm" as join
 import "mesh.asm" as mesh
+import "interface.asm" as iface
 import "map.asm" as maps
 import "store.asm" as store
 import "peer.asm" as peer
@@ -129,7 +130,9 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	if argc == 3 and strings.eq(argv[1], "hub") then return hub.run(argv[2]) end
 	if argc == 8 and strings.eq(argv[1], "join") then return join.run(argv) end
 	local network: mesh.Mesh
-	local multi = argc >= 10 and strings.eq(argv[1], "mesh")
+	local check_client = argc == 7 and strings.eq(argv[1], "check-client")
+	local automatic = check_client or (argc >= 7 and strings.eq(argv[1], "client"))
+	local multi = automatic or (argc >= 10 and strings.eq(argv[1], "mesh"))
 	local node: Node
 	mem.zero(&node as *u8, sizeof(Node))
 	defer mem.secure_zero(&node as *u8, sizeof(Node))
@@ -148,7 +151,9 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	defer mem.secure_zero(&network as *u8, sizeof(mesh.Mesh))
 	if multi then
 		mem.zero(&network as *u8, sizeof(mesh.Mesh))
-		if not mesh.configure(&network, argc, argv) then return cli.fail("invalid mesh configuration or key\n") end
+		local start: u64 = 4
+		if automatic then start = 2 end
+		if not mesh.configure(&network, argc - start, &argv[start]) then return cli.fail("invalid mesh configuration or key\n") end
 		key = &network.control.private_key[0]
 		mem.copy(&node.link.public_peer[0], &network.control.public_peer[0], 32)
 		node.endpoint.family = network.hub.family
@@ -171,10 +176,14 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		if not address(argv[5], &node.ours) or not address(argv[6], &node.theirs) or udp.addr_eq(&node.ours, &node.theirs) then return cli.fail("expected distinct tunnel IPv4 addresses\n") end
 		if strings.len(argv[7]) ~= 44 or not cli.decode(argv[7], &node.link.public_peer[0]) or not cli.read_key(key) then return cli.fail("invalid key\n") end
 	else
-		return cli.fail("usage: silphroad genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
+		return cli.fail("usage: silphroad genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
 	end
 	local bind: udp.UdpAddr
-	if not udp.addr_parse(argv[3], strings.len(argv[3]), &bind) or bind.port == 0 or bind.family ~= node.endpoint.family then return cli.fail("invalid UDP bind address\n") end
+	if automatic then
+		udp.addr_ipv4(0, 0, 0, 0, 0, &bind)
+		if network.hub.ip[0] == 10 and network.hub.ip[1] == 10 and network.hub.ip[2] == 0 then return cli.fail("hub is within the tunnel subnet\n") end
+		if not iface.available() then return cli.fail("10.10.0.0/24 overlaps an existing route or cannot be checked\n") end
+	elseif not udp.addr_parse(argv[3], strings.len(argv[3]), &bind) or bind.port == 0 or bind.family ~= node.endpoint.family then return cli.fail("invalid UDP bind address\n") end
 	local check: [32]u8
 	defer mem.secure_zero(&check[0], 32)
 	if not x25519.shared_secret(&check[0], key, &node.link.public_peer[0]) then return cli.fail("invalid peer key\n") end
@@ -183,10 +192,13 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	if udp.set_nonblock(&node.socket, true) < 0 then return cli.fail("cannot set nonblocking UDP\n") end
 	local cfg: tun.TunConfig
 	mem.zero(&cfg as *u8, sizeof(tun.TunConfig))
-	cfg.name = argv[2] as u64
-	cfg.name_len = strings.len(argv[2]) as u32
+	if not automatic then
+		cfg.name = argv[2] as u64
+		cfg.name_len = strings.len(argv[2]) as u32
+		if cfg.name_len == 0 then return cli.fail("empty interface name\n") end
+	end
 	cfg.flags = tun.TUN_NONBLOCK
-	if cfg.name_len == 0 or tun.open(&node.device, &cfg) < 0 then return cli.fail("cannot open TUN (check name and CAP_NET_ADMIN)\n") end
+	if tun.open(&node.device, &cfg) < 0 then return cli.fail("cannot open TUN (check name and CAP_NET_ADMIN)\n") end
 	defer tun.close(&node.device)
 	// Linux SIOCSIFMTU: ifreq contains IFNAMSIZ bytes followed by a 24-byte union.
 	local req: [10]u32
@@ -195,6 +207,8 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	req[4] = transport.MAX_PAYLOAD as u32
 	if multi then req[4] = mesh.MTU as u32 end
 	if osfs.ioctl(node.socket.fd as i64, 0x8922, &req[0] as u64) < 0 then return cli.fail("cannot set interface MTU\n") end
+	if check_client then return 0 end
+	if automatic and iface.activate(node.socket.fd as i64, &req[0], &network.ours.ip[0]) ~= 0 then return 1 end
 	if multi then return mesh.run(&network, &node.socket, &node.device) end
 	return run(&node)
 end

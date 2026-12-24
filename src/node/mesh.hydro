@@ -65,27 +65,32 @@ export function packet(data: *const u8, n: usize, src: *const udp.UdpAddr, dst: 
 end
 
 export function configure(m: *Mesh, argc: u64, argv: **const u8): bool
-	m.road = cli.number(argv[6])
-	m.floor = cli.number(argv[7])
-	if m.road == 0 or m.floor == 0 or not udp.addr_parse(argv[4], strings.len(argv[4]), &m.hub) or m.hub.family ~= udp.AF_IPV4 or m.hub.port == 0 then return false end
-	local i: u64 = 8
+	m.road = cli.number(argv[2])
+	m.floor = cli.number(argv[3])
+	if m.road == 0 or m.floor == 0 or not udp.addr_parse(argv[0], strings.len(argv[0]), &m.hub) or m.hub.family ~= udp.AF_IPV4 or m.hub.port == 0 then return false end
+	local i: u64 = 4
 	while i < argc do
 		local value, ok = fmt.parse_u64(argv[i], strings.len(argv[i]))
 		if not ok or value >= (state.SLOTS as u64) then return false end
 		local slot = value as usize
-		if i == 8 then
+		if i == 4 then
 			m.slot = slot
 			udp.addr_ipv4(10, 10, 0, (slot + 1) as u8, 0, &m.ours)
 		else
 			if slot == m.slot or m.routes[slot].wanted then return false end
 			m.routes[slot].wanted = true
-			udp.addr_ipv4(10, 10, 0, (slot + 1) as u8, 0, &m.routes[slot].tunnel)
 		end
 		i += 1
 	end
+	local index: usize = 0
+	while index < state.SLOTS do
+		if argc == 5 then m.routes[index].wanted = index ~= m.slot end
+		if m.routes[index].wanted then udp.addr_ipv4(10, 10, 0, (index + 1) as u8, 0, &m.routes[index].tunnel) end
+		index += 1
+	end
 	local c = &m.control
 	c.dial = true
-	if strings.len(argv[5]) ~= 44 or not cli.decode(argv[5], &c.public_peer[0]) or not cli.read_key(&c.private_key[0]) then return false end
+	if strings.len(argv[1]) ~= 44 or not cli.decode(argv[1], &c.public_peer[0]) or not cli.read_key(&c.private_key[0]) then return false end
 	return x25519.pubkey(&m.public_key[0], &c.private_key[0]) and not mem.eq(&m.public_key[0], &c.public_peer[0], 32)
 end
 

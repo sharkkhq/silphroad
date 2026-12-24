@@ -1,0 +1,74 @@
+module_version 0, 1, 0
+
+import "std/os/fs.asm" as osfs
+import "std/mem.asm" as mem
+import "rtnetlink.asm" as rtnetlink
+import "cli.asm" as cli
+
+region text
+
+// RTM_NEWROUTE: compare the shared prefix, including host and covering routes.
+function clear_route(msg: *u8, size: usize): bool
+	if size < 28 or msg[16] ~= 2 or msg[17] > 32 then return false end
+	if msg[17] == 0 then return true end
+	local bits = msg[17] as u32
+	if bits > 24 then bits = 24 end
+	local pos: usize = 28
+	while pos + 4 <= size do
+		local attr = &msg[pos] as *u16
+		local len = attr[0] as usize
+		if len < 4 or pos + len > size then return false end
+		if attr[1] == 1 then
+			if len ~= 8 then return false end
+			local ip = ((msg[pos+4] as u32) << 16) | ((msg[pos+5] as u32) << 8) | (msg[pos+6] as u32)
+			return ((ip ^ 0x0a0a00) >> (24 - bits)) ~= 0
+		end
+		pos += ((len + 3) / 4) * 4
+	end
+	return false
+end
+
+export function available(): bool
+	local fd = rtnetlink.open()
+	if fd < 0 then return false end
+	defer osfs.close(fd)
+	local request: [7]u32
+	mem.zero(&request[0] as *u8, 28)
+	request[0] = 28
+	request[1] = 26 | (0x301 << 16) // RTM_GETROUTE, REQUEST | DUMP
+	request[2] = 1
+	request[4] = 2 // AF_INET
+	if osfs.write(fd, &request[0] as *u8, 28) ~= 28 then return false end
+	local buf: [65536]u8
+	while true do
+		local n = osfs.read(fd, &buf[0], 65536)
+		if n <= 0 or n >= 65536 then return false end
+		local pos: usize = 0
+		while pos < (n as usize) do
+			if pos + 16 > (n as usize) then return false end
+			local hdr = &buf[pos] as *u32
+			local len = hdr[0] as usize
+			if len < 16 or pos + len > (n as usize) or hdr[2] ~= 1 or (hdr[1] & 0x100000) ~= 0 then return false end
+			local kind = hdr[1] & 65535
+			if kind == 3 then return len >= 20 and hdr[4] == 0 end
+			if kind ~= 24 or not clear_route(&buf[pos], len) then return false end
+			pos += ((len + 3) / 4) * 4
+		end
+	end
+	return false
+end
+
+export function activate(fd: i64, req: *u32, ip: *const u8): i64
+	// Linux ifreq union: sockaddr_in for address/netmask, then interface flags.
+	req[4] = 2
+	mem.copy(&req[5] as *u8, ip, 4)
+	if osfs.ioctl(fd, 0x8916, req as u64) < 0 then return cli.fail("cannot assign tunnel address\n") end
+	req[5] = 0x00ffffff
+	if osfs.ioctl(fd, 0x891c, req as u64) < 0 then return cli.fail("cannot set tunnel netmask\n") end
+	if osfs.ioctl(fd, 0x8913, req as u64) < 0 then return cli.fail("cannot read tunnel flags\n") end
+	req[4] |= 1
+	if osfs.ioctl(fd, 0x8914, req as u64) < 0 then return cli.fail("cannot bring tunnel up\n") end
+	return 0
+end
+
+end

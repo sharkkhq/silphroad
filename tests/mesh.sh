@@ -263,10 +263,8 @@ table ip nat_test {
 NFT
 
 # Start three mesh nodes in isolated namespaces.
-ip netns exec n0 "$bin" mesh sr0 192.0.2.10:51820 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 1 2 < /run/n0.key 2>/run/n0.err &
+ip netns exec n0 "$bin" client 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 < /run/n0.key 2>/run/n0.err &
 n0_pid=$!
-wait_link n0 "$n0_pid"
-configure_tun n0 0
 
 ip netns exec n1 "$bin" mesh sr0 192.0.2.11:51821 192.0.2.1:51800 "$hub_pub" 42 "$ver" 1 0 2 < /run/n1.key 2>/run/n1.err &
 n1_pid=$!
