@@ -27,6 +27,12 @@ for (const [path, file, type] of [
   ['/app.js', 'app.js', 'text/javascript'], ['/install.sh', 'install.sh', 'text/plain'],
   ['/silphroad-linux-x86_64', '../build/silphroad', 'application/octet-stream']
 ]) assets.set(path, { type, data: readFileSync(new URL(file, import.meta.url)) });
+for (const name of ['inter', 'source-serif-4', 'source-code-pro']) {
+  for (const [suffix, type] of [['.woff2', 'font/woff2'], ['-LICENSE.txt', 'text/plain']]) {
+    const path = `/fonts/${name}${suffix}`;
+    assets.set(path, { type, data: readFileSync(new URL('.' + path, import.meta.url)) });
+  }
+}
 const scriptHash = digest(assets.get('/install.sh').data);
 const clientHash = digest(assets.get('/silphroad-linux-x86_64').data);
 

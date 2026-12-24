@@ -31,6 +31,15 @@ try {
     assert.equal((await fetch(base + path)).status, 401);
     assert.equal((await fetch(base + path, { headers: auth })).status, 200);
   }
+  const css = await (await fetch(base + '/style.css', { headers: auth })).text();
+  const fonts = [...css.matchAll(/url\("([^"]+\.woff2)"\)/g)];
+  assert.equal(fonts.length, 3);
+  for (const [, path] of fonts) {
+    assert.equal((await fetch(base + path)).status, 401);
+    const res = await fetch(base + path, { headers: { ...auth, Origin: origin } });
+    assert.equal(res.headers.get('content-type'), 'font/woff2');
+    assert.equal(Buffer.from(await res.arrayBuffer()).toString('ascii', 0, 4), 'wOF2');
+  }
   assert.equal((await fetch(base + '/road.db', { headers: auth })).status, 404);
   assert.equal((await api('road')).id, id);
   await api('invite', { slot: 1 }, 403, 'https://other.example.com');
