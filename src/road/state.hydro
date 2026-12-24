@@ -296,6 +296,10 @@ export function expire(s: *State, now: u64)
 end
 
 export function register_node(s: *State, name: *const u8, n: usize, key: *const u8, ep: *const udp.UdpAddr, now: u64, create: bool, out: *usize): i64
+	return register_available(s, name, n, key, ep, now, create, out, nil)
+end
+
+export function register_available(s: *State, name: *const u8, n: usize, key: *const u8, ep: *const udp.UdpAddr, now: u64, create: bool, out: *usize, retired: *const u8): i64
 	if not valid_name(name, n) or not _valid_key(key) or not _valid_endpoint(ep) or now == 0 then return ERR_INVALID end
 	local free = SLOTS
 	local pending: usize = 0
@@ -311,7 +315,7 @@ export function register_node(s: *State, name: *const u8, n: usize, key: *const 
 			end
 			if same then return ERR_STATE end
 			if r.expires ~= 0 then pending += 1 end
-		elseif free == SLOTS and not s.slots[i].invite_valid then
+		elseif free == SLOTS and not s.slots[i].invite_valid and (retired == nil or retired[i] == 0) then
 			free = i
 		end
 		i += 1

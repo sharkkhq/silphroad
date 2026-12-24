@@ -1,0 +1,227 @@
+module_version 0, 1, 0
+
+import "std/abi/linux.asm" as sys
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as clock
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/net/udp.asm" as udp
+import "std/crypto/random.asm" as random
+import "std/crypto/ed25519.asm" as ed
+import "std/crypto/x25519.asm" as x
+import "std/crypto/sha256.asm" as sha
+import "std/hash/crc32.asm" as crc
+import "cli.asm" as cli
+import "state.asm" as state
+import "manifest.asm" as views
+
+// Authority and device profiles live in separate private directories. Never
+// ship the authority database to a device, including the owner's own client.
+struct Authority
+	magic: u32
+	checksum: u32
+	seed: [32]u8
+	road: state.State
+	retired: [state.SLOTS]u8
+end
+
+struct Identity
+	magic: u32
+	checksum: u32
+	owner: [32]u8
+	secret: [32]u8
+	floor: views.Rollback
+	slot: usize
+end
+
+region text
+
+function load(path: *const u8, dst: *u8, cap: usize): i64
+	local flags = (sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC | sys.O_NONBLOCK) as i32
+	local fd = osfs.openat(sys.AT_FDCWD as i32, path, flags, 0) as i64
+	if fd < 0 then return fd end
+	defer osfs.close(fd)
+	local n = osfs.handle_size(fd)
+	if n <= 0 or n > (cap as i64) or osfs.read(fd, dst, n as usize) ~= (n as isize) then return -1 end
+	return n
+end
+
+function save(dir: i64, path: *const u8, data: *const u8, n: usize): bool
+	local removed = osfs.unlink(".standalone.new")
+	if removed < 0 and removed ~= -2 then return false end
+	local fd = osfs.open_excl_temp(".standalone.new")
+	if fd < 0 then return false end
+	local ok = osfs.write(fd, data, n) == (n as isize) and osfs.flush(fd) == 0
+	if osfs.close(fd) ~= 0 or not ok then return false end
+	if osfs.rename(".standalone.new", path) ~= 0 then return false end
+	if osfs.flush(dir) ~= 0 then
+		cli.fail("profile replaced but directory sync failed; durability uncertain\n")
+		return false
+	end
+	return true
+end
+
+// The full owner key, not the compact Road identifier, is the trust anchor.
+function identifier(owner: *const u8): u64
+	local data: [49]u8
+	mem.copy(&data[0], "silphroad/road/v1", 17)
+	mem.copy(&data[17], owner, 32)
+	local digest: [4]u64
+	sha.hash(&data[0], 49, &digest[0] as *u8)
+	return digest[0]
+end
+
+function lookup(s: *const state.State, name: *const u8): usize
+	local i: usize = 0
+	while i < state.SLOTS do
+		if s.slots[i].approved and strings.eq(&s.registrations[i].name[0], name) then return i end
+		i += 1
+	end
+	return state.SLOTS
+end
+
+function permit(s: *state.State, a: usize, b: usize, allow: bool): bool
+	if allow then return state.grant(s, a, b) == 0 and state.grant(s, b, a) == 0 end
+	return state.revoke(s, a, b) == 0 and state.revoke(s, b, a) == 0
+end
+
+function approve(a: *Authority, name: *const u8, addr: *const u8, key: *const u8): bool
+	local s = &a.road
+	local endpoint: udp.UdpAddr
+	mem.zero(&endpoint as *u8, sizeof(udp.UdpAddr))
+	if not udp.addr_parse(addr, strings.len(addr), &endpoint) then return false end
+	if endpoint.ip[0] == 10 and endpoint.ip[1] == 10 and endpoint.ip[2] == 0 then return false end
+	local pub: [32]u8
+	if strings.len(key) ~= 44 or not cli.decode(key, &pub[0]) then return false end
+	local shared: [32]u8
+	defer mem.secure_zero(&shared[0], 32)
+	local probe: [32]u8
+	if random.fill_bytes(&probe[0], 32) ~= 0 then return false end
+	defer mem.secure_zero(&probe[0], 32)
+	if not x.shared_secret(&shared[0], &probe[0], &pub[0]) then return false end
+	local i: usize = 0
+	while i < state.SLOTS do
+		if s.slots[i].approved and udp.addr_eq(&s.slots[i].endpoint, &endpoint) then return false end
+		i += 1
+	end
+	local slot: usize = 0
+	local now = clock.clock_realtime_ns() / 1000000000
+	if state.register_available(s, name, strings.len(name), &pub[0], &endpoint, now, true, &slot, &a.retired[0]) ~= 0 then return false end
+	return state.approve(s, slot) == 0
+end
+
+function admin(dir: i64, argc: u64, argv: **const u8): i64
+	local a: Authority
+	defer mem.secure_zero(&a as *u8, sizeof(Authority))
+	local s = &a.road
+	local cmd = argv[2]
+	local pub: [32]u8
+	local n = load("authority.db", &a as *u8, sizeof(Authority))
+	local creating = argc == 3 and strings.eq(cmd, "create")
+	if not creating and not ((argc == 3 and (strings.eq(cmd, "owner") or strings.eq(cmd, "devices"))) or (argc == 4 and (strings.eq(cmd, "export") or strings.eq(cmd, "remove"))) or (argc == 5 and (strings.eq(cmd, "allow") or strings.eq(cmd, "deny"))) or (argc == 6 and strings.eq(cmd, "approve"))) then return usage() end
+	if creating then
+		if n ~= -2 then return cli.fail("authority already exists or cannot be inspected\n") end
+		mem.zero(&a as *u8, sizeof(Authority))
+		a.magic = 0x31415253
+		if random.fill_bytes(&a.seed[0], 32) ~= 0 then return cli.fail("randomness unavailable\n") end
+		ed.pubkey(&pub[0], &a.seed[0])
+		if state.initialize(s, identifier(&pub[0]), false, true) ~= 0 then return cli.fail("cannot initialize Road\n") end
+	else
+		if n ~= (sizeof(Authority) as i64) or a.magic ~= 0x31415253 or a.checksum ~= crc.hash(&a.seed[0], sizeof(Authority) - 8) then return cli.fail("missing or invalid standalone authority.db\n") end
+		ed.pubkey(&pub[0], &a.seed[0])
+		if identifier(&pub[0]) ~= s.road_id then return cli.fail("owner identity mismatch\n") end
+		if argc == 3 and strings.eq(cmd, "owner") then return cli.print_key(&pub[0]) end
+		if argc == 3 and strings.eq(cmd, "devices") then
+			local i: usize = 0
+			while i < state.SLOTS do
+				if s.slots[i].approved then
+					cli.address(i)
+					cli.print("  ")
+					cli.print(&s.registrations[i].name[0])
+					cli.print("  ")
+					if cli.print_key(&s.slots[i].public_key[0]) ~= 0 then return 1 end
+				end
+				i += 1
+			end
+			return 0
+		end
+		if argc == 6 and strings.eq(cmd, "approve") then
+			if not approve(&a, argv[3], argv[4], argv[5]) then return cli.fail("invalid or duplicate name, endpoint or device key, or Road full\n") end
+		elseif argc == 4 and strings.eq(cmd, "export") then
+			local view: views.Manifest
+			if views.issue_for_state(s, lookup(s, argv[3]), s.version, &a.seed[0], &view) ~= 0 then return cli.fail("cannot issue view for device\n") end
+			local wire: [views.MAX_WIRE_BYTES]u8
+			local size = views.encode(&view, &wire[0], views.MAX_WIRE_BYTES)
+			if size <= 0 or osfs.write(1, &wire[0], size as usize) ~= size then return cli.fail("cannot write signed view\n") end
+			return 0
+		elseif argc == 4 and strings.eq(cmd, "remove") then
+			local slot = lookup(s, argv[3])
+			if state.remove(s, slot) ~= 0 then return cli.fail("unknown device\n") end
+			// Reserve the address so a new identity cannot inherit IP-based access.
+			a.retired[slot] = 1
+		elseif argc == 5 and (strings.eq(cmd, "allow") or strings.eq(cmd, "deny")) then
+			if not permit(s, lookup(s, argv[3]), lookup(s, argv[4]), strings.eq(cmd, "allow")) then return cli.fail("invalid pair or permission unchanged\n") end
+		else
+			return usage()
+		end
+	end
+	a.checksum = crc.hash(&a.seed[0], sizeof(Authority) - 8)
+	if not save(dir, "authority.db", &a as *const u8, sizeof(Authority)) then return cli.fail("cannot persist authority\n") end
+	if creating then return cli.print_key(&pub[0]) end
+	return 0
+end
+
+function usage(): i64
+	return cli.fail("usage: silphroad standalone create | owner | devices | approve NAME IPV4:PORT DEVICE_PUB | remove NAME | allow|deny A B | export NAME > VIEW | request OWNER_PUB | import VIEW | run PORT\n")
+end
+
+export function run(dir: i64, argc: u64, argv: **const u8, view: *views.Manifest, secret: *u8): i64
+	if argc < 3 then return usage() end
+	if osfs.flock(dir, osfs.LOCK_EX | osfs.LOCK_NB) ~= 0 then return cli.fail("standalone profile busy; retry after the current command or client stops\n") end
+	local cmd = argv[2]
+	local request = strings.eq(cmd, "request")
+	local importing = strings.eq(cmd, "import")
+	if not request and not importing and not strings.eq(cmd, "run") then return admin(dir, argc, argv) end
+	if argc ~= 4 then return usage() end
+	local id: Identity
+	defer mem.secure_zero(&id as *u8, sizeof(Identity))
+	local n = load("device.key", &id as *u8, sizeof(Identity))
+	if request and n == -2 then
+		mem.zero(&id as *u8, sizeof(Identity))
+		id.magic = 0x31445253
+		if strings.len(argv[3]) ~= 44 or not cli.decode(argv[3], &id.owner[0]) or random.fill_bytes(&id.secret[0], 32) ~= 0 then return cli.fail("invalid owner key or randomness unavailable\n") end
+		id.checksum = crc.hash(&id.owner[0], sizeof(Identity) - 8)
+		if not save(dir, "device.key", &id as *const u8, sizeof(Identity)) then return cli.fail("cannot persist identity\n") end
+	elseif n == -2 then
+		return cli.fail("missing device.key; run standalone request OWNER_PUB first\n")
+	elseif n ~= (sizeof(Identity) as i64) or id.magic ~= 0x31445253 or id.checksum ~= crc.hash(&id.owner[0], sizeof(Identity) - 8) then
+		return cli.fail("invalid device.key; restore the latest trusted profile or enroll a fresh identity\n")
+	end
+	local pub: [32]u8
+	if not x.pubkey(&pub[0], &id.secret[0]) then return cli.fail("invalid device key\n") end
+	if request then
+		local expected: [32]u8
+		if strings.len(argv[3]) ~= 44 or not cli.decode(argv[3], &expected[0]) or not mem.eq(&id.owner[0], &expected[0], 32) then return cli.fail("owner pin mismatch\n") end
+		return cli.print_key(&pub[0])
+	end
+	local wire: [views.MAX_WIRE_BYTES]u8
+	local path: *const u8 = "membership"
+	if importing then path = argv[3] end
+	n = load(path, &wire[0], views.MAX_WIRE_BYTES)
+	if n <= 0 or views.decode(&wire[0], n as usize, view) ~= 0 then return cli.fail("missing or malformed membership; import a fresh signed view\n") end
+	if not importing and view.revision ~= id.floor.revision then return cli.fail("membership does not match device.key; re-import the latest view\n") end
+	if id.floor.revision == 0 then id.slot = view.viewer_slot as usize end
+	if views.accept_for(&id.floor, view, &id.owner[0], identifier(&id.owner[0]), id.slot, &pub[0]) ~= 0 then return cli.fail("invalid, conflicting or stale signed membership\n") end
+	if importing then
+		// Advance the floor first. After an interrupted import the old view is
+		// unusable, but re-importing the same or newer signed view repairs it.
+		id.checksum = crc.hash(&id.owner[0], sizeof(Identity) - 8)
+		if not save(dir, "device.key", &id as *const u8, sizeof(Identity)) then return cli.fail("cannot persist trusted revision\n") end
+		if not save(dir, "membership", &wire[0], n as usize) then return cli.fail("cannot persist membership\n") end
+		return 0
+	end
+	mem.copy(secret, &id.secret[0], 32)
+	return 0
+end
+
+end
