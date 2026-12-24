@@ -7,6 +7,15 @@ elseif_arch aarch64
 	_SYS_GETSOCKOPT = 209
 end
 
+// hydro: function firewall(): *const u8
+contract firewall
+	inputs none
+	outputs abi.ret0
+	clobbers abi.volatile_gp, flags
+	stack_max 0
+	stack_net 0
+end
+
 // hydro: function installer(): *const u8
 contract installer
 	inputs none
@@ -87,6 +96,16 @@ credentials:
 		sys_trap _SYS_GETSOCKOPT
 		ret
 	end
+firewall:
+	do
+		let ptr @ abi.ret0
+		addr @ptr, firewall_source
+		ret
+	end
+firewall_source:
+	incbin "src/node/firewall.sh"
+	byte 0
+align 4
 installer:
 	do
 		let ptr @ abi.ret0

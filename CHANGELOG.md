@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Managed Linux clients register matching service listeners, manage tunnel-only firewall exceptions, and advertise services to permitted peers over encrypted sessions. `silphroad services` lists remote services. Root can customize or disable management in `/etc/silphroad/firewall.conf`.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added

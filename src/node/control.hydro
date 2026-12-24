@@ -1,5 +1,6 @@
 module_version 0, 1, 0
 
+import "std/fmt.asm" as fmt
 import "std/mem.asm" as mem
 import "std/str.asm" as strings
 import "std/os/fs.asm" as osfs
@@ -40,9 +41,30 @@ end
 
 export function allowed(action: *const u8, target: *const u8): bool
 	if strings.eq(action, "up") then return true end
+	if strings.eq(action, "register") then return target ~= nil and strings.len(target) <= 32 end
 	if strings.eq(action, "ssh-key") then return valid_ssh_key(target) end
 	if strings.eq(action, "ssh-enable") or strings.eq(action, "ssh-disable") then return target == nil end
 	return target == nil and (strings.eq(action, "down") or strings.eq(action, "reup") or strings.eq(action, "status") or strings.eq(action, "logout") or strings.eq(action, "update") or strings.eq(action, "update-check"))
+end
+
+export function start_firewall(name: *const u8, octet: u8, envp: **const u8): bool
+	local ip: [12]u8
+	mem.copy(&ip[0], "10.10.0.", 8)
+	local n, ok = fmt.u64_dec(&ip[8], 3, octet as u64)
+	if not ok then return false end
+	ip[8 + n] = 0
+	local args: [8]*const u8
+	args[0] = "/bin/sh"
+	args[1] = "-c"
+	args[2] = lifecycle.firewall()
+	args[3] = "silphroad"
+	args[4] = "apply"
+	args[5] = name
+	args[6] = &ip[0]
+	args[7] = nil
+	local status: i32 = -1
+	local out: [1]u8
+	return proc.spawn_capture(args[0], &args[0], envp, &out[0], 0, &status) >= 0 and status == 0
 end
 
 function run(action: *const u8, target: *const u8, remote: bool, operator: *const u8, envp: **const u8): i64
@@ -60,7 +82,12 @@ function run(action: *const u8, target: *const u8, remote: bool, operator: *cons
 	args[6] = target
 	args[7] = nil
 	args[8] = nil
-	if strings.eq(action, "install") then
+	if strings.eq(action, "firewall") then
+		args[2] = lifecycle.firewall()
+		args[4] = target
+		args[5] = nil
+		if strings.eq(target, "watch") then args[5] = &path[0] end
+	elseif strings.eq(action, "install") then
 		args[2] = lifecycle.installer()
 		args[5] = target
 		args[6] = nil
@@ -225,6 +252,7 @@ export function dispatch_update(argc: u64, argv: **const u8, envp: **const u8): 
 end
 
 export function dispatch(action: *const u8, target: *const u8, envp: **const u8): i64
+	if strings.eq(action, "services") then return run("firewall", "services", false, "", envp) end
 	if proc.geteuid() ~= 0 then
 		if not allowed(action, target) then return cli.fail("administrator privileges required\n") end
 		return request(action, target, envp, false)

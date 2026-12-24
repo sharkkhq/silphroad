@@ -22,6 +22,7 @@ home=/opt/silphroad
 bin=$home/silphroad
 key=$home/node.key
 systemctl list-units --no-pager >/dev/null || die 'systemd not running'
+[ ! -e /etc/systemd/system/silphroad-client.service ] || die 'an interactive client is already installed'
 if [ -e "$unit" ] || [ -L "$unit" ] || systemctl cat "$service" >/dev/null 2>&1; then die "$service already installed"; fi
 mkdir -m 700 "$home" || die "cannot create $home; refusing to replace existing installation"
 cd "$home"
@@ -46,15 +47,17 @@ printf 'Verify this public key before approval: '
 cat > mesh.service <<EOF
 [Unit]
 Description=Silph Road mesh client (Road $road slot $slot)
-After=network-online.target
+After=network-online.target ufw.service
 Wants=network-online.target
 
 [Service]
-ExecStart=$bin client $hub $pub $road $version $slot
+RuntimeDirectory=silphroad-client
+ExecStart=$bin mesh-service $hub $pub $road $version $slot
+ExecStopPost=$bin firewall cleanup
 StandardInput=file:$key
 Restart=always
 RestartSec=5
-CapabilityBoundingSet=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 NoNewPrivileges=yes
 
 [Install]

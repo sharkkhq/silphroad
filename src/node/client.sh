@@ -53,7 +53,7 @@ unit_body() {
     cat <<'UNIT'
 [Unit]
 Description=Silph Road client
-After=network-online.target
+After=network-online.target ufw.service
 Wants=network-online.target
 
 [Service]
@@ -63,8 +63,9 @@ WorkingDirectory=/run/silphroad-client
 ExecStart=/var/lib/silphroad/silphroad resume
 Restart=always
 RestartSec=5
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 ExecStopPost=-/var/lib/silphroad/silphroad dns-cleanup
+ExecStopPost=/var/lib/silphroad/silphroad firewall cleanup
 NoNewPrivileges=yes
 
 [Install]
@@ -718,7 +719,19 @@ if [ "$action" = resume ]; then
     resolve
     # Runtime files are read by ssh, sshd and unprivileged status queries.
     umask 022
+    "$bin" firewall watch </dev/null &
     exec "$bin" service "$endpoint" "$pin" "$road" "$version" "$slot" < "$home/node.key"
+fi
+if [ "$action" = register ]; then
+    case $target in ''|*[!a-z0-9-]*) die 'invalid service name';; esac
+    cd /run/silphroad-client || die 'start the client first'
+    [ -f profiles ] || die 'service registration is unavailable'
+    awk -v name="$target" -v uid="$operator_uid" '$1 == name && (uid == "" || $4 == uid) { found=1 } END { exit !found }' profiles ||
+        die 'no service profile for this user and name'
+    "$self" firewall apply
+    awk -v name="$target" '$1 == name { print "Registered:", $1, $2 ":" $3; found=1; exit } END { exit !found }' offers ||
+        die 'no matching listener on the Road address'
+    exit 0
 fi
 if [ "$action" = status ]; then
     if [ ! -f "$home/identity" ]; then
@@ -741,9 +754,15 @@ if [ "$action" = status ]; then
         exit 0
     fi
     cd /run/silphroad-client || die 'service starting'
+    "$self" firewall status
     "$self" connections
     exit 0
 fi
+refresh_ssh_firewall() {
+    if [ -f /run/silphroad-client/firewall.link ]; then
+        "$self" firewall apply || die 'SSH configuration changed but firewall refresh failed; check silphroad firewall status'
+    fi
+}
 if [ "$action" = ssh-disable ]; then
     [ -z "$target" ] || die 'ssh disable takes no argument'
     if [ -d "$sshd_conf" ]; then die "refusing to remove directory $sshd_conf"; fi
@@ -778,6 +797,7 @@ if [ "$action" = ssh-disable ]; then
         fi
     fi
     if [ -n "$sshd_backup" ]; then rm -f "$sshd_backup"; fi
+    refresh_ssh_firewall
     echo 'Road SSH disabled.'
     exit 0
 fi
@@ -866,6 +886,7 @@ if [ "$action" = ssh-enable ]; then
         echo 'Configured sshd; start sshd manually if not using systemd'
     fi
     if [ -n "$sshd_backup" ]; then rm -f "$sshd_backup"; fi
+    refresh_ssh_firewall
     echo "Road SSH enabled for $ssh_user (10.10.0.0/24 only)."
     exit 0
 fi
@@ -932,7 +953,6 @@ if [ "$action" = ssh-key ]; then
 fi
 systemctl list-units --no-pager >/dev/null || die 'systemd is not running'
 [ ! -e /etc/systemd/system/silphroad-mesh.service ] || die 'an invitation-based client is already installed'
-if [ -f assignment ]; then install_unit; fi
 write_ssh_client_conf
 if [ -f identity ]; then
     read -r server pin name < identity

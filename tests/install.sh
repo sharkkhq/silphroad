@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 exec unshare -Urnm --propagation private bash -euo pipefail -c "$(cat <<'ISOLATED'
+mount -t tmpfs tmpfs /run
+mkdir /run/silphroad-client
 mount -t tmpfs tmpfs /opt
 mount -t tmpfs tmpfs /etc/systemd/system
 ip link set lo up
@@ -76,10 +78,14 @@ for attempt in 1 2; do
     start=$(sed -n 's/^ExecStart=//p' "$unit")
     PATH=/nonexistent $start < "$key" &
     pid=$!
-    timeout 5 sh -ec 'until ip -4 route show 10.10.0.0/24 | grep -q "dev tun1 .*src 10.10.0.254"; do sleep .05; done'
-    ip link show tun1 | grep -q 'mtu 1200'
+    timeout 5 sh -ec 'until ip -4 route show 10.10.0.0/24 | grep -q "dev sr1 .*src 10.10.0.254"; do sleep .05; done'
+    ip link show sr1 | grep -q 'mtu 1200'
+    timeout 5 sh -ec 'until test -f /run/silphroad-client/firewall.link; do sleep .05; done'
     kill "$pid"
     wait "$pid" || test $? = 143
+    $(sed -n 's/^ExecStopPost=//p' "$unit")
+    rm -f /run/silphroad-client/firewall.link
+    test ! -e /run/silphroad-client/offers
 done
 ip route add blackhole 10.10.0.0/24
 if timeout 5 $start < "$key" 2>err; then exit 1; fi

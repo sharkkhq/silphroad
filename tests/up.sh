@@ -3,7 +3,12 @@ set -euo pipefail
 exec unshare ${OPERATOR:+--map-auto} -Urnmupf --mount-proc --propagation private bash -euo pipefail -c "$(cat <<'ISOLATED'
 bin=$PWD/build/silphroad
 api=$PWD/build/dashboard
-for dir in /run /var/lib /opt /etc/systemd/system; do mount -t tmpfs tmpfs "$dir"; done
+mount -t tmpfs tmpfs /opt
+mkdir -p /opt/etc-upper /opt/etc-work
+mount -t overlay overlay -o lowerdir=/etc,upperdir=/opt/etc-upper,workdir=/opt/etc-work,userxattr /etc
+mkdir -p /etc/silphroad /etc/ssh
+for dir in /run /var/lib /etc/systemd/system /etc/silphroad /etc/ssh; do mount -t tmpfs tmpfs "$dir"; done
+mkdir -p /etc/ssh/ssh_config.d /etc/ssh/sshd_config.d
 cd /opt
 hostname workstation
 ip link set lo up
@@ -14,6 +19,53 @@ ip link set host0 up
 ip -n laptop addr add 192.0.2.2/24 dev node0
 ip -n laptop link set node0 up
 ip -n laptop link set lo up
+if [ -n "${FIREWALL-}" ]; then
+    iptables -P INPUT DROP
+    iptables -A INPUT -i lo -j ACCEPT
+    iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    iptables -A INPUT -i host0 -j ACCEPT
+    iptables -A INPUT -s 198.51.100.1/32 -j DROP
+    iptables -N UNRELATED_CHAIN
+    iptables -A UNRELATED_CHAIN -j RETURN
+    iptables -A INPUT -s 198.51.100.2/32 -j UNRELATED_CHAIN
+    iptables -S > /opt/iptables.before
+    fw_unrelated_ok() {
+        local rules
+        rules=$(iptables -S)
+        grep -Fxq -- '-P INPUT DROP' <<< "$rules"
+        grep -Fxq -- '-A INPUT -i host0 -j ACCEPT' <<< "$rules"
+        grep -Fxq -- '-A INPUT -s 198.51.100.1/32 -j DROP' <<< "$rules"
+        grep -Fxq -- '-A INPUT -s 198.51.100.2/32 -j UNRELATED_CHAIN' <<< "$rules"
+        grep -Fxq -- '-A UNRELATED_CHAIN -j RETURN' <<< "$rules"
+    }
+    fw_clean_ok() {
+        iptables -S > /opt/iptables.after
+        diff -u /opt/iptables.before /opt/iptables.after
+    }
+    write_fw_conf() {
+        printf '%s' "$1" > /etc/silphroad/firewall.conf
+        chown 0:0 /etc/silphroad/firewall.conf
+        chmod 644 /etc/silphroad/firewall.conf
+    }
+    tcp_probe() {
+        ip netns exec laptop python3 -c '
+import socket, sys
+with socket.create_connection(("10.10.0.1", int(sys.argv[1])), timeout=1.0) as s:
+    s.settimeout(1.0)
+    assert s.recv(16) == b"ok\n"
+' "$1"
+    }
+    udp_probe() {
+        ip netns exec laptop python3 -c '
+import socket, sys
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.settimeout(1.0)
+    s.sendto(b"ping", ("10.10.0.1", int(sys.argv[1])))
+    data, _ = s.recvfrom(64)
+    assert data == b"pong"
+' "$1"
+    }
+fi
 echo '192.0.2.1 jumpgate' > hosts
 mount --bind /opt/hosts /etc/hosts
 getent ahostsv4 jumpgate >/dev/null
@@ -125,12 +177,31 @@ kill "$other"
 wait "$other" || test $? = 143
 (cd /opt/elsewhere && "$bin" approve workstation <<<yes)
 wait "$up"
+# Only successful new reservations count against the per-source creation budget.
+for n in 3 4 5; do
+    "$bin" genkey > next.key
+    if [ "$n" = 5 ]; then reject "$bin" request "$hub" "$pub" "node$n" < next.key
+    else "$bin" request "$hub" "$pub" "node$n" < next.key >/dev/null; fi
+done
 "$bin" road map 0 30 1 >/dev/null
 "$bin" road map 1 30 0 >/dev/null
 systemd-analyze verify "$unit"
 mkdir -m700 /run/silphroad-client
 start=$(sed -n 's/^ExecStart=//p' "$unit")
-ip netns exec laptop "$bin" client 192.0.2.1:51800 "$pub" 42 5 1 0 < second.key &
+if [ -n "${FIREWALL-}" ]; then
+    if [ -z "${OPERATOR-}" ]; then echo 'SocketUser=0' > /etc/systemd/system/silphroad-control.socket; fi
+    mkdir /opt/laptop-run
+    ip netns exec laptop unshare -m --propagation private bash -ec '
+        mount --bind /opt/laptop-run /run/silphroad-client
+        cd /run/silphroad-client
+        umask 022
+        exec "$1" service 192.0.2.1:51800 "$2" 42 5 1
+    ' _ "$bin" "$pub" < second.key &
+    advertised() { grep -Fxq '10.10.0.1 abra tcp 7742' /opt/laptop-run/services; }
+    withdrawn() { test -f /opt/laptop-run/services && ! advertised; }
+else
+    ip netns exec laptop "$bin" client 192.0.2.1:51800 "$pub" 42 5 1 0 < second.key &
+fi
 connected() { "$bin" status 2>/dev/null | grep -q 'Hub: Connected'; }
 peer_ready() { client_cmd status | grep -Fq 10.10.0.2; }
 no_peer() { connected && ! peer_ready; }
@@ -150,6 +221,123 @@ for attempt in 1 2; do
         sleep 6
         polls=$(nft list chain ip silph_test out | awk '/counter packets/ {print $(NF-2)}')
         [[ $polls = 1 || $polls = 2 ]]
+        if [ -n "${FIREWALL-}" ]; then
+            sr_dev=$(ip -o link show | awk -F': ' '$2 ~ /^sr[0-9]+$/ {print $2; exit}')
+            test -n "$sr_dev"
+            test ! -e /etc/silphroad/firewall.conf
+            iptables -S | grep -Fq -- "$sr_dev"
+            fw_unrelated_ok
+            fw_status=$("$bin" firewall status)
+            reject grep -Fq 7742 <<< "$fw_status"
+            reject client_cmd register abra
+            reject client_cmd register unknown
+            mkdir -m 755 /opt/ready
+            chown "${operator:-0}" /opt/ready
+            setpriv --reuid="${operator:-0}" python3 -u -c '
+import selectors, socket
+sel = selectors.DefaultSelector()
+for port in (7742, 7743, 8443):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("10.10.0.1", port))
+    s.listen(16)
+    s.setblocking(False)
+    sel.register(s, selectors.EVENT_READ, "tcp")
+for port in (8444, 8445):
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("10.10.0.1", port))
+    s.setblocking(False)
+    sel.register(s, selectors.EVENT_READ, "udp")
+open("/opt/ready/listening", "w").close()
+while True:
+    for key, _ in sel.select():
+        if key.data == "tcp":
+            try:
+                conn, _ = key.fileobj.accept()
+                try:
+                    conn.sendall(b"ok\n")
+                finally:
+                    conn.close()
+            except OSError:
+                pass
+        else:
+            try:
+                _, addr = key.fileobj.recvfrom(1024)
+                key.fileobj.sendto(b"pong", addr)
+            except OSError:
+                pass
+' &
+            fw_srv=$!
+            wait_for test -e /opt/ready/listening
+            # The operator's listener registers automatically, without restarting.
+            wait_for advertised
+            client_cmd register abra | grep -Fq 'Registered: abra tcp:7742'
+            grep -Fq 7742 <<< "$("$bin" firewall status)"
+            tcp_probe 7742
+            reject tcp_probe 7743
+            reject tcp_probe 8443
+            reject udp_probe 8444
+            # Limit access and discovery to a different peer, even on a permissive host.
+            iptables -P INPUT ACCEPT
+            write_fw_conf "service abra tcp 7742 ${operator:-0} 10.10.0.3"
+            "$bin" firewall apply
+            reject tcp_probe 7742
+            wait_for withdrawn
+            iptables -P INPUT DROP
+            write_fw_conf "service abra tcp 7742 ${operator:-0} 10.10.0.2,10.10.0.4"
+            "$bin" firewall apply
+            wait_for advertised
+            tcp_probe 7742
+            write_fw_conf $'service abra tcp 7742 0 10.10.0.255\n'
+            reject "$bin" firewall apply
+            tcp_probe 7742
+            write_fw_conf 'service abra tcp 7742 1 all'
+            "$bin" firewall apply
+            reject client_cmd register abra
+            reject tcp_probe 7742
+            # Custom policy replaces defaults.
+            write_fw_conf $'tcp 8443\nudp 8444\n'
+            "$bin" firewall apply
+            fw_unrelated_ok
+            iptables -S | grep -Fq -- "$sr_dev"
+            fw_status=$("$bin" firewall status)
+            grep -Fq 8443 <<< "$fw_status"
+            grep -Fq 8444 <<< "$fw_status"
+            reject grep -Fq 7742 <<< "$fw_status"
+            reject tcp_probe 7742
+            tcp_probe 8443
+            udp_probe 8444
+            reject tcp_probe 7743
+            reject udp_probe 8445
+            # Off policy disables Silph Road firewall rules while leaving unrelated rules intact.
+            write_fw_conf $'off\n'
+            "$bin" firewall apply
+            fw_clean_ok
+            fw_status=$("$bin" firewall status)
+            grep -Eqi 'off|disabled' <<< "$fw_status"
+            reject tcp_probe 7742
+            reject tcp_probe 8443
+            reject udp_probe 8444
+            # Removing firewall.conf and reapplying restores default policy.
+            rm -f /etc/silphroad/firewall.conf
+            "$bin" firewall apply
+            fw_unrelated_ok
+            iptables -S | grep -Fq -- "$sr_dev"
+            tcp_probe 7742
+            reject tcp_probe 7743
+            # Rebuild from the existing listener, as on a service restart.
+            "$bin" firewall cleanup
+            fw_clean_ok
+            "$bin" firewall apply
+            tcp_probe 7742
+            wait_for advertised
+            kill "$fw_srv"
+            wait "$fw_srv" || test $? = 143
+            wait_for withdrawn
+            wait_for test ! -s /run/silphroad-client/offers
+            reject grep -Fq 7742 <<< "$(iptables -S)"
+        fi
     else
         "$bin" road revoke 0 1
         wait_for no_peer
@@ -157,6 +345,11 @@ for attempt in 1 2; do
     fi
     kill "$client"
     wait "$client" || test $? = 143
+    if [ -n "${FIREWALL-}" ]; then
+        "$bin" firewall cleanup
+        fw_clean_ok
+        "$bin" firewall status >/dev/null
+    fi
     if [ "$attempt" = 1 ]; then
         # Local restart refreshes a stale installed binary and restarts without hub contact.
         reject client_cmd reup jumpgate
@@ -194,12 +387,6 @@ client_cmd logout
 reject client_cmd reup
 test ! -e "$key" && test ! -e "$unit"
 "$bin" status | grep -q 'Not registered'
-# Only successful new reservations count against the per-source creation budget.
-for n in 3 4 5; do
-    "$bin" genkey > next.key
-    if [ "$n" = 5 ]; then reject "$bin" request "$hub" "$pub" "node$n" < next.key
-    else "$bin" request "$hub" "$pub" "node$n" < next.key >/dev/null; fi
-done
-echo 'PASS: pin, pending registration, approval, automatic grants, live peers, reconnect, removal and throttling'
+echo "PASS: pin, pending registration, approval, automatic grants, live peers, reconnect, removal and throttling${FIREWALL:+, firewall}"
 ISOLATED
 )"

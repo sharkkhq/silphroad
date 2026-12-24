@@ -294,10 +294,15 @@ grep -Fq 'workstation.road' /opt/laptop_run/authorized_keys
 echo 'PASS: cold-start zero-password, verified-host-key silphroad ssh over encrypted Road tunnel'
 
 # 5. Verify operator SSH enable/disable security boundary and status!
+reject op_cmd firewall apply
+reject op_cmd firewall cleanup
 reject op_cmd ssh enable root
 reject op_cmd ssh enable silphop2
 op_cmd ssh enable | grep -Fq 'Road SSH enabled for silphop'
 test -f /etc/ssh/sshd_config.d/50-silphroad.conf
+if command -v iptables >/dev/null; then
+    iptables -S | grep -E -- '--dport 22 .* -j ACCEPT$'
+fi
 grep -Fq 'Match Address 10.10.0.0/24 User silphop' /etc/ssh/sshd_config.d/50-silphroad.conf
 sshd -t
 op_cmd ssh status | grep -Fq 'Incoming Road SSH: Enabled (user silphop)'
@@ -306,6 +311,9 @@ op_cmd ssh status | grep -Fq 'host key published, user key published'
 # Also test ssh disable cleans drop-in.
 op_cmd ssh disable | grep -Fq 'Road SSH disabled.'
 test ! -e /etc/ssh/sshd_config.d/50-silphroad.conf
+if command -v iptables >/dev/null; then
+    reject grep -F -- '--dport 22 ' <<< "$(iptables -S)"
+fi
 op_cmd ssh status | grep -Fq 'Incoming Road SSH: Disabled'
 
 # 6. Verify revocation removes laptop from DNS and drops workstation's SSH key from laptop!
