@@ -71,7 +71,7 @@ function _bump(s: *State): bool
 	return true
 end
 
-function _is_granted(s: *const State, viewer: usize, peer: usize): bool
+export function _is_granted(s: *const State, viewer: usize, peer: usize): bool
 	local index = viewer * SLOTS + peer
 	local mask: u8 = (1 << (index & 7)) as u8
 	return (s.grants[index >> 3] & mask) ~= 0

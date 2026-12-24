@@ -38,8 +38,9 @@ build/%.asm: $(HYDRO) | build
 build/silphroad: src/node/main.asm build/node.asm
 build/tests: tests/main.asm build/tests.asm
 build/silphroad build/tests: $(SAPPHIRE)
-	$(SAPPHIRE) build $(firstword $(filter %.asm,$^)) -t sysv_x64 -I $(SAPPHIRE_ROOT) -I build -o $@
-	chmod +x $@
+	$(SAPPHIRE) build $(firstword $(filter %.asm,$^)) -t sysv_x64 -I $(SAPPHIRE_ROOT) -I build -o $@.new
+	chmod +x $@.new
+	mv $@.new $@
 
 test: build/tests node
 	./build/tests

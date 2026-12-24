@@ -29,6 +29,9 @@ reject road init 0
 road init 42
 reject road init 43
 test "$(road version)" = 1
+test "$(road status)" = "42 1
+0
+1"
 printf interrupted > .road.db.new
 road invite 0 > old
 road invite 0 > current
@@ -52,6 +55,9 @@ wait "$second"
 test "$(road version)" = 9
 reject road map 0 60
 road grant 0
+test "$(road status)" = "42 10
+0 1 $a 192.0.2.1:51820 1
+1 1 $b 192.0.2.2:51820"
 reject road map 1 60
 reject road map 0 0
 reject road map 0 18446744073709551615
