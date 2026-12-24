@@ -42,7 +42,7 @@ export function allowed(action: *const u8, target: *const u8): bool
 	if strings.eq(action, "up") then return true end
 	if strings.eq(action, "ssh-key") then return valid_ssh_key(target) end
 	if strings.eq(action, "ssh-enable") or strings.eq(action, "ssh-disable") then return target == nil end
-	return target == nil and (strings.eq(action, "down") or strings.eq(action, "status") or strings.eq(action, "logout"))
+	return target == nil and (strings.eq(action, "down") or strings.eq(action, "reup") or strings.eq(action, "status") or strings.eq(action, "logout"))
 end
 
 function run(action: *const u8, target: *const u8, remote: bool, operator: *const u8, envp: **const u8): i64

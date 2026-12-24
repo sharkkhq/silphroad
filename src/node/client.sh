@@ -70,7 +70,7 @@ NoNewPrivileges=yes
 WantedBy=multi-user.target
 UNIT
 }
-# Write the service unit when missing or stale so existing installs upgrade on `up`.
+# Write the service unit when missing or stale so existing installs upgrade on `up` or `reup`.
 install_unit() {
     if [ -f "$unit" ] && [ ! -L "$unit" ] && unit_body | cmp -s - "$unit"; then return 0; fi
     if [ -L "$unit" ] || [ -d "$unit" ]; then die "refusing to replace $unit"; fi
@@ -81,6 +81,16 @@ install_unit() {
     fi
     mv -f "$unit_tmp" "$unit" || { rm -f "$unit_tmp"; die 'cannot install unit file'; }
     systemctl daemon-reload
+}
+install_bin() {
+    if [ -f "$bin" ] && [ ! -L "$bin" ] && [ "$(stat -c '%u:%a' "$bin")" = 0:700 ] && cmp -s "$self" "$bin"; then return 0; fi
+    if [ -L "$bin" ] || [ -d "$bin" ]; then die "refusing to replace $bin"; fi
+    bin_tmp=$(mktemp "$home/.client.XXXXXXXX") || die 'cannot copy client executable'
+    if ! cp "$self" "$bin_tmp" || ! chmod 700 "$bin_tmp"; then
+        rm -f "$bin_tmp"
+        die 'cannot copy client executable'
+    fi
+    mv -f "$bin_tmp" "$bin" || { rm -f "$bin_tmp"; die 'cannot install client executable'; }
 }
 reload_sshd() {
     command -v systemctl >/dev/null 2>&1 || return 0
@@ -279,6 +289,29 @@ if [ "$action" = down ] || [ "$action" = logout ]; then
     fi
     exit 0
 fi
+if [ "$action" = reup ]; then
+    [ -z "$target" ] || die 'reup takes no argument'
+    systemctl list-units --no-pager >/dev/null || die 'systemd is not running'
+    [ ! -e /etc/systemd/system/silphroad-mesh.service ] || die 'an invitation-based client is already installed'
+    [ -f identity ] || die 'not registered; use silphroad up HOST'
+    [ -f node.key ] || die 'identity key missing; refusing to replace it'
+    [ -f assignment ] || die 'registration incomplete; run silphroad up'
+    server= pin= name=
+    read -r server pin name < identity || true
+    [ -n "$server" ] && [ -n "$pin" ] && [ -n "$name" ] || die 'invalid identity'
+    road= version= slot=
+    read -r road version slot < assignment || true
+    [ -n "$road" ] && [ -n "$version" ] && [ -n "$slot" ] || die 'invalid assignment'
+    case $road$version$slot in *[!0-9]*) die 'invalid assignment';; esac
+    [ "$slot" -le 253 ] || die 'invalid assignment'
+    install_bin
+    write_ssh_client_conf
+    install_unit
+    systemctl enable "$service"
+    systemctl restart "$service"
+    echo "Client restarted (10.10.0.$((slot + 1))). Use silphroad status to check connectivity."
+    exit 0
+fi
 if [ "$action" = ssh-key ]; then
     [ -n "$target" ] || die 'invalid SSH public key'
     [ "${#target}" = 68 ] || die 'invalid SSH public key'
@@ -352,9 +385,7 @@ if [ "$control" = control ]; then
 fi
 printf '%s %s %s\n' "$2" "$3" "$4" > .assignment
 mv .assignment assignment
-cp "$self" .client
-chmod 700 .client
-mv .client "$bin"
+install_bin
 install_unit
 systemctl daemon-reload
 systemctl enable --now "$service"

@@ -24,7 +24,10 @@ case $1 in
     list-units|daemon-reload) exit 0;;
     enable)
         if [ "$2 $3" = '--now silphroad-control.socket' ]; then exit 0; fi
-        test "$2 $3" = '--now silphroad-client.service' && touch /run/enabled;;
+        if [ "$2" = silphroad-client.service ] || [ "$2 $3" = '--now silphroad-client.service' ]; then touch /run/enabled; exit 0; fi
+        exit 1;;
+    restart)
+        test "$2" = silphroad-client.service && touch /run/restarted;;
     disable) test "$2 $3" = '--now silphroad-client.service' && rm -f /run/enabled;;
     is-active) test -e /run/enabled;;
     *) exit 1;;
@@ -76,6 +79,8 @@ if [ -n "${OPERATOR-}" ]; then
     reject client_cmd install
     reject client_cmd up $'jumpgate\nlogout'
 fi
+reject client_cmd reup
+reject client_cmd reup jumpgate
 reject client_cmd up jumpgate <<<no
 test ! -e "$key"
 if [ -n "${OPERATOR-}" ]; then
@@ -83,10 +88,12 @@ if [ -n "${OPERATOR-}" ]; then
     pending=$!
     wait_for grep -q 'Waiting for' pending
     reject client_cmd down
+    reject client_cmd reup
     kill "$pending"
     wait "$pending" || test $? = 143
     wait_for flock -n /var/lib/silphroad true
     test ! -e "$unit"
+    reject client_cmd reup
 fi
 client_cmd up jumpgate <<<yes > log &
 up=$!
@@ -150,19 +157,41 @@ for attempt in 1 2; do
     fi
     kill "$client"
     wait "$client" || test $? = 143
+    if [ "$attempt" = 1 ]; then
+        # Local restart refreshes a stale installed binary and restarts without hub contact.
+        reject client_cmd reup jumpgate
+        printf 'stale' > /var/lib/silphroad/silphroad
+        chmod 700 /var/lib/silphroad/silphroad
+        rm -f /run/restarted
+        client_cmd reup | grep -q 'Client restarted (10.10.0.1)'
+        test -e /run/enabled && test -e /run/restarted
+        cmp -s "$bin" /var/lib/silphroad/silphroad
+        test "$("$bin" pubkey < "$key")" = "$node"
+    fi
     client_cmd down
     rm -f /run/silphroad-client/.presence
     test ! -e /run/enabled
     client_cmd status | grep -q Disconnected
     reject client_cmd up 127.0.0.1
-    if [ "$attempt" = 1 ]; then client_cmd up; fi
+    if [ "$attempt" = 1 ]; then
+        rm -f /run/restarted
+        client_cmd reup | grep -q 'Client restarted (10.10.0.1)'
+        test -e /run/enabled && test -e /run/restarted
+        client_cmd down
+        client_cmd up
+    fi
     test "$("$bin" pubkey < "$key")" = "$node"
 done
 (cd /opt/elsewhere && "$bin" remove workstation)
 reject "$bin" lookup "$hub" "$pub" workstation < "$key"
 reject "$bin" up
 reject "$bin" road map 1 30 0
+# reup is strictly local: it still restarts from local state even when hub rejects/is unreachable.
+rm -f /run/restarted
+client_cmd reup | grep -q 'Client restarted (10.10.0.1)'
+test -e /run/enabled && test -e /run/restarted
 client_cmd logout
+reject client_cmd reup
 test ! -e "$key" && test ! -e "$unit"
 "$bin" status | grep -q 'Not registered'
 # Only successful new reservations count against the per-source creation budget.
