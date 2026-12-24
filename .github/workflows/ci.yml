@@ -97,6 +97,7 @@ jobs:
           set -euo pipefail
           make release-artifacts-all
           (cd dist && sha256sum --check SHA256SUMS)
+          RELEASE_DIST=dist python3 -m unittest discover -s tests -p test_installer.py
           ver="$(tr -d '[:space:]' < VERSION)"
           python3 scripts/publish_release.py --dry-run \
             --tag "v${ver}" \

@@ -130,6 +130,7 @@ jobs:
           set -euo pipefail
           make release-artifacts-all
           (cd dist && sha256sum --check SHA256SUMS)
+          RELEASE_DIST=dist python3 -m unittest discover -s tests -p test_installer.py
           python3 - <<'PY'
           import json
           import os
