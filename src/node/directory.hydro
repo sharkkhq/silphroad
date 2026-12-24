@@ -15,17 +15,24 @@ import "transport.asm" as transport
 
 export const MSG_DIR: u8 = 4
 export const MSG_SSH_PUB: u8 = 5
+export const MSG_VERSION: u8 = 6
 export const DIR_FLAG_HOST: u8 = 1
 export const DIR_FLAG_USER: u8 = 2
 export const DIR_HEADER_SIZE: usize = 18
 export const DIR_COMPLETE: u8 = 255
 export const SSH_PUB_SIZE: usize = 80
 export const SSH_ED25519_LINE_LEN: usize = 80 // "ssh-ed25519 " (12) + 68 base64 chars
+export const VERSION_MSG_SIZE: usize = 48
+export const VERSION_MAX_LEN: usize = 40
+export const PROTOCOL_VERSION: u16 = 1
 
 const assert(SSH_PUB_SIZE % transport.PADDING == 0)
+const assert(VERSION_MSG_SIZE % transport.PADDING == 0)
 const assert(DIR_HEADER_SIZE == 18)
 
 const HOSTS_EBUSY_MAX: usize = 65536
+const VERSIONS_FILE_MAX: usize = 16384
+const CLIENT_VERSION_FILE_MAX: usize = 256
 const PATH_BUF_CAP: usize = 4096
 const EPERM: i64 = -1
 const ENOENT: i64 = -2
@@ -46,6 +53,18 @@ end
 
 export struct Directory
 	entries: [state.SLOTS]Entry
+end
+
+export struct VersionEntry
+	len: u8
+	_pad: u8
+	proto: u16
+	text: [41]u8
+end
+
+export struct VersionTable
+	hub: VersionEntry
+	peers: [state.SLOTS]VersionEntry
 end
 
 struct Writer
@@ -990,6 +1009,325 @@ end
 export function clean_hosts_file(path: *const u8): bool
 	if path == nil then return false end
 	return _commit_hosts(path, nil, false)
+end
+
+function _is_version_char(c: u8): bool
+	if c >= 48 and c <= 57 then return true end
+	if c >= 65 and c <= 90 then return true end
+	if c >= 97 and c <= 122 then return true end
+	return c == 46 or c == 43 or c == 45
+end
+
+export function valid_version(s: *const u8, len: usize): bool
+	if s == nil or len == 0 or len > VERSION_MAX_LEN then return false end
+	if s[0] < 48 or s[0] > 57 then return false end
+	local i: usize = 1
+	while i < len do
+		if not _is_version_char(s[i]) then return false end
+		i += 1
+	end
+	return true
+end
+
+function _cstr_len_bounded(s: *const u8, max_len: usize): usize
+	local i: usize = 0
+	while i <= max_len and s[i] ~= 0 do
+		i += 1
+	end
+	return i
+end
+
+function _parse_dec_bounded(s: *const u8, len: usize, max_val: u64, out: *u64): bool
+	if len == 0 then return false end
+	if len > 1 and s[0] == 48 then return false end
+	local v: u64 = 0
+	local i: usize = 0
+	while i < len do
+		local c = s[i]
+		if c < 48 or c > 57 then return false end
+		local d = (c - 48) as u64
+		if d > max_val or v > (max_val - d) / 10 then return false end
+		v = v * 10 + d
+		i += 1
+	end
+	out.* = v
+	return true
+end
+
+function _entry_version_ok(e: *const VersionEntry): bool
+	if e.len == 0 then return true end
+	if e.proto == 0 then return false end
+	return valid_version(&e.text[0], e.len as usize)
+end
+
+function _set_version_entry(dst: *VersionEntry, ver: *const u8, ver_len: usize, proto: u16)
+	mem.zero(dst as *u8, sizeof(VersionEntry))
+	dst.len = ver_len as u8
+	dst.proto = proto
+	mem.copy(&dst.text[0], ver, ver_len)
+	dst.text[ver_len] = 0
+end
+
+function _write_version_line(w: *Writer, tag: *const u8, ver: *const u8, ver_len: usize, proto: u16)
+	_writer_str(w, tag)
+	_writer_byte(w, 32)
+	_writer_bytes(w, ver, ver_len)
+	_writer_byte(w, 32)
+	_writer_u64(w, proto as u64)
+	_writer_byte(w, 10)
+end
+
+function _parse_version_line(line: *const u8, len: usize, tag_len_out: *usize, ver_off_out: *usize, ver_len_out: *usize, proto_out: *u16): bool
+	local sp1: usize = 0
+	while sp1 < len and line[sp1] ~= 32 do
+		sp1 += 1
+	end
+	if sp1 == 0 or sp1 + 1 >= len then return false end
+	local sp2: usize = sp1 + 1
+	while sp2 < len and line[sp2] ~= 32 do
+		sp2 += 1
+	end
+	if sp2 == sp1 + 1 or sp2 + 1 >= len then return false end
+	local voff = sp1 + 1
+	local vlen = sp2 - voff
+	local poff = sp2 + 1
+	local plen = len - poff
+	if not valid_version(&line[voff], vlen) then return false end
+	local proto: u64 = 0
+	if not _parse_dec_bounded(&line[poff], plen, 65535, &proto) or proto == 0 then
+		return false
+	end
+	tag_len_out.* = sp1
+	ver_off_out.* = voff
+	ver_len_out.* = vlen
+	proto_out.* = proto as u16
+	return true
+end
+
+function _read_file_bounded(path: *const u8, dst: *u8, cap: usize, len_out: *usize): bool
+	local ro_flags: i32 = (sys.O_NOFOLLOW | sys.O_CLOEXEC) as i32
+	local fd = osfs.openat(sys.AT_FDCWD as i32, path, ro_flags, 0) as i64
+	if fd < 0 then return false end
+	defer osfs.close(fd)
+	local used: usize = 0
+	while used < cap do
+		local got = osfs.read(fd, &dst[used], cap - used)
+		if got == EINTR then continue end
+		if got < 0 then return false end
+		if got == 0 then break end
+		used += got as usize
+	end
+	if used == cap then
+		local probe: [1]u8
+		while true do
+			local extra = osfs.read(fd, &probe[0], 1)
+			if extra == EINTR then continue end
+			if extra ~= 0 then return false end
+			break
+		end
+	end
+	len_out.* = used
+	return true
+end
+
+export function encode_version(out: *u8, proto: u16, ver: *const u8, ver_len: usize): usize
+	if out == nil or proto == 0 or not valid_version(ver, ver_len) then return 0 end
+	mem.zero(out, VERSION_MSG_SIZE)
+	out[0] = MSG_VERSION
+	out[1] = 0
+	out[2] = (proto & 0xFF) as u8
+	out[3] = ((proto >> 8) & 0xFF) as u8
+	out[4] = ver_len as u8
+	mem.copy(&out[5], ver, ver_len)
+	return VERSION_MSG_SIZE
+end
+
+export function decode_version(buf: *const u8, len: usize, proto_out: *u16, ver_out: *u8, ver_len_out: *u8): bool
+	if buf == nil or proto_out == nil or ver_out == nil or ver_len_out == nil then
+		return false
+	end
+	if len ~= VERSION_MSG_SIZE or buf[0] ~= MSG_VERSION or buf[1] ~= 0 then
+		return false
+	end
+	local proto: u16 = (buf[2] as u16) | ((buf[3] as u16) << 8)
+	if proto == 0 then return false end
+	local vlen: usize = buf[4] as usize
+	if not valid_version(&buf[5], vlen) then return false end
+	local tail_off = 5 + vlen
+	if not _all_zero(&buf[tail_off], VERSION_MSG_SIZE - tail_off) then return false end
+	mem.copy(ver_out, &buf[5], vlen)
+	ver_out[vlen] = 0
+	proto_out.* = proto
+	ver_len_out.* = vlen as u8
+	return true
+end
+
+export function write_versions_file(t: *const VersionTable, path: *const u8): bool
+	if t == nil or path == nil then return false end
+	local tmp_path: [PATH_BUF_CAP]u8
+	local fd = _open_temp(path, &tmp_path[0])
+	if fd < 0 then return false end
+	local w: Writer
+	_writer_init(&w, fd)
+	if t.hub.len > 0 then
+		if not _entry_version_ok(&t.hub) then
+			w.err = true
+		else
+			_write_version_line(&w, "hub", &t.hub.text[0], t.hub.len as usize, t.hub.proto)
+		end
+	end
+	if not w.err then
+		local slot: usize = 0
+		while slot < state.SLOTS do
+			local e = &t.peers[slot]
+			if e.len > 0 then
+				if not _entry_version_ok(e) then
+					w.err = true
+					break
+				end
+				_writer_u64(&w, slot as u64)
+				_writer_byte(&w, 32)
+				_writer_bytes(&w, &e.text[0], e.len as usize)
+				_writer_byte(&w, 32)
+				_writer_u64(&w, e.proto as u64)
+				_writer_byte(&w, 10)
+			end
+			slot += 1
+		end
+	end
+	local ok = _writer_flush(&w)
+	return _finish_atomic(fd, &tmp_path[0], path, ok) == 0
+end
+
+export function read_versions_file(path: *const u8, out: *VersionTable): bool
+	if path == nil or out == nil then return false end
+	mem.zero(out as *u8, sizeof(VersionTable))
+	local buf: [VERSIONS_FILE_MAX]u8
+	local n: usize = 0
+	if not _read_file_bounded(path, &buf[0], VERSIONS_FILE_MAX, &n) then return false end
+	local pos: usize = 0
+	while pos < n do
+		local end_pos = pos
+		while end_pos < n and buf[end_pos] ~= 10 do
+			end_pos += 1
+		end
+		local line_len = end_pos - pos
+		if line_len > 0 and buf[pos + line_len - 1] == 13 then
+			line_len -= 1
+		end
+		if line_len > 0 then
+			local tag_len: usize = 0
+			local voff: usize = 0
+			local vlen: usize = 0
+			local proto: u16 = 0
+			if not _parse_version_line(&buf[pos], line_len, &tag_len, &voff, &vlen, &proto) then
+				mem.zero(out as *u8, sizeof(VersionTable))
+				return false
+			end
+			if tag_len == 3 and mem.eq(&buf[pos], "hub", 3) then
+				if out.hub.len ~= 0 then
+					mem.zero(out as *u8, sizeof(VersionTable))
+					return false
+				end
+				_set_version_entry(&out.hub, &buf[pos + voff], vlen, proto)
+			else
+				local slot: u64 = 0
+				if not _parse_dec_bounded(&buf[pos], tag_len, (state.SLOTS - 1) as u64, &slot) then
+					mem.zero(out as *u8, sizeof(VersionTable))
+					return false
+				end
+				local dst = &out.peers[slot as usize]
+				if dst.len ~= 0 then
+					mem.zero(out as *u8, sizeof(VersionTable))
+					return false
+				end
+				_set_version_entry(dst, &buf[pos + voff], vlen, proto)
+			end
+		end
+		pos = end_pos
+		if pos < n then pos += 1 end
+	end
+	return true
+end
+
+export function write_client_version_info(client_ver: *const u8, client_proto: u16, has_hub: bool, hub_ver: *const u8, hub_proto: u16, path: *const u8): bool
+	if path == nil or client_ver == nil or client_proto == 0 then return false end
+	local c_len = _cstr_len_bounded(client_ver, VERSION_MAX_LEN)
+	if not valid_version(client_ver, c_len) then return false end
+	local h_len: usize = 0
+	if has_hub then
+		if hub_ver == nil or hub_proto == 0 then return false end
+		h_len = _cstr_len_bounded(hub_ver, VERSION_MAX_LEN)
+		if not valid_version(hub_ver, h_len) then return false end
+	end
+	local tmp_path: [PATH_BUF_CAP]u8
+	local fd = _open_temp(path, &tmp_path[0])
+	if fd < 0 then return false end
+	local w: Writer
+	_writer_init(&w, fd)
+	_write_version_line(&w, "client", client_ver, c_len, client_proto)
+	if has_hub then
+		_write_version_line(&w, "hub", hub_ver, h_len, hub_proto)
+	end
+	local ok = _writer_flush(&w)
+	return _finish_atomic(fd, &tmp_path[0], path, ok) == 0
+end
+
+export function read_client_version_info(path: *const u8, client_out: *VersionEntry, hub_out: *VersionEntry): bool
+	if path == nil or client_out == nil or hub_out == nil then return false end
+	mem.zero(client_out as *u8, sizeof(VersionEntry))
+	mem.zero(hub_out as *u8, sizeof(VersionEntry))
+	local buf: [CLIENT_VERSION_FILE_MAX]u8
+	local n: usize = 0
+	if not _read_file_bounded(path, &buf[0], CLIENT_VERSION_FILE_MAX, &n) then return false end
+	local pos: usize = 0
+	while pos < n do
+		local end_pos = pos
+		while end_pos < n and buf[end_pos] ~= 10 do
+			end_pos += 1
+		end
+		local line_len = end_pos - pos
+		if line_len > 0 and buf[pos + line_len - 1] == 13 then
+			line_len -= 1
+		end
+		if line_len > 0 then
+			local tag_len: usize = 0
+			local voff: usize = 0
+			local vlen: usize = 0
+			local proto: u16 = 0
+			if not _parse_version_line(&buf[pos], line_len, &tag_len, &voff, &vlen, &proto) then
+				mem.zero(client_out as *u8, sizeof(VersionEntry))
+				mem.zero(hub_out as *u8, sizeof(VersionEntry))
+				return false
+			end
+			if tag_len == 6 and mem.eq(&buf[pos], "client", 6) then
+				if client_out.len ~= 0 then
+					mem.zero(client_out as *u8, sizeof(VersionEntry))
+					mem.zero(hub_out as *u8, sizeof(VersionEntry))
+					return false
+				end
+				_set_version_entry(client_out, &buf[pos + voff], vlen, proto)
+			elseif tag_len == 3 and mem.eq(&buf[pos], "hub", 3) then
+				if hub_out.len ~= 0 then
+					mem.zero(client_out as *u8, sizeof(VersionEntry))
+					mem.zero(hub_out as *u8, sizeof(VersionEntry))
+					return false
+				end
+				_set_version_entry(hub_out, &buf[pos + voff], vlen, proto)
+			else
+				mem.zero(client_out as *u8, sizeof(VersionEntry))
+				mem.zero(hub_out as *u8, sizeof(VersionEntry))
+				return false
+			end
+		end
+		pos = end_pos
+		if pos < n then pos += 1 end
+	end
+	if client_out.len == 0 then
+		mem.zero(hub_out as *u8, sizeof(VersionEntry))
+		return false
+	end
+	return true
 end
 
 end

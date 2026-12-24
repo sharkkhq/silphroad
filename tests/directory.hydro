@@ -505,6 +505,272 @@ function _test_files(): i64
 	return 0
 end
 
+function _set_version(e: *dir.VersionEntry, s: *const u8, proto: u16)
+	local n = strings.len(s)
+	mem.zero(e as *u8, sizeof(dir.VersionEntry))
+	e.len = n as u8
+	e.proto = proto
+	mem.copy(&e.text[0], s, n)
+	e.text[n] = 0
+end
+
+function _version_entry_eq(a: *const dir.VersionEntry, b: *const dir.VersionEntry): bool
+	if a.len ~= b.len or a.proto ~= b.proto then return false end
+	if a.len == 0 then return true end
+	if not mem.eq(&a.text[0], &b.text[0], a.len as usize) then return false end
+	return a.text[a.len as usize] == 0
+end
+
+function _test_version_codec(): i64
+	// valid_version positive cases.
+	local v1 = "0.1.0"
+	local v2 = "1.2.3-rc.1+abc123-dirty"
+	local v40 = "1.2.345678901234567890123456789012345678"
+	local v41 = "1.2.3456789012345678901234567890123456789"
+	if strings.len(v40) ~= dir.VERSION_MAX_LEN then return 130 end
+	if not dir.valid_version(v1, strings.len(v1)) then return 131 end
+	if not dir.valid_version(v2, strings.len(v2)) then return 132 end
+	if not dir.valid_version(v40, strings.len(v40)) then return 133 end
+	if not dir.valid_version("9", 1) then return 134 end
+	if not dir.valid_version("0.0.0-AZaz+09", 13) then return 135 end
+
+	// valid_version negative cases.
+	if dir.valid_version(nil, 1) then return 136 end
+	if dir.valid_version(v1, 0) then return 137 end
+	if dir.valid_version(v41, strings.len(v41)) then return 138 end
+	if dir.valid_version("v1.0.0", 6) then return 139 end
+	if dir.valid_version("-1.0.0", 6) then return 140 end
+	if dir.valid_version(".1.0.0", 6) then return 141 end
+	if dir.valid_version("+1.0.0", 6) then return 142 end
+	if dir.valid_version("1.0.0 ", 6) then return 143 end
+	if dir.valid_version("1.0 0", 5) then return 144 end
+	if dir.valid_version("1.0.0\n", 6) then return 145 end
+	if dir.valid_version("1.0.0\t", 6) then return 146 end
+	if dir.valid_version("1.0_0", 5) then return 147 end
+	if dir.valid_version("1.0/0", 5) then return 148 end
+	local ctrl: [3]u8
+	ctrl[0] = 49
+	ctrl[1] = 1
+	ctrl[2] = 50
+	if dir.valid_version(&ctrl[0], 3) then return 149 end
+
+	// encode_version / decode_version round-trips.
+	local wire: [dir.VERSION_MSG_SIZE]u8
+	local out_ver: [41]u8
+	local out_proto: u16 = 0
+	local out_len: u8 = 0
+
+	// Normal version, proto=1.
+	if dir.encode_version(&wire[0], 1, v2, strings.len(v2)) ~= dir.VERSION_MSG_SIZE then return 150 end
+	mem.set(&out_ver[0], 0xFF, 41)
+	if not dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 151 end
+	if out_proto ~= 1 or (out_len as usize) ~= strings.len(v2) then return 152 end
+	if not mem.eq(&out_ver[0], v2, strings.len(v2)) or out_ver[out_len as usize] ~= 0 then return 153 end
+
+	// Max 40-byte version, proto=65535.
+	if dir.encode_version(&wire[0], 65535, v40, strings.len(v40)) ~= dir.VERSION_MSG_SIZE then return 154 end
+	mem.set(&out_ver[0], 0xFF, 41)
+	if not dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 155 end
+	if out_proto ~= 65535 or (out_len as usize) ~= 40 then return 156 end
+	if not mem.eq(&out_ver[0], v40, 40) or out_ver[40] ~= 0 then return 157 end
+
+	// Verify LE encoding of proto=0x1234.
+	if dir.encode_version(&wire[0], 0x1234, v1, strings.len(v1)) ~= dir.VERSION_MSG_SIZE then return 158 end
+	if wire[0] ~= dir.MSG_VERSION or wire[1] ~= 0 or wire[2] ~= 0x34 or wire[3] ~= 0x12 or wire[4] ~= 5 then return 159 end
+
+	// encode_version rejections.
+	if dir.encode_version(nil, 1, v1, 5) ~= 0 then return 160 end
+	if dir.encode_version(&wire[0], 0, v1, 5) ~= 0 then return 161 end
+	if dir.encode_version(&wire[0], 1, "bad", 3) ~= 0 then return 162 end
+	if dir.encode_version(&wire[0], 1, v41, 41) ~= 0 then return 163 end
+
+	// decode_version rejections.
+	dir.encode_version(&wire[0], 1, v1, 5)
+	if dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE - 1, &out_proto, &out_ver[0], &out_len) then return 164 end
+	if dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE + 1, &out_proto, &out_ver[0], &out_len) then return 165 end
+	wire[0] = 5
+	if dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 166 end
+	wire[0] = dir.MSG_VERSION
+	wire[1] = 1
+	if dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 167 end
+	wire[1] = 0
+	wire[2] = 0
+	wire[3] = 0
+	if dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 168 end
+	wire[2] = 1
+	wire[4] = 0
+	if dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 169 end
+	wire[4] = 41
+	if dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 170 end
+	wire[4] = 5
+	wire[7] = 32 // space in version
+	if dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 171 end
+	wire[7] = 49 // restore '1'
+	wire[10] = 1 // non-zero trailing pad right after text
+	if dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 172 end
+	wire[10] = 0
+	wire[47] = 0xAA // non-zero final pad byte
+	if dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 173 end
+	wire[47] = 0
+	if dir.decode_version(nil, dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 174 end
+	if not dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 175 end
+
+	// Non-symmetric little-endian protocol round-trip (0x1234).
+	if dir.encode_version(&wire[0], 0x1234, v1, 5) ~= dir.VERSION_MSG_SIZE then return 176 end
+	if not dir.decode_version(&wire[0], dir.VERSION_MSG_SIZE, &out_proto, &out_ver[0], &out_len) then return 177 end
+	if out_proto ~= 0x1234 or out_len ~= 5 then return 178 end
+
+	return 0
+end
+
+function _test_version_files(): i64
+	local base = "/tmp/silph-dir-ver-test.1"
+	local ver_path = "/tmp/silph-dir-ver-test.1/.versions"
+	local info_path = "/tmp/silph-dir-ver-test.1/version.info"
+
+	osfs.unlink(ver_path)
+	osfs.unlink(info_path)
+	osfs.rmdir(base)
+	if osfs.mkdir(base, 448) ~= 0 then return 180 end
+	defer osfs.rmdir(base)
+	defer osfs.unlink(info_path)
+	defer osfs.unlink(ver_path)
+
+	// Full round-trip: hub + slot 0 + slot 7 + slot 253.
+	local tbl: dir.VersionTable
+	mem.zero(&tbl as *u8, sizeof(dir.VersionTable))
+	_set_version(&tbl.hub, "0.1.0+deadbeef", 1)
+	_set_version(&tbl.peers[0], "0.1.1-dirty", 1)
+	_set_version(&tbl.peers[7], "1.0.0-rc.2", 2)
+	_set_version(&tbl.peers[253], "1.2.345678901234567890123456789012345678", 65535)
+
+	if not dir.write_versions_file(&tbl, ver_path) then return 181 end
+	local got_tbl: dir.VersionTable
+	if not dir.read_versions_file(ver_path, &got_tbl) then return 182 end
+	if not _version_entry_eq(&tbl.hub, &got_tbl.hub) then return 183 end
+	local s: usize = 0
+	while s < state.SLOTS do
+		if not _version_entry_eq(&tbl.peers[s], &got_tbl.peers[s]) then return 184 end
+		s += 1
+	end
+
+	// Empty table round-trip.
+	local empty_tbl: dir.VersionTable
+	mem.zero(&empty_tbl as *u8, sizeof(dir.VersionTable))
+	if not dir.write_versions_file(&empty_tbl, ver_path) then return 185 end
+	if not dir.read_versions_file(ver_path, &got_tbl) then return 186 end
+	if got_tbl.hub.len ~= 0 then return 187 end
+	s = 0
+	while s < state.SLOTS do
+		if got_tbl.peers[s].len ~= 0 then return 188 end
+		s += 1
+	end
+
+	// Full 254-slot + hub table fits in VERSIONS_FILE_MAX (16384 bytes).
+	local full_tbl: dir.VersionTable
+	mem.zero(&full_tbl as *u8, sizeof(dir.VersionTable))
+	_set_version(&full_tbl.hub, "1.2.345678901234567890123456789012345678", 65535)
+	s = 0
+	while s < state.SLOTS do
+		_set_version(&full_tbl.peers[s], "1.2.345678901234567890123456789012345678", 65535)
+		s += 1
+	end
+	if not dir.write_versions_file(&full_tbl, ver_path) then return 189 end
+	if not dir.read_versions_file(ver_path, &got_tbl) then return 190 end
+	if not _version_entry_eq(&full_tbl.hub, &got_tbl.hub) then return 191 end
+	if not _version_entry_eq(&full_tbl.peers[253], &got_tbl.peers[253]) then return 192 end
+
+	// Reject malformed .versions files.
+	local bad_cases_0 = "hub badver 1\n"
+	if osfs.write_file_all(ver_path, bad_cases_0, strings.len(bad_cases_0)) ~= 0 then return 193 end
+	if dir.read_versions_file(ver_path, &got_tbl) then return 194 end
+	local bad_cases_1 = "254 1.0.0 1\n"
+	if osfs.write_file_all(ver_path, bad_cases_1, strings.len(bad_cases_1)) ~= 0 then return 195 end
+	if dir.read_versions_file(ver_path, &got_tbl) then return 196 end
+	local bad_cases_2 = "hub 1.0.0 0\n"
+	if osfs.write_file_all(ver_path, bad_cases_2, strings.len(bad_cases_2)) ~= 0 then return 197 end
+	if dir.read_versions_file(ver_path, &got_tbl) then return 198 end
+	local bad_cases_3 = "hub 1.0.0 65536\n"
+	if osfs.write_file_all(ver_path, bad_cases_3, strings.len(bad_cases_3)) ~= 0 then return 199 end
+	if dir.read_versions_file(ver_path, &got_tbl) then return 200 end
+	local bad_cases_4 = "01 1.0.0 1\n"
+	if osfs.write_file_all(ver_path, bad_cases_4, strings.len(bad_cases_4)) ~= 0 then return 201 end
+	if dir.read_versions_file(ver_path, &got_tbl) then return 202 end
+	local bad_cases_5 = "hub 1.0.0 1 extra\n"
+	if osfs.write_file_all(ver_path, bad_cases_5, strings.len(bad_cases_5)) ~= 0 then return 203 end
+	if dir.read_versions_file(ver_path, &got_tbl) then return 204 end
+	local bad_cases_6 = "hub 1.0.0 1\nhub 1.0.1 1\n"
+	if osfs.write_file_all(ver_path, bad_cases_6, strings.len(bad_cases_6)) ~= 0 then return 205 end
+	if dir.read_versions_file(ver_path, &got_tbl) then return 206 end
+	local bad_cases_7 = "hub 1.0.0 1\n0 2.0.0 1\nfoo 1.0.0 1\n"
+	if osfs.write_file_all(ver_path, bad_cases_7, strings.len(bad_cases_7)) ~= 0 then return 207 end
+	if dir.read_versions_file(ver_path, &got_tbl) then return 208 end
+	if got_tbl.hub.len ~= 0 or got_tbl.peers[0].len ~= 0 then return 209 end
+	local bad_cases_8 = "0 1.0.0 1\n0 2.0.0 1\n"
+	if osfs.write_file_all(ver_path, bad_cases_8, strings.len(bad_cases_8)) ~= 0 then return 238 end
+	if dir.read_versions_file(ver_path, &got_tbl) then return 239 end
+	if got_tbl.peers[0].len ~= 0 then return 240 end
+
+	// Reject writing invalid VersionTable entry without touching existing file.
+	if not dir.write_versions_file(&tbl, ver_path) then return 210 end
+	local bad_tbl: dir.VersionTable
+	mem.zero(&bad_tbl as *u8, sizeof(dir.VersionTable))
+	_set_version(&bad_tbl.hub, "bad", 1)
+	if dir.write_versions_file(&bad_tbl, ver_path) then return 211 end
+	if not dir.read_versions_file(ver_path, &got_tbl) then return 212 end
+	if not _version_entry_eq(&tbl.hub, &got_tbl.hub) then return 213 end
+
+	// Client version.info: client-only round-trip.
+	local c_out: dir.VersionEntry
+	local h_out: dir.VersionEntry
+	if not dir.write_client_version_info("0.1.0", 1, false, nil, 0, info_path) then return 214 end
+	if not dir.read_client_version_info(info_path, &c_out, &h_out) then return 215 end
+	if c_out.proto ~= 1 or c_out.len ~= 5 or not mem.eq(&c_out.text[0], "0.1.0", 5) or c_out.text[5] ~= 0 then return 216 end
+	if h_out.len ~= 0 or h_out.proto ~= 0 then return 217 end
+
+	// Client version.info: client + hub round-trip.
+	if not dir.write_client_version_info("0.1.2-dev+abc", 1, true, "0.2.0", 2, info_path) then return 218 end
+	if not dir.read_client_version_info(info_path, &c_out, &h_out) then return 219 end
+	if c_out.proto ~= 1 or c_out.len ~= 13 or not mem.eq(&c_out.text[0], "0.1.2-dev+abc", 13) or c_out.text[13] ~= 0 then return 220 end
+	if h_out.proto ~= 2 or h_out.len ~= 5 or not mem.eq(&h_out.text[0], "0.2.0", 5) or h_out.text[5] ~= 0 then return 221 end
+
+	// Client version.info: reject invalid writes and malformed reads.
+	if dir.write_client_version_info("bad", 1, false, nil, 0, info_path) then return 222 end
+	if dir.write_client_version_info("0.1.0", 0, false, nil, 0, info_path) then return 223 end
+	if dir.write_client_version_info("0.1.0", 1, true, nil, 1, info_path) then return 224 end
+	if dir.write_client_version_info("0.1.0", 1, true, "0.2.0", 0, info_path) then return 225 end
+
+	local bad_info_0 = "hub 0.2.0 2\n"
+	if osfs.write_file_all(info_path, bad_info_0, strings.len(bad_info_0)) ~= 0 then return 226 end
+	if dir.read_client_version_info(info_path, &c_out, &h_out) then return 227 end
+	local bad_info_1 = "client 0.1.0 1\npeer 0.2.0 1\n"
+	if osfs.write_file_all(info_path, bad_info_1, strings.len(bad_info_1)) ~= 0 then return 228 end
+	if dir.read_client_version_info(info_path, &c_out, &h_out) then return 229 end
+	local bad_info_2 = "client 0.1.0 1\nclient 0.2.0 1\n"
+	if osfs.write_file_all(info_path, bad_info_2, strings.len(bad_info_2)) ~= 0 then return 230 end
+	if dir.read_client_version_info(info_path, &c_out, &h_out) then return 231 end
+	local bad_info_3 = "client 0.1.0 1\nhub 0.2.0 0\n"
+	if osfs.write_file_all(info_path, bad_info_3, strings.len(bad_info_3)) ~= 0 then return 232 end
+	if dir.read_client_version_info(info_path, &c_out, &h_out) then return 233 end
+	if c_out.len ~= 0 or h_out.len ~= 0 then return 234 end
+	local bad_info_4 = "client 0.1.0 1\nhub 0.2.0 1\nhub 0.3.0 1\n"
+	if osfs.write_file_all(info_path, bad_info_4, strings.len(bad_info_4)) ~= 0 then return 241 end
+	if dir.read_client_version_info(info_path, &c_out, &h_out) then return 242 end
+	if c_out.len ~= 0 or h_out.len ~= 0 then return 243 end
+	local big_info: [260]u8
+	mem.set(&big_info[0], 10, 260)
+	if osfs.write_file_all(info_path, &big_info[0], 260) ~= 0 then return 244 end
+	if dir.read_client_version_info(info_path, &c_out, &h_out) then return 245 end
+
+	// CRLF + blank lines + missing trailing newline accepted cleanly.
+	local crlf_info = "\r\nclient 0.1.0 1\r\n\nhub 0.2.0 2"
+	if osfs.write_file_all(info_path, crlf_info, strings.len(crlf_info)) ~= 0 then return 235 end
+	if not dir.read_client_version_info(info_path, &c_out, &h_out) then return 236 end
+	if c_out.len ~= 5 or h_out.len ~= 5 or h_out.proto ~= 2 then return 237 end
+
+	return 0
+end
+
 export function run(): i64
 	local rc = _test_ed25519()
 	if rc ~= 0 then return rc end
@@ -513,6 +779,10 @@ export function run(): i64
 	rc = _test_dir_pages()
 	if rc ~= 0 then return rc end
 	rc = _test_files()
+	if rc ~= 0 then return rc end
+	rc = _test_version_codec()
+	if rc ~= 0 then return rc end
+	rc = _test_version_files()
 	if rc ~= 0 then return rc end
 	return 0
 end
