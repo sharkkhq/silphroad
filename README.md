@@ -16,6 +16,7 @@ make dashboard # build/dashboard, including the client and web assets
 make preview # local dashboard with disposable sample devices
 make test    # offline suite, no privileges needed
 make dashboard-test       # HTTP API with real Road state (test tools: Node.js 22+, flock)
+make up-integration       # isolated interactive onboarding, service restart, live traffic and removal (nft, systemd-analyze)
 make install-integration  # isolated installer, hub and TUN; requires Node.js, systemd-analyze, systemd-ask-password, curl, script
 make mesh-integration                       # hub, three nodes, NAT, relay, expiry and recovery
 make windows-test                           # Windows x64 Link tests; see tests/windows/README.md
@@ -26,6 +27,43 @@ KERNEL_PEER=1 KERNEL_DIAL=1 make integration # Linux WireGuard initiator
 ```
 
 Integration uses isolated user, mount and network namespaces, `/dev/net/tun`, `ip` and `ping`. Mesh tests also need `nft`, `ss`, bridge and NAT support. Kernel peer runs need `wg` and kernel WireGuard support. The executable needs no Go or C runtime.
+
+## Connect a device
+
+Use the same build on the hub and devices. Put `build/silphroad` on your PATH, for example with `sudo install -m755 build/silphroad /usr/local/bin/silphroad`. Allow UDP 51800 to the hub, synchronize clocks, and keep `10.10.0.0/24` free on the devices.
+
+**New hub only**, as an unprivileged user in a private directory:
+
+```sh
+umask 077
+silphroad road init 42 all
+silphroad genkey > hub.key
+silphroad pubkey < hub.key      # give this public key to users over a trusted channel
+silphroad hub 0.0.0.0:51800 < hub.key
+```
+
+**Existing hub:** back up `road.db` and `hub.key`, update the dashboard and hub together, and restart them in the original directory. Do not initialize again or change keys. `silphroad road policy all` lets each newly approved device connect to every already approved device, including invitation-based devices. Use `manual` instead for explicit grants. Policy changes never rewrite existing pairs. Older Roads stay manual unless you opt in. `road init ID manual` and `road init ID all` start with all addresses available; legacy `road init ID` reserves the first two for invitations.
+
+**On the new device:**
+
+```sh
+sudo silphroad up jumpgate     # or: sudo silphroad up 74.208.170.85
+```
+
+Hostnames use the system IPv4 resolver; use `HOST:PORT` for a nonstandard port. **Compare the entire hub key** against the administrator's copy or the trusted HTTPS dashboard before typing `yes`. Discovery alone cannot authenticate a server. The client pins that key, creates its own private key locally, and shows its public key. Leave the terminal open.
+
+**In another terminal in the hub's Road directory:**
+
+```sh
+silphroad devices
+silphroad approve workstation
+```
+
+Compare the displayed key with the one on the device before confirming, or refresh the dashboard and approve there. Hostnames are self-reported labels, not proof of identity. The hub verifies possession of the key over an encrypted join session. A pending device cannot receive maps or relay traffic. Its reservation expires after ten minutes; retry `up` with the same key if needed. A Road allows 32 simultaneous interactive reservations and four new reservations per source bucket per minute, with separate per-source and global packet budgets. Shared addresses or hash collisions can share a limit. Invitations are never displaced. The hub itself is not a peer unless you run `up` there too, using a separate device identity.
+
+**After approval:** systemd starts `silphroad-client.service` and enables it for boot. `sudo silphroad status` reports the local address, recent hub connectivity and active peers by address and path. `sudo silphroad down` stops and disables the service without forgetting the identity; `sudo silphroad up` resumes it. `sudo silphroad logout` removes only the local installation and identity. To revoke access or dismiss a pending request, run `silphroad remove workstation` on the hub (`@0` selects slot 0 for unnamed devices). Removal clears grants in both directions; outstanding maps can remain valid for up to 30 seconds. `devices` reports **Connected** only with recent hub traffic; **Approved** alone makes no reachability claim.
+
+Interactive setup uses Linux x86-64, root, TUN, systemd, `/bin/sh`, standard utilities, `flock` and `getent` for hostnames. The shell integration is embedded in the executable; the tunnel needs no external helpers. State lives in `/var/lib/silphroad` (root only). One authenticated roster poll every five seconds replaces a request for each possible peer. Only individually validated maps authorize traffic. The assignment pins the version from the last `up`; later lease versions are tracked in memory. Use `journalctl -u silphroad-client` for service errors.
 
 ## Dashboard and one-command installation
 
@@ -52,9 +90,11 @@ road.example.com {
 
 Do not expose the Road directory, enable CORS or log request/response bodies or Authorization headers. Restrict admin access at the proxy where possible. Only `GET /install.sh` and `GET /silphroad-linux-x86_64` are public. Rebuild and restart the dashboard after changing web assets, the installer or client. The dashboard hashes the embedded downloads at startup. Login with HTTP Basic (`admin` and the generated password); use a private browser window and close it to clear cached credentials. A dashboard administrator controls the whole Road.
 
-1. Choose **Add device** → **Create invitation**. The dashboard picks a free address. Device numbers match the last part of the address (Device 1 is `10.10.0.1`, slot 0). Fresh Roads reserve invitations for slots 0 and 1. Replacing an unused invitation invalidates its old code. Give the recipient the command and separate secret privately. Verify the command's hub public key independently.
+Choose **Add device** to download the client and see the `up` command and hub key. For the separate, pre-provisioned invitation workflow:
+
+1. Choose **Add device** → **Create invitation**. The dashboard picks a free address. Device numbers match the last part of the address (Device 1 is `10.10.0.1`, slot 0). Legacy `road init ID` reserves invitations for slots 0 and 1. Replacing an unused invitation invalidates its old code. Give the recipient the command and separate secret privately. Verify the command's hub public key independently.
 2. Use Linux x86-64 with TUN and systemd (including `systemd-ask-password`). The bootstrap uses `sh`, curl and standard utilities including `sha256sum`; omit `sudo` if already root. Apply firewall policy first. The client checks for conflicting non-default IPv4 routes to `10.10.0.0/24` before enrollment and on each start. Linux allocates a free `tunN` interface and UDP port; neither needs to be reserved. Review the command before running it as root. It verifies both SHA-256 digests, generates the private key locally, prompts without echo and installs `silphroad-mesh.service`. The hashes protect against changed downloads, not a compromised dashboard.
-3. Choose **Refresh devices** and compare the **entire** public key printed by the client before approving. Choose **Manage** → **Allow connection** for each intended pair. **Remove access** reverses this. Each direction is saved separately; if interrupted, refresh and finish or remove the incomplete permission. Individual directions are under **Advanced network settings**. The service requests maps for every other slot every five seconds; the hub still enforces approval and directed grants. This costs more traffic than a manual short peer list. The roster reports stored state, not live reachability. The startup version floor is pinned at invitation time; newer floors are memory-only. Raise the version in the unit before restarting if required.
+3. Choose **Refresh devices** and compare the **entire** public key printed by the client before approving. Under the manual policy choose **Manage** → **Allow connection** for each intended pair. **Remove access** reverses this. Each direction is saved separately; if interrupted, refresh and finish or remove the incomplete permission. Individual directions are under **Advanced network settings**. The service requests maps for every other slot every five seconds; the hub still enforces approval and directed grants. This costs more traffic than a manual short peer list. The roster reports stored state, not live reachability. The startup version floor is pinned at invitation time; newer floors are memory-only. Raise the version in the unit before restarting if required.
 
 Inspect `systemctl status silphroad-mesh` and `journalctl -u silphroad-mesh`. A lost join reply may mean the hub already committed. Never delete `/opt/silphroad/node.key` or reissue blindly. Compare `/opt/silphroad/silphroad pubkey < /opt/silphroad/node.key` with the dashboard. If enrolled, review and install `/opt/silphroad/mesh.service` as `/etc/systemd/system/silphroad-mesh.service` if missing, then `systemctl daemon-reload && systemctl enable --now silphroad-mesh`. If not enrolled, retry the manual `join` below using that same key and a valid invitation. To stop the client, `systemctl disable --now silphroad-mesh`; revoke both grants independently on the Road.
 
@@ -64,7 +104,7 @@ Use the same Basic credentials over HTTPS. POST bodies are `application/json`, u
 
 | Method and path | Input and result |
 | --- | --- |
-| `GET /api/road` | `id` and `version` as decimal strings, `hub`, `hub_key`, `invited` slot numbers and `members` with `slot`, `public_key`, `endpoint`, `approved`, `grants` (outgoing slot numbers). No secrets. |
+| `GET /api/road` | `id` and `version` as decimal strings, `hub`, `hub_key`, optional `policy` (`all`, otherwise manual), `invited` slot numbers and `members` with `slot`, optional `name`, `public_key`, `endpoint`, `approved`, `grants` (outgoing slot numbers). No secrets. |
 | `POST /api/invite` | `slot` → `command`, `invitation` (shown once) |
 | `POST /api/enroll` | `slot`, `public_key`, `endpoint` (IPv4:port), `invitation`; manual admin enrollment only. Installed clients use encrypted UDP `join`, never admin credentials. |
 | `POST /api/approve` | `slot`, `public_key` |
@@ -73,7 +113,7 @@ Use the same Basic credentials over HTTPS. POST bodies are `application/json`, u
 
 `curl -u admin https://road.example.com/api/road` prompts for the password. Road creation and key management remain local CLI operations.
 
-## Run a managed mesh
+## Run a managed mesh with manual invitations
 
 Use the same build everywhere. Choose an unused `10.10.0.0/24` on all hosts, synchronize clocks and allow inbound UDP to the hub. Use a **separate hub key per Road**, never a member key. In a new private directory on the coordinator:
 
@@ -166,7 +206,7 @@ Stop with Ctrl-C. Closing the nonpersistent TUN removes the interface and route.
 
 ## Road CLI
 
-Run `road` commands in a private directory per Road; `road.db` is created there and must stay there. Slots `0` through `253` map to `10.10.0.1` through `10.10.0.254`; the higher slot dials. Existing two-slot databases are upgraded on the next mutation. Back up `road.db` before upgrading; older builds cannot read the new format. Invitations and private keys are secrets: use `umask 077` and exchange only public keys and invitation tokens over trusted channels.
+Run `road` commands in a private directory per Road; `road.db` is created there and must stay there. Slots `0` through `253` map to `10.10.0.1` through `10.10.0.254`; the higher slot dials. Existing V1 and V2 databases are upgraded to V3 on the next mutation. Back up `road.db` before upgrading; older builds cannot read the new format. Invitations and private keys are secrets: use `umask 077` and exchange only public keys and invitation tokens over trusted channels.
 
 ```sh
 # On the coordinator, set A_PUBLIC and B_PUBLIC to the verified public keys.
@@ -222,7 +262,7 @@ Exit codes on failure are distinct nonzero values: `1` invalid arguments, `2` bi
 
 ## Limitations
 
-- `mesh` requires an explicit peer list, a reachable IPv4 UDP hub and synchronized clocks. No DNS, service-level grants, TCP fallback or Tailscale control-plane compatibility.
+- `mesh` requires an explicit peer list, a reachable IPv4 UDP hub and synchronized clocks. No private peer DNS, service-level grants, TCP fallback or Tailscale control-plane compatibility.
 - `road.db` is not encrypted and relies on directory permissions. Local `managed` maps remain unsigned trusted files; `mesh` authenticates the hub instead.
 - `managed` creates a TUN interface with `CAP_NET_ADMIN`; it sets MTU 1248 and does not configure addresses/routes.
 - Manual `dial`/`listen` cannot be combined with `managed`; choose one mode.
