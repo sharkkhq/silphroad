@@ -13,7 +13,9 @@
     slotEditedByUser: false,
     filterText: "",
     filterStatus: "all",
-    matrixTouched: false
+    matrixTouched: false,
+    expanded: new Set(),
+    request: 0
   };
 
   const els = {
@@ -535,6 +537,7 @@
       els.matrixDetails.open = road.members.length <= 16;
     }
 
+    if (!els.matrixDetails.open) return;
     const table = el("table", "matrix-table");
     const thead = document.createElement("thead");
     const headRow = document.createElement("tr");
@@ -696,6 +699,23 @@
 
       body.appendChild(metaGrid);
 
+      if (road.members.length > 2) {
+        const expanded = state.expanded.has(member.slot);
+        const toggle = el("button", "btn btn-outline btn-sm", expanded ? "Hide grants" : "Manage grants");
+        toggle.type = "button";
+        toggle.setAttribute("aria-expanded", String(expanded));
+        toggle.addEventListener("click", () => {
+          if (expanded) state.expanded.delete(member.slot);
+          else state.expanded.add(member.slot);
+          renderRoster();
+        });
+        body.appendChild(toggle);
+        if (!expanded) {
+          card.appendChild(body);
+          els.rosterList.appendChild(card);
+          continue;
+        }
+      }
       const otherMembers = road.members.filter((other) => other.slot !== member.slot);
       const grantsTitle = el("h3", "grants-section-title", "Directed Visibility from Slot " + member.slot);
       body.appendChild(grantsTitle);
@@ -828,23 +848,28 @@
   }
 
   async function loadRoad(options) {
+    const request = ++state.request;
     const silentNotice = Boolean(options && options.keepNotice);
     state.loading = true;
     renderHeader();
 
     try {
       const raw = await apiRequest("/api/road", "GET");
+      if (request !== state.request) return;
       state.road = normalizeRoad(raw);
+      if (state.issuedInvite && !state.road.invited.includes(state.issuedInvite.slot)) state.issuedInvite = null;
       state.lastRefreshed = new Date();
       pruneVerifiedKeys(state.road);
       if (!silentNotice) {
         clearNotice();
       }
     } catch (err) {
-      showNotice("error", "Unable to load coordinator state", err.message);
+      if (request === state.request) showNotice("error", "Unable to load coordinator state", err.message);
     } finally {
-      state.loading = false;
-      renderAll();
+      if (request === state.request) {
+        state.loading = false;
+        renderAll();
+      }
     }
   }
 
@@ -995,6 +1020,7 @@
 
     els.matrixDetails.addEventListener("toggle", () => {
       state.matrixTouched = true;
+      renderMatrix();
     });
   }
 
