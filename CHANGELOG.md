@@ -7,12 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-24
+## [0.2.1] - 2026-12-24
 
 ### Added
 - Standalone Linux preview: owner-signed offline enrollment, per-device permissions, direct IPv4 mesh and local `.road` DNS without a hub. Membership updates require manual transfer.
 
 ### Fixed
+- Release checks now validate the current changelog section instead of requiring wording from v0.1.0. This release includes the changes from the unpublished v0.2.0 tag.
 - Managed firewall setup no longer requires `xt_conntrack`. When the reply exception cannot be installed, host policy handles replies and scoped service rules remain in force.
 
 ## [0.1.0] - 2026-12-24

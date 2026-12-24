@@ -455,10 +455,9 @@ class ChangelogTests(unittest.TestCase):
         text = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
         version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
         section = pub.extract_changelog_section(text, version)
-        self.assertIsNotNone(section)
-        assert section is not None
-        self.assertIn("WireGuard", section)
-        self.assertNotIn("Unreleased", section)
+        self.assertTrue(section)
+        notes = text.split(f"\n## [{version}]", 1)[1].split("\n", 1)[1]
+        self.assertEqual(section, notes.split("\n## ", 1)[0].strip())
 
 
 class ValidationAndDryRunTests(unittest.TestCase):
