@@ -1,0 +1,260 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/fmt.asm" as fmt
+import "std/enc/codec.asm" as codec
+import "std/json.asm" as json
+import "std/net/udp.asm" as udp
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as clock
+import "state.asm" as state
+import "store.asm" as store
+import "map.asm" as maps
+import "request.asm" as request
+
+enum Op: u8
+	UNKNOWN = 0
+	ROAD = 1
+	INVITE = 2
+	APPROVE = 3
+	GRANT = 4
+	REVOKE = 5
+	ENROLL = 6
+	MAP = 7
+end
+
+export struct Config
+	origin: *const u8
+	hub: *const u8
+	hub_key: *const u8
+	script_hash: *const u8
+	client_hash: *const u8
+end
+
+const MAP_B64_SIZE: usize = ((store.MAP_RECORD_SIZE + 2) / 3) * 4
+
+region text
+
+function _parse_op(op: *const u8): Op
+	if strings.eq(op, "road") then return Op.ROAD end
+	if strings.eq(op, "invite") then return Op.INVITE end
+	if strings.eq(op, "approve") then return Op.APPROVE end
+	if strings.eq(op, "grant") then return Op.GRANT end
+	if strings.eq(op, "revoke") then return Op.REVOKE end
+	if strings.eq(op, "enroll") then return Op.ENROLL end
+	if strings.eq(op, "map") then return Op.MAP end
+	return Op.UNKNOWN
+end
+
+function _buf_put(dst: *u8, cap: usize, pos: *usize, src: *const u8, len: usize): bool
+	if len > cap - pos.* then return false end
+	if len > 0 then
+		mem.copy(&dst[pos.*], src, len)
+		pos.* += len
+	end
+	return true
+end
+
+function _buf_put_cstr(dst: *u8, cap: usize, pos: *usize, src: *const u8): bool
+	return _buf_put(dst, cap, pos, src, strings.len(src))
+end
+
+function _buf_put_u64(dst: *u8, cap: usize, pos: *usize, v: u64): bool
+	local tmp: [20]u8
+	local n, ok = fmt.u64_dec(&tmp[0], 20, v)
+	if not ok then return false end
+	return _buf_put(dst, cap, pos, &tmp[0], n)
+end
+
+function _write_cstr_field(w: *json.JsonWriter, k: *const u8, v: *const u8): bool
+	if not json.writer_key(w, k, strings.len(k)) then return false end
+	return json.writer_string(w, v, strings.len(v))
+end
+
+function _write_u64_str_field(w: *json.JsonWriter, k: *const u8, v: u64): bool
+	local tmp: [20]u8
+	local n, ok = fmt.u64_dec(&tmp[0], 20, v)
+	if not ok then return false end
+	if not json.writer_key(w, k, strings.len(k)) then return false end
+	return json.writer_string(w, &tmp[0], n)
+end
+
+function _write_empty(dst: *u8, cap: usize): isize
+	local w: json.JsonWriter
+	json.writer_init(&w, dst, cap)
+	if not json.writer_object_begin(&w) or not json.writer_object_end(&w) or w.err ~= 0 then
+		return -500
+	end
+	return w.len as isize
+end
+
+function _write_snapshot(cfg: *const Config, s: *const state.State, dst: *u8, cap: usize): isize
+	local w: json.JsonWriter
+	json.writer_init(&w, dst, cap)
+	if not json.writer_object_begin(&w) then return -500 end
+	if not _write_u64_str_field(&w, "id", s.road_id) then return -500 end
+	if not _write_u64_str_field(&w, "version", s.version) then return -500 end
+	if not _write_cstr_field(&w, "hub", cfg.hub) then return -500 end
+	if not _write_cstr_field(&w, "hub_key", cfg.hub_key) then return -500 end
+
+	if not json.writer_key(&w, "members", 7) or not json.writer_array_begin(&w) then return -500 end
+	local i: usize = 0
+	while i < state.SLOTS do
+		local member = &s.slots[i]
+		if member.enrolled then
+			if not json.writer_object_begin(&w) then return -500 end
+			if not json.writer_key(&w, "slot", 4) or not json.writer_u64(&w, i as u64) then return -500 end
+			if not json.writer_key(&w, "approved", 8) or not json.writer_bool(&w, member.approved) then return -500 end
+
+			local pub_b64: [44]u8
+			local plen, pok = codec.base64_encode(&member.public_key[0], 32, &pub_b64[0], 44)
+			if not pok or plen ~= 44 then return -500 end
+			if not json.writer_key(&w, "public_key", 10) or not json.writer_string(&w, &pub_b64[0], 44) then return -500 end
+
+			local ep_buf: [64]u8
+			local ep_len = udp.addr_format(&member.endpoint, &ep_buf[0], 64)
+			if ep_len <= 0 then return -500 end
+			if not json.writer_key(&w, "endpoint", 8) or not json.writer_string(&w, &ep_buf[0], ep_len as usize) then return -500 end
+
+			if not json.writer_key(&w, "grants", 6) or not json.writer_array_begin(&w) then return -500 end
+			local peer: usize = 0
+			while peer < state.SLOTS do
+				if state._is_granted(s, i, peer) then
+					if not json.writer_u64(&w, peer as u64) then return -500 end
+				end
+				peer += 1
+			end
+			if not json.writer_array_end(&w) then return -500 end
+			if not json.writer_object_end(&w) then return -500 end
+		end
+		i += 1
+	end
+	if not json.writer_array_end(&w) then return -500 end
+
+	if not json.writer_key(&w, "invited", 7) or not json.writer_array_begin(&w) then return -500 end
+	i = 0
+	while i < state.SLOTS do
+		if s.slots[i].invite_valid and not s.slots[i].enrolled then
+			if not json.writer_u64(&w, i as u64) then return -500 end
+		end
+		i += 1
+	end
+	if not json.writer_array_end(&w) then return -500 end
+	if not json.writer_object_end(&w) or w.err ~= 0 then return -500 end
+	return w.len as isize
+end
+
+function _write_invite(cfg: *const Config, s: *const state.State, slot: usize, dst: *u8, cap: usize): isize
+	local inv_b64: [44]u8
+	defer mem.secure_zero(&inv_b64[0], 44)
+	local ilen, iok = codec.base64_encode(&s.slots[slot].invitation[0], 32, &inv_b64[0], 44)
+	if not iok or ilen ~= 44 then return -500 end
+
+	local cmd: [2048]u8
+	local pos: usize = 0
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, "sudo sh -c 'set -eu; f=$(mktemp); trap \"rm -f -- \\\"$f\\\"\" EXIT; curl -qfsS --proto =https ") then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, cfg.origin) then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, "/install.sh -o \"$f\"; echo \"") then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, cfg.script_hash) then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, "  $f\" | sha256sum -c -; sh \"$f\" ") then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, cfg.origin) then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, " ") then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, cfg.client_hash) then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, " ") then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, cfg.hub) then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, " ") then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, cfg.hub_key) then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, " ") then return -500 end
+	if not _buf_put_u64(&cmd[0], 2048, &pos, s.road_id) then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, " ") then return -500 end
+	if not _buf_put_u64(&cmd[0], 2048, &pos, s.version) then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, " ") then return -500 end
+	if not _buf_put_u64(&cmd[0], 2048, &pos, slot as u64) then return -500 end
+	if not _buf_put_cstr(&cmd[0], 2048, &pos, "'") then return -500 end
+
+	local w: json.JsonWriter
+	json.writer_init(&w, dst, cap)
+	if not json.writer_object_begin(&w) then return -500 end
+	if not json.writer_key(&w, "invitation", 10) or not json.writer_string(&w, &inv_b64[0], 44) then return -500 end
+	if not json.writer_key(&w, "command", 7) or not json.writer_string(&w, &cmd[0], pos) then return -500 end
+	if not json.writer_object_end(&w) or w.err ~= 0 then return -500 end
+	return w.len as isize
+end
+
+function _write_map(m: *const maps.Map, dst: *u8, cap: usize): isize
+	local record: [store.MAP_RECORD_SIZE]u8
+	store.encode_map(m, &record[0])
+
+	local b64: [MAP_B64_SIZE]u8
+	local blen, bok = codec.base64_encode(&record[0], store.MAP_RECORD_SIZE, &b64[0], MAP_B64_SIZE)
+	if not bok or blen ~= MAP_B64_SIZE then return -500 end
+
+	local w: json.JsonWriter
+	json.writer_init(&w, dst, cap)
+	if not json.writer_object_begin(&w) then return -500 end
+	if not json.writer_key(&w, "map", 3) or not json.writer_string(&w, &b64[0], blen) then return -500 end
+	if not json.writer_object_end(&w) or w.err ~= 0 then return -500 end
+	return w.len as isize
+end
+
+export function run(cfg: *Config, op: *const u8, fields: *request.Fields, dst: *u8, cap: usize): isize
+	if cfg == nil or op == nil or dst == nil or cap == 0 then return -500 end
+	if cfg.origin == nil or cfg.hub == nil or cfg.hub_key == nil or cfg.script_hash == nil or cfg.client_hash == nil then
+		return -500
+	end
+
+	local kind = _parse_op(op)
+	if kind == Op.UNKNOWN then return -404 end
+	if kind ~= Op.ROAD and fields == nil then return -400 end
+
+	local dir = osfs.open_ro(".")
+	if dir < 0 then return -500 end
+	defer osfs.close(dir)
+	if osfs.flock(dir, osfs.LOCK_EX) ~= 0 then return -500 end
+
+	local s: state.State
+	defer mem.secure_zero(&s as *u8, sizeof(state.State))
+	if not store.load(&s, false) then return -500 end
+
+	if kind == Op.ROAD then
+		return _write_snapshot(cfg, &s, dst, cap)
+	end
+
+	if kind == Op.MAP then
+		local now = clock.clock_realtime_ns() / 1000000000
+		if now == 0 then return -500 end
+		local m: maps.Map
+		if state.issue_pair(&s, fields.slot, fields.peer, now + fields.ttl, &m) ~= state.OK then
+			return -409
+		end
+		return _write_map(&m, dst, cap)
+	end
+
+	local rc: i64 = state.ERR_INVALID
+	if kind == Op.INVITE then
+		rc = state.invite(&s, fields.slot)
+		if rc == state.ERR_RANDOM then return -500 end
+	elseif kind == Op.APPROVE then
+		if not s.slots[fields.slot].enrolled or not mem.eq(&fields.key[0], &s.slots[fields.slot].public_key[0], 32) then
+			return -409
+		end
+		rc = state.approve(&s, fields.slot)
+	elseif kind == Op.GRANT then
+		rc = state.grant(&s, fields.slot, fields.peer)
+	elseif kind == Op.REVOKE then
+		rc = state.revoke(&s, fields.slot, fields.peer)
+	elseif kind == Op.ENROLL then
+		rc = state.enroll(&s, fields.slot, &fields.token[0], &fields.key[0], &fields.endpoint)
+	end
+
+	if rc ~= state.OK then return -409 end
+	if not store.save(dir, &s) then return -500 end
+
+	if kind == Op.INVITE then
+		return _write_invite(cfg, &s, fields.slot, dst, cap)
+	end
+	return _write_empty(dst, cap)
+end
+
+end

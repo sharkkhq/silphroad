@@ -1,0 +1,211 @@
+// src/dashboard/request.hydro — Strict request validation for the Road dashboard.
+//
+// Mirrors the dashboard server's JSON operation schemas: exact field sets,
+// canonical base64 keys/tokens, canonical IPv4 endpoints and bounded
+// non-negative integer slots/peers/TTLs. Output is left untouched on failure.
+
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/json.asm" as json
+import "std/net/udp.asm" as udp
+import "std/enc/codec.asm" as codec
+
+export struct Fields
+	slot: usize
+	peer: usize
+	ttl: u64
+	key: [32]u8
+	token: [32]u8
+	endpoint: udp.UdpAddr
+end
+
+const F_SLOT: u8 = 1
+const F_PEER: u8 = 2
+const F_TTL: u8 = 4
+const F_KEY: u8 = 8
+const F_ENDPOINT: u8 = 16
+const F_INVITATION: u8 = 32
+const MAX_SLOT: u32 = 254
+const MAX_SAFE_INTEGER: i64 = 9007199254740991
+const MAX_TOKENS: usize = 16
+const STRING_CAP: usize = 64
+
+region text
+
+function _expected(op: *const u8): u8
+	if op == nil then
+		return 0
+	end
+	if strings.eq(op, "invite") then
+		return F_SLOT
+	end
+	if strings.eq(op, "approve") then
+		return F_SLOT | F_KEY
+	end
+	if strings.eq(op, "grant") or strings.eq(op, "revoke") then
+		return F_SLOT | F_PEER
+	end
+	if strings.eq(op, "enroll") then
+		return F_SLOT | F_KEY | F_ENDPOINT | F_INVITATION
+	end
+	if strings.eq(op, "map") then
+		return F_SLOT | F_TTL | F_PEER
+	end
+	return 0
+end
+
+function _field_bit(doc: *const json.JsonDoc, tok: u32): u8
+	if json.token_equals(doc, tok, "slot") then
+		return F_SLOT
+	end
+	if json.token_equals(doc, tok, "peer") then
+		return F_PEER
+	end
+	if json.token_equals(doc, tok, "ttl") then
+		return F_TTL
+	end
+	if json.token_equals(doc, tok, "public_key") then
+		return F_KEY
+	end
+	if json.token_equals(doc, tok, "endpoint") then
+		return F_ENDPOINT
+	end
+	if json.token_equals(doc, tok, "invitation") then
+		return F_INVITATION
+	end
+	return 0
+end
+
+export function known(op: *const u8): bool
+	return _expected(op) ~= 0
+end
+
+// Canonical 44-byte base64 public key or invitation, decoded to 32 non-zero bytes.
+export function key(text: *const u8, n: usize, out: *u8): bool
+	if text == nil or out == nil or n ~= 44 then
+		return false
+	end
+	local decoded: [32]u8
+	defer mem.secure_zero(&decoded[0], 32)
+	local wrote, ok = codec.base64_decode(text, n, &decoded[0], 32)
+	if not ok or wrote ~= 32 then
+		return false
+	end
+	local zero: [32]u8
+	mem.zero(&zero[0], 32)
+	if mem.ct_eq(&decoded[0], &zero[0], 32) then
+		return false
+	end
+	mem.copy(out, &decoded[0], 32)
+	return true
+end
+
+// Canonical IPv4 host:port with non-zero port and unicast first octet (1..223).
+export function endpoint(text: *const u8, n: usize, out: *udp.UdpAddr): bool
+	if text == nil or out == nil then
+		return false
+	end
+	local addr: udp.UdpAddr
+	if not udp.addr_parse(text, n, &addr) then
+		return false
+	end
+	if addr.family ~= udp.AF_IPV4 or addr.port == 0 then
+		return false
+	end
+	if addr.ip[0] == 0 or addr.ip[0] >= 224 then
+		return false
+	end
+	out.* = addr
+	return true
+end
+
+export function parse(op: *const u8, data: *const u8, n: usize, out: *Fields): bool
+	if op == nil or data == nil or out == nil or n == 0 then
+		return false
+	end
+	local expected = _expected(op)
+	if expected == 0 then
+		return false
+	end
+
+	local tokens: [MAX_TOKENS]json.JsonToken
+	local doc: json.JsonDoc
+	if not json.parse(data, n, &tokens[0], MAX_TOKENS as u32, &doc) then
+		return false
+	end
+	if doc.count == 0 or tokens[0].kind ~= json.JSON_OBJECT then
+		return false
+	end
+
+	local tmp: Fields
+	mem.zero(&tmp as *u8, sizeof(Fields))
+	defer mem.secure_zero(&tmp as *u8, sizeof(Fields))
+	local scratch: [STRING_CAP]u8
+	defer mem.secure_zero(&scratch[0], STRING_CAP)
+
+	local seen: u8 = 0
+	local kidx = json.first_child(&doc, 0)
+	while kidx >= 0 do
+		local ku = kidx as u32
+		local bit = _field_bit(&doc, ku)
+		if bit == 0 or (expected & bit) == 0 or (seen & bit) ~= 0 then
+			return false
+		end
+		local vidx = ku + 1
+		if vidx >= doc.count then
+			return false
+		end
+		if bit == F_SLOT then
+			local ok, v = json.as_u32(&doc, vidx)
+			if not ok or v >= MAX_SLOT then
+				return false
+			end
+			tmp.slot = v as usize
+		elseif bit == F_PEER then
+			local ok, v = json.as_u32(&doc, vidx)
+			if not ok or v >= MAX_SLOT then
+				return false
+			end
+			tmp.peer = v as usize
+		elseif bit == F_TTL then
+			local ok, v = json.as_i64(&doc, vidx)
+			if not ok or v <= 0 or v > MAX_SAFE_INTEGER then
+				return false
+			end
+			tmp.ttl = v as u64
+		else
+			local slen = json.unescape(&doc, vidx, &scratch[0], STRING_CAP)
+			if slen < 0 then
+				return false
+			end
+			if bit == F_KEY then
+				if not key(&scratch[0], slen as usize, &tmp.key[0]) then
+					return false
+				end
+			elseif bit == F_INVITATION then
+				if not key(&scratch[0], slen as usize, &tmp.token[0]) then
+					return false
+				end
+			else
+				if not endpoint(&scratch[0], slen as usize, &tmp.endpoint) then
+					return false
+				end
+			end
+		end
+		seen |= bit
+		kidx = json.next(&doc, ku)
+	end
+
+	if seen ~= expected then
+		return false
+	end
+	if (expected & F_PEER) ~= 0 and tmp.slot == tmp.peer then
+		return false
+	end
+	out.* = tmp
+	return true
+end
+
+end

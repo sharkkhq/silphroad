@@ -18,6 +18,8 @@ struct Header
 	checksum: u32
 end
 
+export const MAP_RECORD_SIZE: usize = sizeof(Header) + sizeof(maps.Map)
+
 // Two-slot snapshot written before Roads had 254 slots. Its record is still
 // accepted by load() and converted to the current layout; it is never written.
 struct SlotV1
@@ -45,11 +47,23 @@ function read_record(fd: i64, kind: u32, data: *u8, size: usize): bool
 	return osfs.read(fd, data, size) == (size as isize) and h.checksum == crc.hash(data, size)
 end
 
-function write_record(fd: i64, kind: u32, data: *const u8, size: usize): bool
-	local h: Header
+function _fill_header(h: *Header, kind: u32, data: *const u8, size: usize)
 	h.kind = kind
 	h.checksum = crc.hash(data, size)
+end
+
+function write_record(fd: i64, kind: u32, data: *const u8, size: usize): bool
+	local h: Header
+	_fill_header(&h, kind, data, size)
 	return osfs.write(fd, &h as *const u8, sizeof(Header)) == (sizeof(Header) as isize) and osfs.write(fd, data, size) == (size as isize)
+end
+
+// Serialize a formatted map record for both CLI output and dashboard responses.
+export function encode_map(m: *const maps.Map, dst: *u8)
+	local h: Header
+	_fill_header(&h, MAP_V1, m as *const u8, sizeof(maps.Map))
+	mem.copy(dst, &h as *const u8, sizeof(Header))
+	mem.copy(&dst[sizeof(Header)], m as *const u8, sizeof(maps.Map))
 end
 
 // Field-by-field because the legacy record has its own struct types.
@@ -93,7 +107,9 @@ export function read_map(path: *const u8, out: *maps.Map): bool
 end
 
 export function print_map(m: *const maps.Map): bool
-	return write_record(1, MAP_V1, m as *const u8, sizeof(maps.Map))
+	local record: [MAP_RECORD_SIZE]u8
+	encode_map(m, &record[0])
+	return osfs.write(1, &record[0], MAP_RECORD_SIZE) == (MAP_RECORD_SIZE as isize)
 end
 
 export function load(s: *state.State, creating: bool): bool
