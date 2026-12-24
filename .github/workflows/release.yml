@@ -1,0 +1,174 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and publish (e.g. v0.1.0)"
+        required: true
+        type: string
+      sapphire_version:
+        description: "Sapphire version to fetch (latest, a tag, or main)"
+        required: false
+        default: latest
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  SAPPHIRE_VERSION: ${{ inputs.sapphire_version || 'latest' }}
+
+jobs:
+  build-and-publish-release:
+    name: Build, Verify & Publish Release (GitHub / Gitea)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Validate release tag
+        run: |
+          set -euo pipefail
+          if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "invalid release tag: $TAG (expected vMAJOR.MINOR.PATCH)" >&2
+            exit 1
+          fi
+
+      - name: Checkout release tag and full history
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify pushed tag points to triggering commit
+        if: github.event_name == 'push'
+        run: test "$(git rev-parse HEAD)" = "$(git rev-parse "$GITHUB_SHA^{commit}")"
+
+      - name: Verify VERSION and CHANGELOG match the tag
+        run: |
+          set -euo pipefail
+          semver="${TAG#v}"
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ "$version" != "$semver" ]; then
+            echo "VERSION ($version) does not match release tag ($TAG)" >&2
+            exit 1
+          fi
+          if ! awk -v target="## [${semver}]" '
+            index($0, target) == 1 && (length($0) == length(target) || substr($0, length(target) + 1, 1) ~ /^[ \t-]/) {
+              found = 1
+              exit
+            }
+            END { exit !found }
+          ' CHANGELOG.md; then
+            echo "CHANGELOG.md is missing heading: ## [${semver}]" >&2
+            exit 1
+          fi
+
+      - name: Install lightweight release tools
+        run: |
+          set -euo pipefail
+          if command -v apt-get >/dev/null 2>&1; then
+            export DEBIAN_FRONTEND=noninteractive
+            SUDO=""
+            command -v sudo >/dev/null 2>&1 && SUDO="sudo"
+            pkgs="make python3 qemu-user ca-certificates curl git gawk util-linux"
+            if ! command -v node >/dev/null 2>&1; then
+              pkgs="$pkgs nodejs"
+            fi
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq $pkgs
+          elif command -v pacman >/dev/null 2>&1; then
+            SUDO=""
+            command -v sudo >/dev/null 2>&1 && SUDO="sudo"
+            pkgs="make python qemu-user ca-certificates curl git gawk util-linux"
+            if ! command -v node >/dev/null 2>&1; then
+              pkgs="$pkgs nodejs"
+            fi
+            $SUDO pacman -Sy --needed --noconfirm --quiet $pkgs
+          else
+            echo "warning: neither apt-get nor pacman found; assuming tools are preinstalled" >&2
+          fi
+          node -e 'const major = Number(process.versions.node.split(".")[0]); if (major < 18) { console.error("Node.js >= 18 required, found " + process.versions.node); process.exit(1); }'
+
+      - name: Fetch Sapphire toolchain
+        env:
+          SAPPHIRE_VERSION: ${{ inputs.sapphire_version || 'latest' }}
+          SAPPHIRE_TOKEN: ${{ secrets.SAPPHIRE_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          python3 scripts/fetch_sapphire.py \
+            --out "${RUNNER_TEMP:-/tmp}/sapphire" \
+            --version "${SAPPHIRE_VERSION:-latest}" \
+            --allow-main-fallback \
+            --github-env
+
+      - name: Build and verify x86_64
+        run: |
+          set -euo pipefail
+          make all check test dashboard-test ci-test
+
+      - name: Cross-build and QEMU-verify aarch64
+        run: |
+          set -euo pipefail
+          ARCH=aarch64 make build/tests node
+          qemu-aarch64 ./build/tests
+          qemu-aarch64 ./build/silphroad version
+
+      - name: Build and verify unified multi-arch release artifacts
+        run: |
+          set -euo pipefail
+          make release-artifacts-all
+          (cd dist && sha256sum --check SHA256SUMS)
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          expected = os.environ["TAG"][1:]
+          with open("dist/version.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          semver = data.get("semver")
+          version = data.get("version", "")
+          commit = data.get("commit", "")
+          if semver != expected:
+              sys.exit(f"dist/version.json semver {semver!r} != {expected!r}")
+          if not isinstance(version, str) or not (version == expected or version.startswith(expected + "+")):
+              sys.exit(f"dist/version.json version {version!r} does not report {expected!r}")
+          if "-dirty" in version or "-dirty" in str(commit):
+              sys.exit(f"dist/version.json reports a dirty build: version={version!r} commit={commit!r}")
+          for key in ("linux_x86_64", "linux_arm64", "dashboard_linux_x86_64"):
+              entry = data.get(key)
+              if not isinstance(entry, dict) or not entry.get("url") or not entry.get("sha256"):
+                  sys.exit(f"dist/version.json is missing {key}")
+          print(f"release manifest verified for {expected} ({version})")
+          PY
+
+      - name: Publish release and upload all artifacts
+        env:
+          RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 scripts/publish_release.py \
+            --tag "$TAG" \
+            --changelog CHANGELOG.md \
+            dist/silphroad-linux-x86_64 \
+            dist/silphroad-linux-arm64 \
+            dist/dashboard-linux-x86_64 \
+            dist/install.sh \
+            dist/version.json \
+            dist/SHA256SUMS

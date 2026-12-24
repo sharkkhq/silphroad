@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sapphire_version:
+        description: "Sapphire version to fetch (latest, a tag, or main)"
+        required: false
+        default: latest
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SAPPHIRE_VERSION: ${{ inputs.sapphire_version || 'latest' }}
+
+jobs:
+  build-and-verify:
+    name: Build, Test & Cross-verify (GitHub / Gitea)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install lightweight build and test tools
+        run: |
+          set -euo pipefail
+          if command -v apt-get >/dev/null 2>&1; then
+            export DEBIAN_FRONTEND=noninteractive
+            SUDO=""
+            command -v sudo >/dev/null 2>&1 && SUDO="sudo"
+            pkgs="make python3 qemu-user ca-certificates curl git gawk util-linux"
+            if ! command -v node >/dev/null 2>&1; then
+              pkgs="$pkgs nodejs"
+            fi
+            $SUDO apt-get update -qq
+            $SUDO apt-get install -y -qq $pkgs
+          elif command -v pacman >/dev/null 2>&1; then
+            SUDO=""
+            command -v sudo >/dev/null 2>&1 && SUDO="sudo"
+            pkgs="make python qemu-user ca-certificates curl git gawk util-linux"
+            if ! command -v node >/dev/null 2>&1; then
+              pkgs="$pkgs nodejs"
+            fi
+            $SUDO pacman -Sy --needed --noconfirm --quiet $pkgs
+          else
+            echo "warning: neither apt-get nor pacman found; assuming tools are preinstalled" >&2
+          fi
+          node -e 'const major = Number(process.versions.node.split(".")[0]); if (major < 18) { console.error("Node.js >= 18 required, found " + process.versions.node); process.exit(1); }'
+
+      - name: Fetch Sapphire toolchain
+        env:
+          SAPPHIRE_VERSION: ${{ inputs.sapphire_version || 'latest' }}
+          SAPPHIRE_TOKEN: ${{ secrets.SAPPHIRE_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          # --allow-main-fallback lets CI bootstrap Sapphire main if the latest
+          # tagged Sapphire release predates the merged SilphRoad stdlib, while
+          # automatically using the SHA-256 verified release tarball once published.
+          python3 scripts/fetch_sapphire.py \
+            --out "${RUNNER_TEMP:-/tmp}/sapphire" \
+            --version "${SAPPHIRE_VERSION:-latest}" \
+            --allow-main-fallback \
+            --github-env
+
+      - name: Build and verify x86_64
+        run: |
+          set -euo pipefail
+          make all
+          make check
+          make test
+          make dashboard-test
+          make ci-test
+
+      - name: Cross-build and QEMU-verify aarch64
+        run: |
+          set -euo pipefail
+          ARCH=aarch64 make build/tests node
+          qemu-aarch64 ./build/tests
+          qemu-aarch64 ./build/silphroad version
+
+      - name: Rehearse release packaging and publication
+        run: |
+          set -euo pipefail
+          make release-artifacts-all
+          (cd dist && sha256sum --check SHA256SUMS)
+          ver="$(tr -d '[:space:]' < VERSION)"
+          python3 scripts/publish_release.py --dry-run \
+            --tag "v${ver}" \
+            --changelog CHANGELOG.md \
+            dist/silphroad-linux-x86_64 \
+            dist/silphroad-linux-arm64 \
+            dist/dashboard-linux-x86_64 \
+            dist/install.sh \
+            dist/version.json \
+            dist/SHA256SUMS

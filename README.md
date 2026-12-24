@@ -6,16 +6,26 @@ A self-hosted private mesh in Sapphire and Hydro. A **Road** is one private netw
 
 ## Build
 
-Use [Sapphire's std/silphroad branch](https://github.com/sharkkhq/sapphire/tree/std/silphroad) at `7c127f0e`. In that checkout run `make` then `make hydro`. Here, set `export SAPPHIRE_ROOT=/path/to/checkout` (default `~/Sharkk/sapphire-wt/silphroad`).
+Requires the [Sapphire](https://github.com/sharkkhq/sapphire) toolchain (`sapphire` + `hydro`). Fetch the latest release into a local directory with:
+
+```sh
+python3 scripts/fetch_sapphire.py --out .sapphire --allow-main-fallback
+export SAPPHIRE_ROOT="$PWD/.sapphire"
+```
+
+`SAPPHIRE_ROOT` works with both prebuilt Sapphire release bundles (`bin/sapphire`, `bin/hydro`) and local Sapphire source checkouts (`sapphire`, `hydro`; defaults to `~/Sharkk/sapphire` or `../sapphire`).
 
 ```sh
 make road    # Road policy, maps and local storage
 make link    # DERP, transport and peer modules
 make node    # native build/silphroad (override with ARCH=aarch64 or ARCH=x86_64)
 make dashboard # x86-64 only; includes the client and web assets
+make check   # strict Sapphire contract/safety checks (sysv_x64 + aapcs64)
 make preview # local dashboard with disposable sample devices
 make test    # offline suite, no privileges needed
+make ci-test # offline unit tests for CI, fetcher and release scripts
 make dashboard-test       # HTTP API with real Road state (test tools: Node.js 22+, flock)
+make release-artifacts-all # unified multi-arch dist/ (x86_64 + arm64 + dashboard + SHA256SUMS)
 make up-integration       # isolated interactive onboarding, service restart, live traffic and removal (nft, systemd-analyze)
 make operator-integration # operator install and non-root onboarding (also needs --map-auto subuids/subgids, setpriv, systemd-socket-activate)
 make dns-ssh-integration  # live UDP DNS, PTR, /etc/hosts fallback, operator SSH boundary and real OpenSSH over the Road
@@ -98,7 +108,7 @@ The canonical semantic version lives in `VERSION` (with release history in `CHAN
   - `sudo silphroad update ./build/silphroad` — install a local binary directly (pass `--force` to bypass the `Already up to date` check and force a reinstall/restart).
   - `sudo silphroad update --github` — fetch the latest release from GitHub Releases.
   - `silphroad reup` — restart `silphroad-client.service` locally after replacing the binary.
-- **Cut a release:** add the release heading to `CHANGELOG.md`, run `sh scripts/release.sh prepare X.Y.Z` to update `VERSION`, then run `make all test release-artifacts` to produce `dist/` with binaries, `install.sh`, `version.json`, and `SHA256SUMS`.
+- **Cut a release (CI/CD — GitHub & Gitea compatible):** add the `## [X.Y.Z]` heading to `CHANGELOG.md`, run `sh scripts/release.sh prepare X.Y.Z` to update `VERSION`, commit, tag `vX.Y.Z`, and push the tag (`git push origin main vX.Y.Z`). `.github/workflows/release.yml` verifies the tag against `VERSION` and `CHANGELOG.md`, builds and tests `x86_64` and `aarch64` (under `qemu-aarch64`), packages unified multi-arch `dist/` (`make release-artifacts-all`), and publishes all 6 assets idempotently via `scripts/publish_release.py` on either GitHub Actions or Gitea Actions. `.github/workflows/ci.yml` runs the same build, `make check`, `make test`, `make dashboard-test`, `make ci-test`, ARM64 QEMU verification, and dry-run release packaging on every push and PR.
 
 ## Dashboard and one-command installation
 
