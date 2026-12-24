@@ -43,8 +43,6 @@
 .ph-select { --icon: "\e7c8"; }
 .ph-approve { --icon: "\e40c"; }
 .ph-manage { --icon: "\e434"; }
-.ph-link { --icon: "\e2e2"; }
-.ph-unlink { --icon: "\e2e4"; }
 .ph-mutual { --icon: "\e0a0"; }
 .ph-directed { --icon: "\e06c"; }
 .ph-none { --icon: "\e32a"; }
@@ -64,7 +62,7 @@
   --ink: #f4f2eb;
   --ink-soft: #c7cad1;
   --ink-muted: #8b909d;
-  --ink-faint: #6b707c;
+  --ink-faint: #848a98;
 
   /* Silph Gold */
   --gold: #f6c844;
@@ -589,10 +587,15 @@ h3 {
 .pw-toggle:focus-visible,
 .chip-btn:focus-visible,
 .matrix-cell-btn:focus-visible,
-.input:focus-visible,
-summary:focus-visible {
+.input:focus-visible {
   outline: none;
   box-shadow: var(--specular), var(--bevel), var(--focus-ring);
+}
+
+summary:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+  border-radius: 6px;
 }
 
 .btn:disabled,
@@ -1700,10 +1703,6 @@ summary:hover {
   color: #ffe4a3;
   background-color: rgb(146 108 26 / 30%);
   background-image: var(--grain-light), linear-gradient(180deg, rgb(255 214 110 / 22%) 0%, rgb(140 98 20 / 12%) 100%);
-}
-
-.matrix-cell-btn:focus-visible {
-  box-shadow: var(--specular), var(--bevel), var(--focus-ring);
 }
 
 /* ------------------------------------------------------------------ */

@@ -46,6 +46,11 @@ for candidate in 51891 51892 51893 51894 51895; do
         tries=$((tries + 1))
     done
     if [ -n "$hub_port" ]; then break; fi
+    if [ -n "$hub_pid" ]; then
+        kill "$hub_pid" 2>/dev/null || true
+        wait "$hub_pid" 2>/dev/null || true
+        hub_pid=
+    fi
 done
 if [ -z "$hub_port" ]; then
     echo "cannot start local preview hub" >&2

@@ -129,6 +129,7 @@
 
     policySwitch: document.getElementById("policy-switch"),
     policyLabel: document.getElementById("policy-label"),
+    policyNote: document.getElementById("policy-note"),
     matrixMutual: document.getElementById("matrix-mutual"),
     matrixDirected: document.getElementById("matrix-directed"),
     matrixHint: document.getElementById("matrix-hint"),
@@ -427,7 +428,8 @@
       ok: response.ok,
       status: response.status,
       data,
-      etag: response.headers.get("ETag") || ""
+      etag: response.headers.get("ETag") || "",
+      retryAfter: response.headers.get("Retry-After") || ""
     };
   }
 
@@ -647,7 +649,7 @@
     addMetric(els.summaryStrip, String(online), online === 1 ? "device online" : "devices online", true);
     addMetric(els.summaryStrip, String(approved.length), "approved", true);
     if (pending > 0) {
-      addMetric(els.summaryStrip, String(pending), pending === 1 ? "waiting" : "waiting", true);
+      addMetric(els.summaryStrip, String(pending), "waiting for approval", true);
     }
     addMetric(
       els.summaryStrip,
@@ -665,7 +667,8 @@
     return (
       Boolean(member.public_key) &&
       state.verifiedKeys.get(member.slot) === member.public_key &&
-      !state.busyKeys.has("approve:" + String(member.slot))
+      !state.busyKeys.has("approve:" + String(member.slot)) &&
+      !state.busyKeys.has("reject:" + String(member.slot))
     );
   }
 
@@ -769,6 +772,7 @@
         cancelBtn.addEventListener("click", () => {
           state.confirmRemove.delete(confirmKey("reject", member));
           renderPending();
+          restoreFocus(els.pendingList, "reject:" + String(member.slot));
         });
         buttons.appendChild(cancelBtn);
       } else {
@@ -779,6 +783,7 @@
         rejectBtn.addEventListener("click", () => {
           state.confirmRemove.add(confirmKey("reject", member));
           renderPending();
+          restoreFocus(els.pendingList, "reject-yes:" + String(member.slot));
         });
         buttons.appendChild(rejectBtn);
       }
@@ -851,7 +856,8 @@
     const road = state.road;
     const full = Boolean(road && road.members.length > MAX_SLOT);
     els.addDeviceBtn.disabled = full;
-    setText(els.addDeviceBtn, full ? "Network full" : "Add device");
+    els.netInviteBtn.disabled = full;
+    setText(els.addDeviceBtn, full ? "Network full" : state.addOpen ? "Close" : "Add device");
     setAttr(els.addDeviceBtn, "aria-expanded", String(state.addOpen));
 
     els.addPanel.hidden = !state.addOpen;
@@ -1181,6 +1187,7 @@
       cancelBtn.addEventListener("click", () => {
         state.confirmRemove.delete(confirmKey("remove", member));
         renderRoster();
+        restoreFocus(els.rosterList, "remove:" + String(member.slot));
       });
       actions.appendChild(cancelBtn);
     } else {
@@ -1191,6 +1198,7 @@
       removeBtn.addEventListener("click", () => {
         state.confirmRemove.add(confirmKey("remove", member));
         renderRoster();
+        restoreFocus(els.rosterList, "remove-yes:" + String(member.slot));
       });
       actions.appendChild(removeBtn);
     }
@@ -1211,6 +1219,12 @@
     setAttr(els.policySwitch, "aria-disabled", String(state.savingPolicy));
     els.policySwitch.disabled = state.savingPolicy;
     setText(els.policyLabel, policy === "all" ? "Auto-connect" : "Manual approval");
+    setText(
+      els.policyNote,
+      policy === "all"
+        ? "Newly approved devices automatically connect to existing approved devices. Changing this never modifies existing permissions."
+        : "Newly approved devices start isolated until you allow connections. Changing this never modifies existing permissions."
+    );
 
     const mutual = state.matrixMode === "mutual";
     setAttr(els.matrixMutual, "aria-pressed", String(mutual));
@@ -1228,27 +1242,39 @@
   function matrixCellMeta(viewer, peer, forward, reverse) {
     const from = displayName(viewer);
     const to = displayName(peer);
+    if (state.matrixMode === "directed") {
+      if (forward) {
+        return {
+          className: "matrix-cell-btn is-mutual ph ph-directed",
+          title: from + " can reach " + to + ". Select to revoke."
+        };
+      }
+      return {
+        className: "matrix-cell-btn is-none ph ph-none",
+        title: from + " cannot reach " + to + ". Select to allow."
+      };
+    }
     if (forward && reverse) {
       return {
         className: "matrix-cell-btn is-mutual ph ph-mutual",
-        title: from + " and " + to + " can reach each other."
+        title: from + " and " + to + " can reach each other. Select to block both directions."
       };
     }
     if (forward) {
       return {
         className: "matrix-cell-btn is-oneway ph ph-directed",
-        title: from + " can reach " + to + " only."
+        title: from + " can reach " + to + " only. Select to allow both directions."
       };
     }
     if (reverse) {
       return {
         className: "matrix-cell-btn is-oneway ph ph-directed",
-        title: to + " can reach " + from + " only."
+        title: to + " can reach " + from + " only. Select to allow both directions."
       };
     }
     return {
       className: "matrix-cell-btn is-none ph ph-none",
-      title: "No connection between " + from + " and " + to + "."
+      title: "No connection between " + from + " and " + to + ". Select to allow both directions."
     };
   }
 
@@ -1260,16 +1286,21 @@
     const road = state.road;
     const devices = road ? road.members.filter((m) => m.approved) : [];
 
-    const signature = JSON.stringify([
+    const structureSig = JSON.stringify([
       state.matrixMode,
-      state.savingAccess,
       devices.map((m) => [m.slot, m.name, m.grants])
     ]);
-    if (!changed("matrix", signature)) {
+    if (!changed("matrix", structureSig)) {
+      const buttons = els.matrixContainer.querySelectorAll(".matrix-cell-btn");
+      for (const btn of buttons) {
+        btn.disabled = state.savingAccess;
+      }
       return;
     }
 
     const focusKey = focusedKey();
+    const prevScrollLeft = els.matrixContainer.scrollLeft;
+    const prevScrollTop = els.matrixContainer.scrollTop;
     clearNode(els.matrixContainer);
 
     if (devices.length < 2) {
@@ -1284,11 +1315,13 @@
     const headRow = document.createElement("tr");
 
     const corner = document.createElement("th");
+    corner.scope = "col";
     corner.appendChild(el("span", "matrix-label", "Device"));
     headRow.appendChild(corner);
 
     for (const peer of devices) {
       const th = document.createElement("th");
+      th.scope = "col";
       th.appendChild(el("span", "matrix-label", displayName(peer)));
       th.title = displayName(peer) + " · " + tunnelIp(peer.slot);
       headRow.appendChild(th);
@@ -1302,6 +1335,7 @@
     for (const viewer of devices) {
       const tr = document.createElement("tr");
       const rowHead = document.createElement("th");
+      rowHead.scope = "row";
       rowHead.appendChild(el("span", "matrix-label", displayName(viewer)));
       rowHead.title = displayName(viewer) + " · " + tunnelIp(viewer.slot);
       tr.appendChild(rowHead);
@@ -1334,6 +1368,8 @@
     tbody.appendChild(fragment);
     table.appendChild(tbody);
     els.matrixContainer.appendChild(table);
+    els.matrixContainer.scrollLeft = prevScrollLeft;
+    els.matrixContainer.scrollTop = prevScrollTop;
     restoreFocus(els.matrixContainer, focusKey);
   }
 
@@ -1694,6 +1730,9 @@
   /* ------------------------------------------------------------------ */
 
   function failAction(err) {
+    if (!state.authenticated) {
+      return;
+    }
     if (err && err.status === 401) {
       expireSession();
       return;
@@ -1812,6 +1851,7 @@
       targets.push([viewer.slot, peer.slot]);
     }
 
+    const focusKey = focusedKey();
     state.savingAccess = true;
     renderPermissions();
     renderRoster();
@@ -1839,6 +1879,9 @@
       return;
     }
     renderAll();
+    if (focusKey) {
+      restoreFocus(focusKey.startsWith("m:") ? els.matrixContainer : els.rosterList, focusKey);
+    }
 
     if (failure) {
       const partial = completed > 0 && targets.length > 1;
@@ -1922,6 +1965,9 @@
 
     try {
       const data = await postJson("/api/invite", { slot });
+      if (!state.authenticated) {
+        return;
+      }
       state.issuedInvite = {
         slot,
         command: typeof data.command === "string" ? data.command : "",
@@ -2040,7 +2086,13 @@
           body: { username, password },
           csrf: false
         });
-        if (res.status === 200 && res.data && res.data.authenticated === true && typeof res.data.csrf === "string") {
+        if (
+          res.status === 200 &&
+          res.data &&
+          res.data.authenticated === true &&
+          typeof res.data.csrf === "string" &&
+          res.data.csrf
+        ) {
           els.signinPassword.value = "";
           setSigninError("");
           enterApp(res.data.csrf);
@@ -2049,7 +2101,12 @@
         if (res.status === 401) {
           setSigninError("That username and password didn't work.");
         } else if (res.status === 429) {
-          setSigninError(errorMessage(res) || "Too many attempts. Wait a moment and try again.");
+          const secs = Number(res.retryAfter);
+          setSigninError(
+            Number.isFinite(secs) && secs > 0
+              ? "Too many attempts. Wait " + String(secs) + " seconds and try again."
+              : errorMessage(res) || "Too many attempts. Wait a moment and try again."
+          );
         } else {
           setSigninError(errorMessage(res));
         }

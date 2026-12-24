@@ -185,7 +185,7 @@ export function parse(op: *const u8, data: *const u8, n: usize, out: *Fields): b
 			tmp.ttl = v as u64
 		else
 			local slen = json.unescape(&doc, vidx, &scratch[0], STRING_CAP)
-			if slen < 0 then
+			if slen < 0 or (slen as usize) > STRING_CAP then
 				return false
 			end
 			if bit == F_KEY then

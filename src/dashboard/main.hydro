@@ -98,12 +98,15 @@ function reply_extra(c: *Client, status: *const u8, extra_hdrs: *const u8, mime:
 	if extra_hdrs ~= nil and not append(&w, extra_hdrs) then return false end
 	if mime ~= nil then
 		if not append(&w, "Content-Type: ") or not append(&w, mime) or not append(&w, "\r\n") then return false end
+		local len_buf: [20]u8
+		local len, ok = fmt.u64_dec(&len_buf[0], 20, n as u64)
+		if not ok then return false end
+		if not append(&w, "Content-Length: ") or not json.writer_raw(&w, &len_buf[0], len) then return false end
+		if not append(&w, "\r\n\r\n") then return false end
+	else
+		if not append(&w, "\r\n") then return false end
 	end
-	if not append(&w, "Content-Length: ") then return false end
-	local len, ok = fmt.u64_dec(&c.header[w.len], 20, n as u64)
-	if not ok then return false end
-	w.len += len as u64
-	if not append(&w, "\r\n\r\n") then return false end
+	if w.err ~= 0 then return false end
 	c.head_len = w.len as usize
 	c.body = data
 	c.length = n
@@ -363,7 +366,7 @@ function route(c: *Client, cfg: *api.Config, store: *auth.AuthStore, r: *http.Ht
 	end
 
 	local count = api.run(cfg, op, &fields, &c.output[0], OUTPUT)
-	if count == -503 then return failure(c, "503 Service Unavailable\r\nRetry-After: 1", "{\"error\":\"Road is busy; try again\"}") end
+	if count == -503 then return reply_extra(c, "503 Service Unavailable", "Retry-After: 1\r\n", "application/json", "{\"error\":\"Road is busy; try again\"}", 35) end
 	if count == -409 then return failure(c, "409 Conflict", "{\"error\":\"Check invitation, public key, approval and permissions\"}") end
 	if count < 0 then return failure(c, "500 Internal Server Error", "{\"error\":\"Coordinator failure; check Road state before retrying\"}") end
 
@@ -378,11 +381,12 @@ function route(c: *Client, cfg: *api.Config, store: *auth.AuthStore, r: *http.Ht
 		local etag_hdr: [32]u8
 		mem.copy(&etag_hdr[0], "ETag: \"", 7)
 		mem.copy(&etag_hdr[7], &etag_hex[0], 16)
-		mem.copy(&etag_hdr[23], "\"\r\n", 4)
+		mem.copy(&etag_hdr[23], "\"\r\n", 3)
+		etag_hdr[26] = 0
 		local inm, inm_len = http.find_header(src, h, "If-None-Match", 13)
 		if etag_matches(inm, inm_len, &etag_hex[0]) then
 			mem.secure_zero(&c.output[0], count as usize)
-			return reply_extra(c, "304 Not Modified", &etag_hdr[0], nil, &c.output[0], 0)
+			return reply_extra(c, "304 Not Modified", &etag_hdr[0], nil, nil, 0)
 		end
 		return reply_extra(c, "200 OK", &etag_hdr[0], "application/json", &c.output[0], count as usize)
 	end
