@@ -3,7 +3,7 @@ HYDRO := $(SAPPHIRE_ROOT)/hydro
 SAPPHIRE := $(SAPPHIRE_ROOT)/sapphire
 
 .PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration
-.PHONY: dashboard preview up-integration operator-integration
+.PHONY: dashboard preview up-integration operator-integration dns-ssh-integration
 all: road link node dashboard
 dashboard: build/dashboard
 preview: dashboard
@@ -80,6 +80,9 @@ up-integration: dashboard
 operator-integration: dashboard
 	bash tests/operator.sh
 	OPERATOR=1 bash tests/up.sh
+
+dns-ssh-integration: node
+	bash tests/dns_ssh.sh
 
 install-integration: dashboard
 	bash tests/install.sh

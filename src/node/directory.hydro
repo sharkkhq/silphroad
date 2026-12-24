@@ -27,8 +27,11 @@ const assert(DIR_HEADER_SIZE == 18)
 
 const HOSTS_EBUSY_MAX: usize = 262144
 const PATH_BUF_CAP: usize = 4096
-const EBUSY: i64 = -16
+const EPERM: i64 = -1
 const ENOENT: i64 = -2
+const EACCES: i64 = -13
+const EBUSY: i64 = -16
+const EROFS: i64 = -30
 const EINTR: isize = -4
 
 export struct Entry
@@ -50,6 +53,13 @@ struct Writer
 	used: usize
 	err: bool
 	buf: [4096]u8
+end
+
+struct MemWriter
+	buf: *u8
+	cap: usize
+	used: usize
+	err: bool
 end
 
 region text
@@ -777,10 +787,46 @@ function _has_named_entries(d: *const Directory): bool
 	return false
 end
 
-// Safe in-place update when rename() returns EBUSY (e.g. bind-mounted /etc/hosts):
-// reads existing file + generated temp content, writes at offset 0 without
-// pre-truncating, then ftruncates to exact new size; restores original on write error.
-function _overwrite_in_place(path: *const u8, tmp_path: *const u8): bool
+function _mw_bytes(w: *MemWriter, src: *const u8, len: usize)
+	if w.err or len == 0 then return end
+	if len > w.cap - w.used then
+		w.err = true
+		return
+	end
+	mem.copy(&w.buf[w.used], src, len)
+	w.used += len
+end
+
+function _mw_byte(w: *MemWriter, b: u8)
+	if w.err then return end
+	if w.used >= w.cap then
+		w.err = true
+		return
+	end
+	w.buf[w.used] = b
+	w.used += 1
+end
+
+function _mw_str(w: *MemWriter, s: *const u8)
+	_mw_bytes(w, s, strings.len(s))
+end
+
+function _mw_ip(w: *MemWriter, slot: usize)
+	_mw_str(w, "10.10.0.")
+	local tmp: [20]u8
+	local n, ok = fmt.u64_dec(&tmp[0], 20, (slot + 1) as u64)
+	if not ok then
+		w.err = true
+		return
+	end
+	_mw_bytes(w, &tmp[0], n)
+end
+
+// Safe in-place update when rename() returns EBUSY or the parent directory is
+// read-only (e.g. bind-mounted /etc/hosts in containers or unshare): builds
+// the complete new body in memory, writes at offset 0 without pre-truncating,
+// ftruncates to exact new size, and restores original bytes on write failure.
+function _overwrite_in_place(path: *const u8, d: *const Directory, add_block: bool): bool
 	local orig: [HOSTS_EBUSY_MAX]u8
 	local next_buf: [HOSTS_EBUSY_MAX]u8
 	local orig_fd = osfs.open_ro(path)
@@ -801,27 +847,65 @@ function _overwrite_in_place(path: *const u8, tmp_path: *const u8): bool
 	osfs.close(orig_fd)
 	if extra ~= 0 then return false end
 
-	local tmp_fd = osfs.open_ro(tmp_path)
-	if tmp_fd < 0 then return false end
-	local next_len: usize = 0
-	while next_len < HOSTS_EBUSY_MAX do
-		local got = osfs.read(tmp_fd, &next_buf[next_len], HOSTS_EBUSY_MAX - next_len)
-		if got == EINTR then continue end
-		if got < 0 then
-			osfs.close(tmp_fd)
-			return false
+	local w: MemWriter
+	w.buf = &next_buf[0]
+	w.cap = HOSTS_EBUSY_MAX
+	w.used = 0
+	w.err = false
+	local pos: usize = 0
+	local in_block: bool = false
+	local wrote_any: bool = false
+	local last_byte: u8 = 0
+	while pos < orig_len do
+		local end_pos = pos
+		while end_pos < orig_len and orig[end_pos] ~= 10 do
+			end_pos += 1
 		end
-		if got == 0 then break end
-		next_len += got as usize
+		local next_pos = end_pos
+		if next_pos < orig_len then next_pos += 1 end
+		local line_len = end_pos - pos
+		if not in_block then
+			if _line_is(&orig[pos], line_len, "# BEGIN SILPHROAD", 17) then
+				in_block = true
+			else
+				local chunk_len = next_pos - pos
+				_mw_bytes(&w, &orig[pos], chunk_len)
+				if chunk_len > 0 then
+					last_byte = orig[next_pos - 1]
+					wrote_any = true
+				end
+			end
+		elseif _line_is(&orig[pos], line_len, "# END SILPHROAD", 15) then
+			in_block = false
+		end
+		pos = next_pos
 	end
-	extra = osfs.read(tmp_fd, &probe[0], 1)
-	osfs.close(tmp_fd)
-	if extra ~= 0 then return false end
+	if in_block or w.err then return false end
+	if add_block then
+		if wrote_any and last_byte ~= 10 then _mw_byte(&w, 10) end
+		_mw_str(&w, "# BEGIN SILPHROAD\n")
+		local slot: usize = 0
+		while slot < state.SLOTS do
+			local e = &d.entries[slot]
+			if not _entry_name_ok(e) then return false end
+			if e.name_len > 0 then
+				_mw_ip(&w, slot)
+				_mw_byte(&w, 32)
+				_mw_bytes(&w, &e.name[0], e.name_len as usize)
+				_mw_str(&w, ".road ")
+				_mw_bytes(&w, &e.name[0], e.name_len as usize)
+				_mw_byte(&w, 10)
+			end
+			slot += 1
+		end
+		_mw_str(&w, "# END SILPHROAD\n")
+	end
+	if w.err then return false end
 
 	local flags: i32 = (sys.O_RDWR | sys.O_CLOEXEC) as i32
 	local fd = osfs.openat(sys.AT_FDCWD as i32, path, flags, 0) as i64
 	if fd < 0 then return false end
-	local ok = _write_all(fd, &next_buf[0], next_len) and osfs.ftruncate(fd, next_len as u64) == 0 and osfs.flush(fd) == 0
+	local ok = _write_all(fd, &next_buf[0], w.used) and osfs.ftruncate(fd, w.used as u64) == 0 and osfs.flush(fd) == 0
 	if not ok then
 		if osfs.seek(fd, 0, 0) == 0 then
 			_write_all(fd, &orig[0], orig_len)
@@ -862,6 +946,9 @@ function _commit_hosts(path: *const u8, d: *const Directory, add_block: bool): b
 	local dst_fd = _open_temp(path, &tmp_path[0])
 	if dst_fd < 0 then
 		if src_fd >= 0 then osfs.close(src_fd) end
+		if src_fd >= 0 and (dst_fd == EACCES or dst_fd == EROFS or dst_fd == EPERM) then
+			return _overwrite_in_place(path, d, add_block)
+		end
 		return false
 	end
 	local ok = _stream_hosts(src_fd, dst_fd, d, add_block)
@@ -874,12 +961,10 @@ function _commit_hosts(path: *const u8, d: *const Directory, add_block: bool): b
 	end
 	local rc = osfs.rename(&tmp_path[0], path)
 	if rc == 0 then return true end
-	if rc == EBUSY then
-		local ok2 = _overwrite_in_place(path, &tmp_path[0])
-		osfs.unlink(&tmp_path[0])
-		return ok2
-	end
 	osfs.unlink(&tmp_path[0])
+	if rc == EBUSY or rc == EACCES or rc == EROFS or rc == EPERM then
+		return _overwrite_in_place(path, d, add_block)
+	end
 	return false
 end
 
