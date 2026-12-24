@@ -5,7 +5,7 @@ mount -t tmpfs tmpfs /opt
 mount -t tmpfs tmpfs /etc/systemd/system
 ip link set lo up
 export BIN=$PWD/build/silphroad
-server=$PWD/dashboard/server.mjs
+server=$PWD/build/dashboard
 export CURL=$(command -v curl)
 cd /opt
 export PATH=/opt:$PATH
@@ -39,10 +39,11 @@ pub=$("$BIN" pubkey < hub.key)
 "$BIN" hub 127.0.0.1:51800 < hub.key &
 hub=$!
 "$BIN" genkey > password
-node "$server" https://example.com 127.0.0.1:51800 "$pub" < password > listen &
+"$server" https://example.com 127.0.0.1:51800 "$pub" < password > listen &
 api=$!
 trap 'kill "$hub" "$api"' EXIT
-for i in {1..100}; do grep -q Listening listen && break; sleep .05; done
+for i in {1..100}; do grep -Eq '^Listening on 127\.0\.0\.1:[1-9][0-9]{0,4}$' listen && break; sleep .05; done
+grep -Eq '^Listening on 127\.0\.0\.1:[1-9][0-9]{0,4}$' listen
 "$CURL" -qfsS http://127.0.0.1:8080/install.sh -o installer
 installer=$PWD/installer
 args="127.0.0.1:51800 $pub 42 1 253"

@@ -211,7 +211,9 @@ export function run(cfg: *Config, op: *const u8, fields: *request.Fields, dst: *
 	local dir = osfs.open_ro(".")
 	if dir < 0 then return -500 end
 	defer osfs.close(dir)
-	if osfs.flock(dir, osfs.LOCK_EX) ~= 0 then return -500 end
+	local locked = osfs.flock(dir, osfs.LOCK_EX | osfs.LOCK_NB)
+	if locked == -11 then return -503 end
+	if locked ~= 0 then return -500 end
 
 	local s: state.State
 	defer mem.secure_zero(&s as *u8, sizeof(state.State))

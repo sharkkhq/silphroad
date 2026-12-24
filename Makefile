@@ -3,7 +3,9 @@ HYDRO := $(SAPPHIRE_ROOT)/hydro
 SAPPHIRE := $(SAPPHIRE_ROOT)/sapphire
 
 .PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration
-all: road link node
+.PHONY: dashboard
+all: road link node dashboard
+dashboard: build/dashboard
 node: build/silphroad
 road: build/store.asm
 link: build/link.asm build/peer.asm build/discover.asm
@@ -27,6 +29,11 @@ build/mesh.asm: src/node/mesh.hydro build/peer.asm build/cli.asm build/state.asm
 build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.asm
 build/node.asm: src/node/main.hydro build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm
 
+build/request.asm: src/dashboard/request.hydro
+build/api.asm: src/dashboard/api.hydro build/request.asm build/store.asm
+build/dashboard.asm: src/dashboard/main.hydro src/dashboard/assets.asm build/api.asm build/cli.asm
+build/dashboard: src/dashboard/main.asm build/dashboard.asm build/silphroad dashboard/index.html dashboard/app.js dashboard/style.css dashboard/install.sh $(wildcard dashboard/fonts/*)
+
 build/transport_tests.asm: tests/transport.hydro build/transport.asm
 build/peer_tests.asm: tests/peer.hydro build/peer.asm
 build/map_tests.asm: tests/map.hydro build/map.asm
@@ -34,12 +41,12 @@ build/state_tests.asm: tests/state.hydro build/state.asm
 build/tests.asm: tests/main.hydro build/map_tests.asm build/state_tests.asm build/link.asm build/transport_tests.asm build/peer_tests.asm
 
 build/%.asm: $(HYDRO) | build
-	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build -I src/node --reproducible -o $@
+	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard --reproducible -o $@
 
 build/silphroad: src/node/main.asm build/node.asm
 build/tests: tests/main.asm build/tests.asm
-build/silphroad build/tests: $(SAPPHIRE)
-	$(SAPPHIRE) build $(firstword $(filter %.asm,$^)) -t sysv_x64 -I $(SAPPHIRE_ROOT) -I build -I src/node -o $@.new
+build/silphroad build/tests build/dashboard: $(SAPPHIRE)
+	$(SAPPHIRE) build $(firstword $(filter %.asm,$^)) -t sysv_x64 -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard -o $@.new
 	chmod +x $@.new
 	mv $@.new $@
 
@@ -54,11 +61,11 @@ integration: node
 mesh-integration: node
 	sh tests/mesh.sh
 
-dashboard-test: node
+dashboard-test: dashboard
 	node --check dashboard/app.js
 	node tests/dashboard.mjs
 
-install-integration: node
+install-integration: dashboard
 	bash tests/install.sh
 
 windows-test:

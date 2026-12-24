@@ -12,9 +12,10 @@ Use [Sapphire's std/silphroad branch](https://github.com/sharkkhq/sapphire/tree/
 make road    # Road policy, maps and local storage
 make link    # DERP, transport and peer modules
 make node    # build/silphroad
+make dashboard # build/dashboard, including the client and web assets
 make test    # offline suite, no privileges needed
-make dashboard-test       # HTTP API with real Road state (Node.js 22+)
-make install-integration  # isolated installer, hub and TUN; requires systemd-analyze, systemd-ask-password, curl, script
+make dashboard-test       # HTTP API with real Road state (test tools: Node.js 22+, flock)
+make install-integration  # isolated installer, hub and TUN; requires Node.js, systemd-analyze, systemd-ask-password, curl, script
 make mesh-integration                       # hub, three nodes, NAT, relay, expiry and recovery
 make windows-test                           # Windows x64 Link tests; see tests/windows/README.md
 make integration                            # two static Silph Road nodes
@@ -27,7 +28,7 @@ Integration uses isolated user, mount and network namespaces, `/dev/net/tun`, `i
 
 ## Dashboard and one-command installation
 
-The dashboard manages **one existing Road**. Initialize it and start the UDP hub as below; skip manually creating invitations if using the dashboard. Run the dashboard as the Road owner (not root) in that same private directory. The dependency-free Node.js 22+ server calls the Hydro CLI, never parses `road.db`, and needs only the hub **public** key. Use a dedicated HTTPS hostname, not a URL subdirectory.
+The dashboard manages **one existing Road**. Initialize it and start the UDP hub as below; skip manually creating invitations if using the dashboard. Run the dashboard as the Road owner (not root) in that same private directory. Run `make dashboard` in the source checkout. The static Linux x86-64 executable uses the same Road storage, lock and policy as the CLI and needs only the hub **public** key. It runs without Node.js, a separate client binary or a web asset directory. The UDP hub remains a separate process. Use a dedicated HTTPS hostname, not a URL subdirectory.
 
 ```sh
 umask 077
@@ -35,7 +36,7 @@ umask 077
 openssl rand -hex 32 > admin.password
 repo=/absolute/path/to/silphroad
 hub_pub=$("$repo/build/silphroad" pubkey < hub.key)
-node "$repo/dashboard/server.mjs" https://road.example.com 192.0.2.1:51800 "$hub_pub" 8080 < admin.password
+"$repo/build/dashboard" https://road.example.com 192.0.2.1:51800 "$hub_pub" 8080 < admin.password
 ```
 
 Replace both example addresses. The server binds only `127.0.0.1`; put an HTTPS proxy in front, e.g. this Caddyfile with DNS pointing to your VPS and TCP 80/443 open:
@@ -46,7 +47,7 @@ road.example.com {
 }
 ```
 
-Do not expose the Road directory, enable CORS or log request/response bodies or Authorization headers. Restrict admin access at the proxy where possible. Only `GET /install.sh` and `GET /silphroad-linux-x86_64` are public. Restart the dashboard after rebuilding; downloads are pinned at startup. Login with HTTP Basic (`admin` and the generated password); use a private browser window and close it to clear cached credentials. A dashboard administrator controls the whole Road.
+Do not expose the Road directory, enable CORS or log request/response bodies or Authorization headers. Restrict admin access at the proxy where possible. Only `GET /install.sh` and `GET /silphroad-linux-x86_64` are public. Rebuild and restart the dashboard after changing web assets, the installer or client. The dashboard hashes the embedded downloads at startup. Login with HTTP Basic (`admin` and the generated password); use a private browser window and close it to clear cached credentials. A dashboard administrator controls the whole Road.
 
 1. Choose **Add device** → **Create invitation**. The dashboard picks a free address. Device numbers match the last part of the address (Device 1 is `10.10.0.1`, slot 0). Fresh Roads reserve invitations for slots 0 and 1. Replacing an unused invitation invalidates its old code. Give the recipient the command and separate secret privately. Verify the command's hub public key independently.
 2. Use Linux x86-64 with TUN and systemd (including `systemd-ask-password`). The bootstrap uses `sh`, curl and standard utilities including `sha256sum`; omit `sudo` if already root. Apply firewall policy first. The client checks for conflicting non-default IPv4 routes to `10.10.0.0/24` before enrollment and on each start. Linux allocates a free `tunN` interface and UDP port; neither needs to be reserved. Review the command before running it as root. It verifies both SHA-256 digests, generates the private key locally, prompts without echo and installs `silphroad-mesh.service`. The hashes protect against changed downloads, not a compromised dashboard.
@@ -56,7 +57,7 @@ Inspect `systemctl status silphroad-mesh` and `journalctl -u silphroad-mesh`. A 
 
 ### Management API
 
-Use the same Basic credentials over HTTPS. POST bodies are `application/json`, up to 4096 bytes. Supply only the listed fields. Slots are integers 0–253. Successful writes return `{}` unless noted. Errors return JSON `{error}` (400 invalid fields, 401 auth, 403 origin, 409 policy conflict, 413 size, 415 content type, 500 coordinator failure). Check state before retrying an uncertain mutation.
+Use the same Basic credentials over HTTPS. POST bodies are `application/json`, up to 4096 bytes. Supply only the listed fields. Slots are integers 0–253. Successful writes return `{}` unless noted. Errors return JSON `{error}` (400 invalid fields, 401 auth, 403 origin, 409 policy conflict, 413 size, 415 content type, 500 coordinator failure, 503 Road busy; retry after one second). Check state before retrying an uncertain mutation.
 
 | Method and path | Input and result |
 | --- | --- |
