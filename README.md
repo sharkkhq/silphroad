@@ -20,6 +20,7 @@ make up-integration       # isolated interactive onboarding, service restart, li
 make operator-integration # operator install and non-root onboarding (also needs --map-auto subuids/subgids, setpriv, systemd-socket-activate)
 make dns-ssh-integration  # live UDP DNS, PTR, /etc/hosts fallback, operator SSH boundary and real OpenSSH over the Road
 make install-integration  # isolated installer, hub and TUN; requires Node.js, systemd-analyze, systemd-ask-password, curl, script
+make update-integration   # live MSG_VERSION sync, update validation, rollback safety and operator update boundary
 make mesh-integration                       # hub, three nodes, NAT, relay, expiry and recovery
 make windows-test                           # Windows x64 Link tests; see tests/windows/README.md
 make integration                            # two static Silph Road nodes
@@ -83,6 +84,21 @@ Connected service clients automatically receive permitted device names and SSH p
 The systemd socket `/run/silphroad-control.sock` (0600) starts a short-lived root handler per command. Both ends verify the peer UID. Only `up`, `reup`, `down`, `status`, `logout`, `ssh-enable` (strictly for the operator's own UID), `ssh-disable`, and `ssh-key` (validated Ed25519 public key) are accepted; hub administration stays separate. To revoke operator access without stopping the tunnel, run `sudo systemctl disable --now silphroad-control.socket`. Reinstall to enable it again.
 
 Interactive setup uses Linux x86-64 or ARM64, root for installation, TUN, systemd, `/bin/sh`, standard utilities, `flock` and `getent` for hostnames. The shell integration is embedded in the executable; the tunnel needs no external helpers. State lives in `/var/lib/silphroad` (root only). One authenticated roster poll every five seconds replaces a request for each possible peer. Only individually validated maps authorize traffic. The assignment pins the version from the last `up`; later lease versions are tracked in memory. Use `journalctl -u silphroad-client` for service errors.
+
+## Versioning and updates
+
+The canonical semantic version lives in `VERSION` (with release history in `CHANGELOG.md`). Builds generate `build/version.asm` via `scripts/gen_version.sh` embedding the SemVer, short commit (with `-dirty` on modified trees), full wire version (up to 40 bytes, `[A-Za-z0-9.+-]`), and protocol version.
+
+- **Inspect versions:** run `silphroad version` (`--version`, `-V`, or `version --short`) and `dashboard --version` (`-V`, `version`).
+- **Fleet visibility:** connected clients exchange `MSG_VERSION` with the hub. Run `silphroad status` on a device (reports CLI version, running service version mismatches requiring `silphroad reup`, and hub version mismatches) or `silphroad devices` on the hub. The dashboard exposes `GET /version.json` (unauthenticated, with `version`, `semver`, `commit`, `protocol`, and `linux_x86_64` SHA-256), includes `hub_version` and per-device `version` in `GET /api/road`, and flags outdated devices in the **Network** and **Devices** tabs.
+- **Update clients:**
+  - `silphroad update --check [HTTPS_ORIGIN|--github]` — read-only version check against the configured server (or an explicit `https://` origin / `--github`) without executing or modifying binaries.
+  - `sudo silphroad update --set-url https://road.example.com` — pin an HTTPS update origin (stored root-only in `/var/lib/silphroad/update-url`, or written automatically to `/opt/silphroad/update-url` by `install.sh`). Clear with `sudo silphroad update --clear-url`.
+  - `silphroad update` — authorized operators can update from the pinned root-configured HTTPS origin (SHA-256 and version verified over TLS 1.2+, ELF/exec validation, atomic replacement, and automatic rollback if swap or service restart fails).
+  - `sudo silphroad update ./build/silphroad` — install a local binary directly (pass `--force` to bypass the `Already up to date` check and force a reinstall/restart).
+  - `sudo silphroad update --github` — fetch the latest release from GitHub Releases.
+  - `silphroad reup` — restart `silphroad-client.service` locally after replacing the binary.
+- **Cut a release:** add the release heading to `CHANGELOG.md`, run `sh scripts/release.sh prepare X.Y.Z` to update `VERSION`, then run `make all test release-artifacts` to produce `dist/` with binaries, `install.sh`, `version.json`, and `SHA256SUMS`.
 
 ## Dashboard and one-command installation
 

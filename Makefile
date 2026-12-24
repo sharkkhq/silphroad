@@ -11,7 +11,7 @@ $(error Unsupported architecture: $(ARCH))
 endif
 
 .PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration _force_version
-.PHONY: dashboard preview up-integration operator-integration dns-ssh-integration release-artifacts
+.PHONY: dashboard preview up-integration operator-integration dns-ssh-integration update-integration release-artifacts
 all: road link node
 ifeq ($(ARCH),x86_64)
 all: dashboard
@@ -111,6 +111,9 @@ dns-ssh-integration: node
 
 install-integration: dashboard
 	bash tests/install.sh
+
+update-integration: dashboard
+	bash tests/update.sh
 
 windows-test:
 	SAPPHIRE_ROOT="$(SAPPHIRE_ROOT)" sh tests/windows/check.sh
