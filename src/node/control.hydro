@@ -42,6 +42,7 @@ end
 
 export function allowed(action: *const u8, target: *const u8): bool
 	if strings.eq(action, "up") then return true end
+	if strings.eq(action, "ping") then return target ~= nil and strings.len(target) <= 69 end
 	if strings.eq(action, "register") then return target ~= nil and strings.len(target) <= 32 end
 	if strings.eq(action, "ssh-key") then return valid_ssh_key(target) end
 	if strings.eq(action, "ssh-enable") or strings.eq(action, "ssh-disable") then return target == nil end
@@ -83,7 +84,13 @@ function run(action: *const u8, target: *const u8, remote: bool, operator: *cons
 	args[6] = target
 	args[7] = nil
 	args[8] = nil
-	if strings.eq(action, "firewall") then
+	if strings.eq(action, "doctor") then
+		args[2] = lifecycle.doctor()
+		args[3] = &path[0]
+		args[4] = target
+		if target == nil then args[4] = "" end
+		args[5] = nil
+	elseif strings.eq(action, "firewall") then
 		args[2] = lifecycle.firewall()
 		args[4] = target
 		args[5] = nil
@@ -300,6 +307,7 @@ export function dispatch_update(argc: u64, argv: **const u8, envp: **const u8): 
 end
 
 export function dispatch(action: *const u8, target: *const u8, envp: **const u8): i64
+	if strings.eq(action, "doctor") then return run(action, target, false, "", envp) end
 	if strings.eq(action, "services") then return run("firewall", "services", false, "", envp) end
 	if proc.geteuid() ~= 0 then
 		if not allowed(action, target) then return cli.fail("administrator privileges required\n") end

@@ -34,7 +34,7 @@ endif
 
 .PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration _force_version
 .PHONY: dashboard preview firewall-integration up-integration operator-integration dns-ssh-integration update-integration release-artifacts
-.PHONY: check release-artifacts-all ci-test standalone-integration
+.PHONY: check release-artifacts-all ci-test standalone-integration diagnostics-integration
 all: road link node
 ifeq ($(ARCH),x86_64)
 all: dashboard
@@ -77,7 +77,8 @@ build/admin.asm: src/node/admin.hydro build/store.asm build/cli.asm build/direct
 build/join.asm: src/node/join.hydro build/peer.asm build/cli.asm build/state.asm
 build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm build/directory.asm build/version.asm
 build/services.asm: src/node/services.hydro build/directory.asm build/state.asm
-build/mesh.asm: src/node/mesh.hydro build/manifest.asm build/services.asm build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm build/version.asm
+build/ping.asm: src/node/ping.hydro build/cli.asm src/node/lifecycle.asm
+build/mesh.asm: src/node/mesh.hydro build/ping.asm build/manifest.asm build/services.asm build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm build/version.asm
 build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.asm
 build/control.asm: src/node/control.hydro src/node/lifecycle.asm build/cli.asm
 build/ssh.asm: src/node/ssh.hydro build/control.asm build/directory.asm build/cli.asm
@@ -102,7 +103,7 @@ build/%.asm: $(HYDRO) | build
 	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard --reproducible -o $@.tmp
 	mv $@.tmp $@
 
-build/silphroad: src/node/main.asm build/node.asm build/version.asm src/node/client.sh src/node/install.sh src/node/firewall.sh
+build/silphroad: src/node/main.asm build/node.asm build/version.asm src/node/client.sh src/node/install.sh src/node/firewall.sh src/node/doctor.sh
 build/tests: tests/main.asm build/tests.asm
 build/.target-$(TARGET): | build
 	rm -f build/.target-sysv_x64 build/.target-aapcs64
@@ -118,6 +119,8 @@ test: build/tests node
 	sh tests/road.sh
 	sh tests/discover.sh
 	bash tests/overview.sh
+	bash tests/doctor.sh
+	bash tests/json.sh
 
 integration: node
 	sh tests/tunnel.sh
@@ -134,6 +137,9 @@ dashboard-test: dashboard
 
 up-integration: dashboard
 	bash tests/up.sh
+
+diagnostics-integration: dashboard
+	DIAGNOSTICS=1 OPERATOR=1 bash tests/up.sh
 
 firewall-integration: dashboard
 	FIREWALL=1 bash tests/up.sh

@@ -484,6 +484,10 @@ if [ "$control" = control ]; then
     exec 2>&1
     set_upd_traps
 fi
+if [ "$action" = ping ]; then
+    "$self" ping "$target"
+    exit 0
+fi
 if [ "$action" = update-check ]; then
     if [ "$control" != control ]; then set_upd_traps; fi
     [ "$control" != control ] || [ -z "$target" ] || die 'administrator privileges required'

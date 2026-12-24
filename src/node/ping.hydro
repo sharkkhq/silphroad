@@ -1,0 +1,627 @@
+// src/node/ping.hydro — Authenticated encrypted Road ping CLI and local AF_UNIX IPC.
+//
+// `silphroad ping PEER` talks to the running client daemon over a local-only
+// AF_UNIX sequenced-packet socket (`/run/silphroad-client/ping.sock`). The daemon reuses
+// the existing authenticated peer transport session to send a 16-byte encrypted
+// echo request and returns the true monotonic round-trip time and observed path
+// (direct or relay).
+
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/fmt.asm" as fmt
+import "std/os/fs.asm" as osfs
+import "std/os/net.asm" as net
+import "std/os/poll.asm" as poll
+import "std/os/time.asm" as clock
+import "lifecycle.asm" as lifecycle
+import "cli.asm" as cli
+import "state.asm" as state
+
+export const MSG_REQ: u8 = 6
+export const MSG_RSP: u8 = 7
+export const WIRE_SIZE: usize = 16
+
+export const MAX_CLIENTS: usize = 4
+export const POLL_LISTEN: u64 = 4
+export const POLL_CLIENT_BASE: u64 = 100
+
+export const PATH_RELAY: u8 = 0
+export const PATH_DIRECT: u8 = 1
+
+export const STATUS_OK: u8 = 0
+export const STATUS_TIMEOUT: u8 = 1
+export const STATUS_NO_ROUTE: u8 = 2
+export const STATUS_NO_SESSION: u8 = 3
+export const STATUS_BUSY: u8 = 4
+export const STATUS_FAILED: u8 = 5
+
+const IPC_MAGIC: u8 = 0x50
+const IPC_VERSION: u8 = 1
+const IPC_REQ_SIZE: usize = 4
+const IPC_RSP_SIZE: usize = 16
+
+const READ_TIMEOUT_MS: u64 = 500
+const PROBE_TIMEOUT_MS: u64 = 1000
+const CLIENT_TIMEOUT_MS: i32 = 2000
+const PING_COUNT: usize = 4
+const PING_INTERVAL_NS: u64 = 200000000
+
+const AF_UNIX: i64 = 1
+const SOCK_SEQPACKET: i64 = 5
+const SOCK_NONBLOCK: i64 = 0x800
+const SOCK_CLOEXEC: i64 = 0x80000
+const AT_FDCWD: i64 = -100
+const EAGAIN: i64 = -11
+const EINTR: i64 = -4
+
+export struct Client
+	fd: i64
+	state: u8
+	slot: u8
+	sent_direct: bool
+	nonce: [14]u8
+	sent_ns: u64
+	deadline_ms: u64
+end
+
+export struct Server
+	active: bool
+	listen_fd: i64
+	clients: [MAX_CLIENTS]Client
+end
+
+region text
+
+// ---- Portable Linux AF_UNIX Syscall Wrappers (sysv_x64 & aapcs64) ----
+
+function _sys_socket(domain: i64, stype: i64, proto: i64): i64
+	local out: i64 = 0
+	asm portable (in(p0 = domain @ abi.arg0, p1 = stype @ abi.arg1, p2 = proto @ abi.arg2), out(rv = out @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			sys_trap 41
+		elseif_arch aarch64
+			sys_trap 198
+		else
+			assert 0
+		end
+	]=]
+	return out
+end
+
+function _sys_bind(fd: i64, addr: *const u8, addrlen: i64): i64
+	local out: i64 = 0
+	asm portable (in(p0 = fd @ abi.arg0, p1 = addr @ abi.arg1, p2 = addrlen @ abi.arg2), out(rv = out @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			sys_trap 49
+		elseif_arch aarch64
+			sys_trap 200
+		else
+			assert 0
+		end
+	]=]
+	return out
+end
+
+function _sys_listen(fd: i64, backlog: i64): i64
+	local out: i64 = 0
+	asm portable (in(p0 = fd @ abi.arg0, p1 = backlog @ abi.arg1), out(rv = out @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			sys_trap 50
+		elseif_arch aarch64
+			sys_trap 201
+		else
+			assert 0
+		end
+	]=]
+	return out
+end
+
+function _sys_accept4(fd: i64, addr: *u8, addrlen: *u32, flags: i64): i64
+	local out: i64 = 0
+	asm portable (in(p0 = fd @ abi.arg0, p1 = addr @ abi.arg1, p2 = addrlen @ abi.arg2, p3 = flags @ abi.arg3), out(rv = out @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			mov r10, @p3
+			sys_trap 288
+		elseif_arch aarch64
+			sys_trap 242
+		else
+			assert 0
+		end
+	]=]
+	return out
+end
+
+function _sys_connect(fd: i64, addr: *const u8, addrlen: i64): i64
+	local out: i64 = 0
+	asm portable (in(p0 = fd @ abi.arg0, p1 = addr @ abi.arg1, p2 = addrlen @ abi.arg2), out(rv = out @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			sys_trap 42
+		elseif_arch aarch64
+			sys_trap 203
+		else
+			assert 0
+		end
+	]=]
+	return out
+end
+
+function _sys_fchmodat(dirfd: i64, path: *const u8, mode: i64, flags: i64): i64
+	local out: i64 = 0
+	asm portable (in(p0 = dirfd @ abi.arg0, p1 = path @ abi.arg1, p2 = mode @ abi.arg2, p3 = flags @ abi.arg3), out(rv = out @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			mov r10, @p3
+			sys_trap 268
+		elseif_arch aarch64
+			sys_trap 53
+		else
+			assert 0
+		end
+	]=]
+	return out
+end
+
+function _fill_sun(sun: *u8, path: *const u8): i64
+	local plen = strings.len(path)
+	if plen == 0 or plen >= 108 then return -1 end
+	mem.zero(sun, 110)
+	sun[0] = 1
+	sun[1] = 0
+	mem.copy(&sun[2], path, plen)
+	sun[2 + plen] = 0
+	return (2 + plen + 1) as i64
+end
+
+function _wr64(dst: *u8, v: u64)
+	dst[0] = (v & 0xFF) as u8
+	dst[1] = ((v >> 8) & 0xFF) as u8
+	dst[2] = ((v >> 16) & 0xFF) as u8
+	dst[3] = ((v >> 24) & 0xFF) as u8
+	dst[4] = ((v >> 32) & 0xFF) as u8
+	dst[5] = ((v >> 40) & 0xFF) as u8
+	dst[6] = ((v >> 48) & 0xFF) as u8
+	dst[7] = ((v >> 56) & 0xFF) as u8
+end
+
+function _rd64(src: *const u8): u64
+	local v: u64 = src[0] as u64
+	v |= (src[1] as u64) << 8
+	v |= (src[2] as u64) << 16
+	v |= (src[3] as u64) << 24
+	v |= (src[4] as u64) << 32
+	v |= (src[5] as u64) << 40
+	v |= (src[6] as u64) << 48
+	v |= (src[7] as u64) << 56
+	return v
+end
+
+function _encode_rsp(dst: *u8, status: u8, path: u8, rtt_ns: u64)
+	mem.zero(dst, IPC_RSP_SIZE)
+	dst[0] = IPC_MAGIC
+	dst[1] = status
+	dst[2] = path
+	_wr64(&dst[8], rtt_ns)
+end
+
+// ---- Daemon-side Local IPC Server ----
+
+function _close_client(s: *Server, loop: *poll.Poller, idx: usize)
+	if idx >= MAX_CLIENTS then return end
+	local c = &s.clients[idx]
+	if c.fd >= 0 then
+		if loop ~= nil then poll.remove(loop, c.fd) end
+		osfs.close(c.fd)
+	end
+	mem.zero(c as *u8, sizeof(Client))
+	c.fd = -1
+end
+
+export function server_open(s: *Server, loop: *poll.Poller): bool
+	mem.zero(s as *u8, sizeof(Server))
+	s.listen_fd = -1
+	local i: usize = 0
+	while i < MAX_CLIENTS do
+		s.clients[i].fd = -1
+		i += 1
+	end
+	osfs.unlink("ping.sock")
+	local fd = _sys_socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
+	if fd < 0 then return false end
+	local sun: [110]u8
+	local alen = _fill_sun(&sun[0], "ping.sock")
+	if alen < 0 or _sys_bind(fd, &sun[0], alen) ~= 0 then
+		osfs.close(fd)
+		return false
+	end
+	if _sys_fchmodat(AT_FDCWD, "ping.sock", 0x180, 0) ~= 0 or _sys_listen(fd, 8) ~= 0 then
+		osfs.close(fd)
+		osfs.unlink("ping.sock")
+		return false
+	end
+	if poll.add(loop, fd, poll.POLL_READ, POLL_LISTEN) < 0 then
+		osfs.close(fd)
+		osfs.unlink("ping.sock")
+		return false
+	end
+	s.listen_fd = fd
+	s.active = true
+	return true
+end
+
+export function server_close(s: *Server, loop: *poll.Poller)
+	if not s.active then return end
+	local i: usize = 0
+	while i < MAX_CLIENTS do
+		_close_client(s, loop, i)
+		i += 1
+	end
+	if s.listen_fd >= 0 then
+		if loop ~= nil then poll.remove(loop, s.listen_fd) end
+		osfs.close(s.listen_fd)
+	end
+	osfs.unlink("ping.sock")
+	s.listen_fd = -1
+	s.active = false
+end
+
+// One packet per direction. A disconnected reader must never stall forwarding.
+function _send_packet(fd: i64, data: *const u8, size: usize): bool
+	local n = net.send_some(fd, data, size)
+	while n == (EINTR as isize) do n = net.send_some(fd, data, size) end
+	return n == (size as isize)
+end
+
+export function server_accept(s: *Server, loop: *poll.Poller, now_ms: u64)
+	if not s.active then return end
+	local accepted: usize = 0
+	while accepted < 8 do
+		local cfd = _sys_accept4(s.listen_fd, nil, nil, SOCK_NONBLOCK | SOCK_CLOEXEC)
+		if cfd < 0 then break end
+		accepted += 1
+		if not _peer_trusted(cfd) then
+			osfs.close(cfd)
+			continue
+		end
+		local free_idx: usize = MAX_CLIENTS
+		local i: usize = 0
+		while i < MAX_CLIENTS do
+			if s.clients[i].state == 0 then
+				free_idx = i
+				break
+			end
+			i += 1
+		end
+		if free_idx >= MAX_CLIENTS then
+			local busy: [IPC_RSP_SIZE]u8
+			_encode_rsp(&busy[0], STATUS_BUSY, PATH_RELAY, 0)
+			_send_packet(cfd, &busy[0], IPC_RSP_SIZE)
+			osfs.close(cfd)
+			continue
+		end
+		if poll.add(loop, cfd, poll.POLL_READ, POLL_CLIENT_BASE + (free_idx as u64)) < 0 then
+			osfs.close(cfd)
+			continue
+		end
+		local c = &s.clients[free_idx]
+		mem.zero(c as *u8, sizeof(Client))
+		c.fd = cfd
+		c.state = 1
+		c.deadline_ms = now_ms + READ_TIMEOUT_MS
+	end
+end
+
+export function server_read(s: *Server, loop: *poll.Poller, idx: usize, slot_out: *usize): bool
+	if not s.active or idx >= MAX_CLIENTS then return false end
+	local c = &s.clients[idx]
+	if c.state == 0 or c.fd < 0 then return false end
+	local req: [IPC_REQ_SIZE + 1]u8
+	local got = net.recv_some(c.fd, &req[0], IPC_REQ_SIZE + 1)
+	if got == (EAGAIN as isize) or got == (EINTR as isize) then return false end
+	if c.state ~= 1 or got ~= (IPC_REQ_SIZE as isize) or req[0] ~= IPC_MAGIC or req[1] ~= IPC_VERSION or (req[2] as usize) >= state.SLOTS or req[3] ~= 0 then
+		_close_client(s, loop, idx)
+		return false
+	end
+	c.slot = req[2]
+	slot_out.* = c.slot as usize
+	return true
+end
+
+export function server_armed(s: *Server, idx: usize, nonce: *const u8, sent_direct: bool, sent_ns: u64, now_ms: u64)
+	if not s.active or idx >= MAX_CLIENTS then return end
+	local c = &s.clients[idx]
+	c.state = 2
+	c.sent_direct = sent_direct
+	mem.copy(&c.nonce[0], nonce, 14)
+	c.sent_ns = sent_ns
+	c.deadline_ms = now_ms + PROBE_TIMEOUT_MS
+end
+
+export function server_reply(s: *Server, loop: *poll.Poller, idx: usize, status: u8, path: u8, rtt_ns: u64)
+	if not s.active or idx >= MAX_CLIENTS then return end
+	local c = &s.clients[idx]
+	if c.fd >= 0 then
+		local rsp: [IPC_RSP_SIZE]u8
+		_encode_rsp(&rsp[0], status, path, rtt_ns)
+		_send_packet(c.fd, &rsp[0], IPC_RSP_SIZE)
+	end
+	_close_client(s, loop, idx)
+end
+
+export function server_match(s: *Server, loop: *poll.Poller, slot: usize, nonce: *const u8, direct_ok: bool, now_ns: u64)
+	if not s.active then return end
+	local i: usize = 0
+	while i < MAX_CLIENTS do
+		local c = &s.clients[i]
+		if c.state == 2 and (c.slot as usize) == slot and mem.eq(&c.nonce[0], nonce, 14) then
+			local rtt_ns: u64 = 0
+			if now_ns > c.sent_ns then rtt_ns = now_ns - c.sent_ns end
+			local path = PATH_RELAY
+			if c.sent_direct and direct_ok then path = PATH_DIRECT end
+			server_reply(s, loop, i, STATUS_OK, path, rtt_ns)
+			return
+		end
+		i += 1
+	end
+end
+
+export function server_tick(s: *Server, loop: *poll.Poller, now_ms: u64)
+	if not s.active then return end
+	local i: usize = 0
+	while i < MAX_CLIENTS do
+		local c = &s.clients[i]
+		if c.state == 1 and now_ms >= c.deadline_ms then
+			_close_client(s, loop, i)
+		elseif c.state == 2 and now_ms >= c.deadline_ms then
+			server_reply(s, loop, i, STATUS_TIMEOUT, PATH_RELAY, 0)
+		end
+		i += 1
+	end
+end
+
+// ---- CLI Target Resolution & Output Formatting ----
+
+function _parse_road_ip(buf: *const u8, len: usize, slot_out: *usize): bool
+	if len < 9 or len > 11 then return false end
+	if not mem.eq(buf, "10.10.0.", 8) then return false end
+	if len > 9 and buf[8] == 48 then return false end
+	local value: usize = 0
+	local i: usize = 8
+	while i < len do
+		local c = buf[i]
+		if c < 48 or c > 57 then return false end
+		value = value * 10 + ((c - 48) as usize)
+		i += 1
+	end
+	if value < 1 or value > state.SLOTS then return false end
+	slot_out.* = value - 1
+	return true
+end
+
+function _resolve_target(spec: *const u8, out: *cli.Peer): i64
+	if spec == nil then return cli.fail("usage: silphroad ping PEER\n") end
+	local n = strings.len(spec)
+	if n == 0 or n > 69 or spec[0] == 45 then
+		return cli.fail("silphroad: invalid peer name or address\n")
+	end
+	local i: usize = 0
+	while i < n do
+		if not cli.valid_host_char(spec[i]) then
+			return cli.fail("silphroad: invalid peer name or address\n")
+		end
+		i += 1
+	end
+	local hlen = n
+	while hlen > 0 and spec[hlen - 1] == 46 do
+		hlen -= 1
+	end
+	if hlen == 0 then
+		return cli.fail("silphroad: invalid peer name or address\n")
+	end
+	local explicit_road = cli.ends_ci(spec, hlen, ".road", 5)
+	local label_len = hlen
+	if explicit_road then label_len = hlen - 5 end
+	if label_len == 0 then
+		return cli.fail("silphroad: unknown Road peer; check silphroad status\n")
+	end
+
+	mem.zero(out as *u8, sizeof(cli.Peer))
+	local peers: [24576]u8
+	local peers_n = osfs.read_file_buf("/run/silphroad-client/peers", &peers[0], 24576)
+	if peers_n > 0 and cli.find_peer(&peers[0], peers_n as usize, spec, label_len, out) then
+		if _parse_road_ip(&out.ip[0], out.ip_len, &out.slot) then return 0 end
+	elseif not explicit_road and _parse_road_ip(spec, hlen, &out.slot) then
+		mem.copy(&out.ip[0], spec, hlen)
+		out.ip_len = hlen
+		return 0
+	end
+	return cli.fail("silphroad: unknown Road peer; check silphroad status\n")
+end
+
+function _peer_trusted(fd: i64): bool
+	local cred: [3]u32
+	local size: u32 = 12
+	if lifecycle.credentials(fd, &cred[0], &size) ~= 0 or size ~= 12 then
+		return false
+	end
+	return cred[1] == 0
+end
+
+// Returns 0 on valid IPC reply, -1 if client daemon is not running, -2 on untrusted/protocol error.
+function _probe_once(slot: usize, status_out: *u8, path_out: *u8, rtt_out: *u64): i64
+	local fd = _sys_socket(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)
+	if fd < 0 then return -2 end
+	defer osfs.close(fd)
+
+	local sun: [110]u8
+	local alen = _fill_sun(&sun[0], "/run/silphroad-client/ping.sock")
+	if alen < 0 then return -2 end
+	local rc = _sys_connect(fd, &sun[0], alen)
+	if rc ~= 0 then
+		if rc == -2 or rc == -111 then return -1 end
+		return -2
+	end
+	if not _peer_trusted(fd) then return -2 end
+
+	local req: [IPC_REQ_SIZE]u8
+	req[0] = IPC_MAGIC
+	req[1] = IPC_VERSION
+	req[2] = slot as u8
+	req[3] = 0
+	if not _send_packet(fd, &req[0], IPC_REQ_SIZE) then
+		return -2
+	end
+
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then return -2 end
+	defer poll.close(&loop)
+	if poll.add(&loop, fd, poll.POLL_READ, 1) < 0 then return -2 end
+
+	local rsp: [IPC_RSP_SIZE]u8
+	local deadline = (clock.clock_monotonic_ns() / 1000000) + (CLIENT_TIMEOUT_MS as u64)
+	local ev: poll.PollEvent
+	while true do
+		local now = clock.clock_monotonic_ns() / 1000000
+		if now >= deadline then return -2 end
+		local ready = poll.wait(&loop, &ev, 1, (deadline - now) as i32)
+		if ready == EINTR then continue end
+		if ready <= 0 then return -2 end
+		local got = net.recv_some(fd, &rsp[0], IPC_RSP_SIZE)
+		if got == (EINTR as isize) or got == (EAGAIN as isize) then continue end
+		if got ~= (IPC_RSP_SIZE as isize) then return -2 end
+		break
+	end
+	if rsp[0] ~= IPC_MAGIC or rsp[1] > STATUS_FAILED or rsp[2] > PATH_DIRECT then return -2 end
+	status_out.* = rsp[1]
+	path_out.* = rsp[2]
+	rtt_out.* = _rd64(&rsp[8])
+	return 0
+end
+
+function _print_u64(v: u64)
+	local buf: [20]u8
+	local n, ok = fmt.u64_dec(&buf[0], 20, v)
+	if ok and n > 0 then osfs.write(1, &buf[0], n) end
+end
+
+function _print_ms(ns: u64)
+	local hundredths = (ns + 5000) / 10000
+	local whole = hundredths / 100
+	local frac = hundredths % 100
+	_print_u64(whole)
+	local tail: [3]u8
+	tail[0] = 46
+	tail[1] = (48 + (frac / 10)) as u8
+	tail[2] = (48 + (frac % 10)) as u8
+	osfs.write(1, &tail[0], 3)
+end
+
+function _path_name(path: u8): *const u8
+	if path == PATH_DIRECT then return "direct" end
+	return "relay"
+end
+
+export function run(peer: *const u8): i64
+	local target: cli.Peer
+	if _resolve_target(peer, &target) ~= 0 then return 1 end
+
+	local sent: usize = 0
+	local received: usize = 0
+	local min_ns: u64 = 0
+	local max_ns: u64 = 0
+	local sum_ns: u64 = 0
+	local have_prev_path = false
+	local prev_path: u8 = PATH_RELAY
+
+	local seq: usize = 1
+	while seq <= PING_COUNT do
+		local status: u8 = STATUS_TIMEOUT
+		local path: u8 = PATH_RELAY
+		local rtt_ns: u64 = 0
+		local rc = _probe_once(target.slot, &status, &path, &rtt_ns)
+		if rc == -1 then
+			return cli.fail("silphroad: local ping service unavailable; check silphroad status and update the running client\n")
+		end
+		if rc < 0 then
+			return cli.fail("silphroad: cannot reach local ping service\n")
+		end
+		if status == STATUS_FAILED then return cli.fail("silphroad: local client could not send probe\n") end
+		if status == STATUS_NO_ROUTE or status == STATUS_NO_SESSION or status == STATUS_BUSY then
+			if status == STATUS_NO_ROUTE then cli.fail("silphroad: peer is not active on this Road\n")
+			elseif status == STATUS_NO_SESSION then cli.fail("silphroad: no active session; check silphroad doctor\n")
+			else cli.fail("silphroad: local ping service busy; retry shortly\n") end
+			if sent == 0 then return 1 end
+			break
+		end
+		if sent == 0 then
+			cli.print("PING ")
+			if target.name_len > 0 then
+				osfs.write(1, &target.name[0], target.name_len)
+				cli.print(".road (")
+				osfs.write(1, &target.ip[0], target.ip_len)
+				cli.print(")\n")
+			else
+				osfs.write(1, &target.ip[0], target.ip_len)
+				cli.print("\n")
+			end
+		end
+		sent += 1
+		if status == STATUS_OK then
+			received += 1
+			if received == 1 or rtt_ns < min_ns then min_ns = rtt_ns end
+			if received == 1 or rtt_ns > max_ns then max_ns = rtt_ns end
+			sum_ns += rtt_ns
+			cli.print("pong from ")
+			osfs.write(1, &target.ip[0], target.ip_len)
+			cli.print(": seq=")
+			_print_u64(seq as u64)
+			cli.print(" via ")
+			cli.print(_path_name(path))
+			cli.print(" time=")
+			_print_ms(rtt_ns)
+			cli.print(" ms")
+			if have_prev_path and path ~= prev_path then
+				cli.print(" (path changed: ")
+				cli.print(_path_name(prev_path))
+				cli.print(" -> ")
+				cli.print(_path_name(path))
+				cli.print(")")
+			end
+			cli.print("\n")
+			have_prev_path = true
+			prev_path = path
+		else
+			cli.print("request timeout for ")
+			osfs.write(1, &target.ip[0], target.ip_len)
+			cli.print(": seq=")
+			_print_u64(seq as u64)
+			cli.print("\n")
+		end
+		if seq < PING_COUNT then
+			clock.sleep_ns(PING_INTERVAL_NS)
+		end
+		seq += 1
+	end
+
+	local loss = ((sent - received) * 100) / sent
+	_print_u64(sent as u64)
+	cli.print(" sent, ")
+	_print_u64(received as u64)
+	cli.print(" received, ")
+	_print_u64(loss as u64)
+	cli.print("% loss")
+	if received > 0 then
+		cli.print(", min/avg/max = ")
+		_print_ms(min_ns)
+		cli.print("/")
+		_print_ms(sum_ns / (received as u64))
+		cli.print("/")
+		_print_ms(max_ns)
+		cli.print(" ms\n")
+		return 0
+	end
+	cli.print("\n")
+	return 1
+end
+
+end

@@ -7,6 +7,15 @@ elseif_arch aarch64
 	_SYS_GETSOCKOPT = 209
 end
 
+// hydro: function doctor(): *const u8
+contract doctor
+	inputs none
+	outputs abi.ret0
+	clobbers abi.volatile_gp, flags
+	stack_max 0
+	stack_net 0
+end
+
 // hydro: function firewall(): *const u8
 contract firewall
 	inputs none
@@ -96,6 +105,16 @@ credentials:
 		sys_trap _SYS_GETSOCKOPT
 		ret
 	end
+doctor:
+	do
+		let ptr @ abi.ret0
+		addr @ptr, doctor_source
+		ret
+	end
+doctor_source:
+	incbin "src/node/doctor.sh"
+	byte 0
+align 4
 firewall:
 	do
 		let ptr @ abi.ret0

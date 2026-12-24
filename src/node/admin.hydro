@@ -3,17 +3,27 @@ module_version 0, 1, 0
 import "std/mem.asm" as mem
 import "std/str.asm" as strings
 import "std/fmt.asm" as fmt
+import "std/json.asm" as json
 import "std/enc/codec.asm" as codec
 import "std/net/udp.asm" as udp
 import "std/os/fs.asm" as osfs
 import "std/os/linux_proc.asm" as proc
 import "std/os/time.asm" as clock
+import "std/abi/linux.asm" as sys
 import "cli.asm" as cli
 import "state.asm" as state
 import "store.asm" as store
 import "map.asm" as maps
 import "directory.asm" as directory
 import "version.asm" as ver
+
+const EINTR: isize = -4
+
+struct JsonSink
+	buf: [4096]u8
+	used: usize
+	err: bool
+end
 
 region text
 
@@ -95,9 +105,21 @@ function status(s: *state.State): i64
 	return 0
 end
 
-function _presence(p: *cli.Presence): bool
+function _read_presence(path: *const u8, p: *cli.Presence): bool
+	if not _read_exact(path, p as *u8, sizeof(cli.Presence)) then return false end
 	local now = clock.clock_realtime_ns() / 1000000000
-	return osfs.read_file_buf(".presence", p as *u8, sizeof(cli.Presence)) == (sizeof(cli.Presence) as isize) and now < p.until_sec and p.until_sec <= now + 12
+	local flag = &p.connected as *u8
+	if now >= p.until_sec or p.until_sec > now + 12 or flag[0] > 1 then return false end
+	local i: usize = 0
+	while i < state.SLOTS do
+		if p.peers[i] > 2 then return false end
+		i += 1
+	end
+	return true
+end
+
+function _presence(p: *cli.Presence): bool
+	return _read_presence(".presence", p)
 end
 
 function _print_dns_status()
@@ -309,6 +331,593 @@ function _select_road(): i64
 	mem.copy(&target[14 + digits], "/cwd", 5)
 	if osfs.chdir(&target[0]) ~= 0 then return cli.fail("cannot enter running hub directory; use silphroad --dir PATH\n") end
 	return 0
+end
+
+function _sink_init(s: *JsonSink)
+	s.used = 0
+	s.err = false
+end
+
+function _sink_flush(s: *JsonSink): bool
+	if s.err then return false end
+	local off: usize = 0
+	while off < s.used do
+		local n = osfs.write(1, &s.buf[off], s.used - off)
+		if n == EINTR then continue end
+		if n <= 0 then
+			s.err = true
+			return false
+		end
+		off += n as usize
+	end
+	s.used = 0
+	return true
+end
+
+function _sink_bytes(s: *JsonSink, src: *const u8, len: usize)
+	if s.err or len == 0 then return end
+	if s.used + len > 4096 then
+		if not _sink_flush(s) then return end
+		if len > 4096 then
+			local off: usize = 0
+			while off < len do
+				local n = osfs.write(1, &src[off], len - off)
+				if n == EINTR then continue end
+				if n <= 0 then
+					s.err = true
+					return
+				end
+				off += n as usize
+			end
+			return
+		end
+	end
+	mem.copy(&s.buf[s.used], src, len)
+	s.used += len
+end
+
+function _sink_byte(s: *JsonSink, b: u8)
+	if s.err then return end
+	if s.used >= 4096 then
+		if not _sink_flush(s) then return end
+	end
+	s.buf[s.used] = b
+	s.used += 1
+end
+
+function _sink_lit(s: *JsonSink, text: *const u8)
+	_sink_bytes(s, text, strings.len(text))
+end
+
+function _sink_bool(s: *JsonSink, value: bool)
+	if value then _sink_lit(s, "true") else _sink_lit(s, "false") end
+end
+
+function _sink_null(s: *JsonSink)
+	_sink_lit(s, "null")
+end
+
+function _sink_u64(s: *JsonSink, value: u64)
+	local tmp: [20]u8
+	local n, ok = fmt.u64_dec(&tmp[0], 20, value)
+	if not ok then
+		s.err = true
+		return
+	end
+	_sink_bytes(s, &tmp[0], n)
+end
+
+function _sink_u64_string(s: *JsonSink, value: u64)
+	local tmp: [20]u8
+	local n, ok = fmt.u64_dec(&tmp[0], 20, value)
+	if not ok then
+		s.err = true
+		return
+	end
+	_sink_string(s, &tmp[0], n)
+end
+
+// Escape through the standard JSON writer; callers bound the input length.
+function _sink_string(s: *JsonSink, src: *const u8, len: usize)
+	if s.err then return end
+	if len > 80 then
+		s.err = true
+		return
+	end
+	local scratch: [512]u8
+	local w: json.JsonWriter
+	json.writer_init(&w, &scratch[0], 512)
+	if not json.writer_string(&w, src, len) or w.err ~= 0 then
+		s.err = true
+		return
+	end
+	_sink_bytes(s, &scratch[0], w.len as usize)
+end
+
+function _sink_finish(s: *JsonSink): i64
+	if s.err or not _sink_flush(s) then return cli.fail("cannot write JSON output\n") end
+	return 0
+end
+
+function _emit_address(s: *JsonSink, slot: usize)
+	_sink_lit(s, "\"10.10.0.")
+	_sink_u64(s, (slot + 1) as u64)
+	_sink_byte(s, 34)
+end
+
+function _read_exact(path: *const u8, dst: *u8, size: usize): bool
+	local flags: i32 = (sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC) as i32
+	local fd = osfs.openat(sys.AT_FDCWD as i32, path, flags, 0) as i64
+	if fd == -2 then return false end
+	if fd < 0 then
+		cli.fail("cannot open connection report\n")
+		return false
+	end
+	defer osfs.close(fd)
+	if osfs.handle_size(fd) ~= (size as i64) then
+		cli.fail("invalid connection report size\n")
+		return false
+	end
+	local off: usize = 0
+	while off < size do
+		local n = osfs.read(fd, &dst[off], size - off)
+		if n == EINTR then continue end
+		if n <= 0 then
+			cli.fail("cannot read connection report\n")
+			return false
+		end
+		off += n as usize
+	end
+	return true
+end
+
+function _read_text(path: *const u8, dst: *u8, cap: usize, out_len: *usize): bool
+	local flags: i32 = (sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC) as i32
+	local fd = osfs.openat(sys.AT_FDCWD as i32, path, flags, 0) as i64
+	if fd < 0 then return false end
+	defer osfs.close(fd)
+	local used: usize = 0
+	while used < cap do
+		local n = osfs.read(fd, &dst[used], cap - used)
+		if n == EINTR then continue end
+		if n < 0 then return false end
+		if n == 0 then break end
+		used += n as usize
+	end
+	if used == cap then
+		local probe: [1]u8
+		while true do
+			local extra = osfs.read(fd, &probe[0], 1)
+			if extra == EINTR then continue end
+			if extra ~= 0 then return false end
+			break
+		end
+	end
+	out_len.* = used
+	return true
+end
+
+// Strict canonical unsigned decimal, bounded to [min, max].
+function _parse_dec(text: *const u8, len: usize, min: u64, max: u64, out: *u64): bool
+	if len == 0 or len > 20 then return false end
+	if len > 1 and text[0] == 48 then return false end
+	local v: u64 = 0
+	local i: usize = 0
+	while i < len do
+		local c = text[i]
+		if c < 48 or c > 57 then return false end
+		local d = (c - 48) as u64
+		if d > max or v > (max - d) / 10 then return false end
+		v = v * 10 + d
+		i += 1
+	end
+	if v < min or v > max then return false end
+	out.* = v
+	return true
+end
+
+function _valid_ipv4(text: *const u8, len: usize): bool
+	if len == 0 or len > 15 then return false end
+	local pos: usize = 0
+	local part: usize = 0
+	while part < 4 do
+		local start = pos
+		while pos < len and text[pos] ~= 46 do pos += 1 end
+		local olen = pos - start
+		if olen == 0 or olen > 3 then return false end
+		if olen > 1 and text[start] == 48 then return false end
+		local v: usize = 0
+		local i = start
+		while i < pos do
+			local c = text[i]
+			if c < 48 or c > 57 then return false end
+			v = v * 10 + (c - 48) as usize
+			i += 1
+		end
+		if v > 255 then return false end
+		part += 1
+		if part < 4 then
+			if pos >= len or text[pos] ~= 46 then return false end
+			pos += 1
+		elseif pos ~= len then
+			return false
+		end
+	end
+	return true
+end
+
+function _bounded_len(text: *const u8, max: usize): usize
+	local i: usize = 0
+	while i < max and text[i] ~= 0 do i += 1 end
+	return i
+end
+
+function _valid_service_name(name: *const u8, len: usize): bool
+	if len == 0 or len > 32 then return false end
+	local i: usize = 0
+	while i < len do
+		local c = name[i]
+		if c ~= 45 and (c < 97 or c > 122) and (c < 48 or c > 57) then return false end
+		i += 1
+	end
+	return true
+end
+
+// Read dns.info: "none 0 hosts" or "ADDR PORT resolved|hosts".
+// mode_out: 0 none, 1 resolved, 2 hosts.
+function _read_dns_info(mode_out: *u8, addr_out: *u8, addr_len_out: *usize, port_out: *u64): bool
+	local buf: [128]u8
+	local len: usize = 0
+	if not _read_text("/run/silphroad-client/dns.info", &buf[0], 128, &len) then return false end
+	while len > 0 and (buf[len - 1] == 10 or buf[len - 1] == 13) do len -= 1 end
+	local sp1, f1 = strings.find_byte(&buf[0], len, 32)
+	if not f1 or sp1 == 0 or sp1 + 1 >= len then return false end
+	local sp2_rel, f2 = strings.find_byte(&buf[sp1 + 1], len - sp1 - 1, 32)
+	if not f2 or sp2_rel == 0 or sp1 + 1 + sp2_rel + 1 >= len then return false end
+	local sp2 = sp1 + 1 + sp2_rel
+	local t3 = &buf[sp2 + 1]
+	local t3_len = len - sp2 - 1
+	if sp1 == 4 and mem.eq(&buf[0], "none", 4) then
+		if not (sp2_rel == 1 and buf[sp1 + 1] == 48) then return false end
+		if t3_len ~= 5 or not mem.eq(t3, "hosts", 5) then return false end
+		mode_out.* = 2
+		addr_len_out.* = 0
+		port_out.* = 0
+		return true
+	end
+	if not _valid_ipv4(&buf[0], sp1) then return false end
+	local port: u64 = 0
+	if not _parse_dec(&buf[sp1 + 1], sp2_rel, 1, 65535, &port) then return false end
+	local mode: u8 = 0
+	if t3_len == 8 and mem.eq(t3, "resolved", 8) then
+		mode = 1
+	elseif t3_len == 5 and mem.eq(t3, "hosts", 5) then
+		mode = 2
+	else
+		return false
+	end
+	mem.copy(addr_out, &buf[0], sp1)
+	mode_out.* = mode
+	addr_len_out.* = sp1
+	port_out.* = port
+	return true
+end
+
+function _dns_json(s: *JsonSink, fresh: bool)
+	_sink_lit(s, "{\"mode\":")
+	local mode: u8 = 0
+	local addr: [16]u8
+	local addr_len: usize = 0
+	local port: u64 = 0
+	local ok = fresh and _read_dns_info(&mode, &addr[0], &addr_len, &port)
+	if not ok then mode = 0 end
+	if mode == 1 then
+		_sink_lit(s, "\"resolved\"")
+	elseif mode == 2 then
+		_sink_lit(s, "\"hosts\"")
+	else
+		_sink_lit(s, "\"none\"")
+	end
+	_sink_lit(s, ",\"address\":")
+	if mode ~= 0 and addr_len > 0 then _sink_string(s, &addr[0], addr_len) else _sink_null(s) end
+	_sink_lit(s, ",\"port\":")
+	if mode ~= 0 and addr_len > 0 then _sink_u64(s, port) else _sink_null(s) end
+	_sink_byte(s, 125)
+end
+
+function _parse_service_line(line: *const u8, len: usize, out_slot: *usize, out_name_off: *usize, out_name_len: *usize, out_tcp: *bool, out_port: *u64): bool
+	if len == 0 then return false end
+	local sp1, f1 = strings.find_byte(line, len, 32)
+	if not f1 or sp1 == 0 or sp1 + 1 >= len then return false end
+	if sp1 <= 8 or not mem.eq(line, "10.10.0.", 8) then return false end
+	local octet: u64 = 0
+	if not _parse_dec(&line[8], sp1 - 8, 1, 254, &octet) then return false end
+	local name_start = sp1 + 1
+	local sp2_rel, f2 = strings.find_byte(&line[name_start], len - name_start, 32)
+	if not f2 or sp2_rel == 0 then return false end
+	local name_len = sp2_rel
+	if not _valid_service_name(&line[name_start], name_len) then return false end
+	local proto_start = name_start + sp2_rel + 1
+	if proto_start >= len then return false end
+	local sp3_rel, f3 = strings.find_byte(&line[proto_start], len - proto_start, 32)
+	if not f3 or sp3_rel == 0 then return false end
+	local proto_len = sp3_rel
+	if proto_len ~= 3 then return false end
+	local tcp: bool = false
+	if mem.eq(&line[proto_start], "tcp", 3) then
+		tcp = true
+	elseif not mem.eq(&line[proto_start], "udp", 3) then
+		return false
+	end
+	local port_start = proto_start + sp3_rel + 1
+	if port_start >= len then return false end
+	local port: u64 = 0
+	if not _parse_dec(&line[port_start], len - port_start, 1, 65535, &port) then return false end
+	out_slot.* = (octet - 1) as usize
+	out_name_off.* = name_start
+	out_name_len.* = name_len
+	out_tcp.* = tcp
+	out_port.* = port
+	return true
+end
+
+function _scan_services(fd: i64, sink: *JsonSink, writing: bool, first: *bool): bool
+	local buf: [4096]u8
+	local line: [96]u8
+	local used: usize = 0
+	while true do
+		local n = osfs.read(fd, &buf[0], 4096)
+		if n == EINTR then continue end
+		if n < 0 then return false end
+		if n == 0 then break end
+		local i: usize = 0
+		while i < (n as usize) do
+			local c = buf[i]
+			if c == 10 then
+				local slot: usize = 0
+				local name_off: usize = 0
+				local name_len: usize = 0
+				local tcp: bool = false
+				local port: u64 = 0
+				if not _parse_service_line(&line[0], used, &slot, &name_off, &name_len, &tcp, &port) then return false end
+				if writing then
+					if not first.* then _sink_byte(sink, 44) end
+					first.* = false
+					_sink_lit(sink, "{\"slot\":")
+					_sink_u64(sink, slot as u64)
+					_sink_lit(sink, ",\"address\":")
+					_emit_address(sink, slot)
+					_sink_lit(sink, ",\"name\":")
+					_sink_string(sink, &line[name_off], name_len)
+					_sink_lit(sink, ",\"protocol\":")
+					if tcp then _sink_lit(sink, "\"tcp\"") else _sink_lit(sink, "\"udp\"") end
+					_sink_lit(sink, ",\"port\":")
+					_sink_u64(sink, port)
+					_sink_lit(sink, "}")
+					if sink.err then return false end
+				end
+				used = 0
+			else
+				if used >= 96 then return false end
+				line[used] = c
+				used += 1
+			end
+			i += 1
+		end
+	end
+	return used == 0
+end
+
+// Stable machine-readable client snapshot:
+// {software_version, protocol, service_version, hub_version, hub_connected,
+//  presence_fresh, dns: {mode, address, port}, peers: [{slot, address, name, path}]}
+export function json_status(): i64
+	local sink: JsonSink
+	_sink_init(&sink)
+	local p: cli.Presence
+	mem.zero(&p as *u8, sizeof(cli.Presence))
+	local fresh = _read_presence("/run/silphroad-client/.presence", &p)
+	local c_ver: directory.VersionEntry
+	local h_ver: directory.VersionEntry
+	mem.zero(&c_ver as *u8, sizeof(directory.VersionEntry))
+	mem.zero(&h_ver as *u8, sizeof(directory.VersionEntry))
+	local have_ver = directory.read_client_version_info("/run/silphroad-client/version.info", &c_ver, &h_ver)
+	local connected = fresh and p.connected
+	_sink_lit(&sink, "{\"software_version\":")
+	local full = ver.full()
+	_sink_string(&sink, full, strings.len(full))
+	_sink_lit(&sink, ",\"protocol\":")
+	_sink_u64(&sink, ver.protocol())
+	_sink_lit(&sink, ",\"service_version\":")
+	if fresh and have_ver and c_ver.len > 0 then
+		_sink_string(&sink, &c_ver.text[0], c_ver.len as usize)
+	else
+		_sink_null(&sink)
+	end
+	_sink_lit(&sink, ",\"hub_version\":")
+	if connected and have_ver and h_ver.len > 0 then
+		_sink_string(&sink, &h_ver.text[0], h_ver.len as usize)
+	else
+		_sink_null(&sink)
+	end
+	_sink_lit(&sink, ",\"hub_connected\":")
+	_sink_bool(&sink, connected)
+	_sink_lit(&sink, ",\"presence_fresh\":")
+	_sink_bool(&sink, fresh)
+	_sink_lit(&sink, ",\"dns\":")
+	_dns_json(&sink, fresh)
+	_sink_lit(&sink, ",\"peers\":[")
+	if fresh then
+		local names: [32768]u8
+		local names_len: usize = 0
+		local have_names = _read_text("/run/silphroad-client/peers", &names[0], 32768, &names_len)
+		local first = true
+		local i: usize = 0
+		while i < state.SLOTS do
+			if p.peers[i] ~= 0 then
+				if not first then _sink_byte(&sink, 44) end
+				first = false
+				_sink_lit(&sink, "{\"slot\":")
+				_sink_u64(&sink, i as u64)
+				_sink_lit(&sink, ",\"address\":")
+				_emit_address(&sink, i)
+				_sink_lit(&sink, ",\"name\":")
+				local name_ptr: *const u8 = nil
+				local name_len: usize = 0
+				if have_names and _find_peer_name(&names[0], names_len, i, &name_ptr, &name_len) and state.valid_name(name_ptr, name_len) then
+					_sink_string(&sink, name_ptr, name_len)
+				else
+					_sink_null(&sink)
+				end
+				_sink_lit(&sink, ",\"path\":")
+				if p.peers[i] == 2 then _sink_lit(&sink, "\"direct\"") else _sink_lit(&sink, "\"relay\"") end
+				_sink_byte(&sink, 125)
+			end
+			i += 1
+		end
+	end
+	_sink_lit(&sink, "]}\n")
+	return _sink_finish(&sink)
+end
+
+// Stable service directory snapshot:
+// {available, services: [{slot, address, name, protocol, port}]}
+export function json_services(): i64
+	local flags: i32 = (sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC) as i32
+	local fd = osfs.openat(sys.AT_FDCWD as i32, "/run/silphroad-client/services", flags, 0) as i64
+	if fd == -2 then
+		local sink: JsonSink
+		_sink_init(&sink)
+		_sink_lit(&sink, "{\"available\":false,\"services\":[]}\n")
+		return _sink_finish(&sink)
+	end
+	if fd < 0 then return cli.fail("cannot open peer services\n") end
+	defer osfs.close(fd)
+	local sink: JsonSink
+	_sink_init(&sink)
+	local first = true
+	if not _scan_services(fd, &sink, false, &first) then return cli.fail("invalid peer services\n") end
+	if osfs.seek(fd, 0, 0) ~= 0 then return cli.fail("cannot read peer services\n") end
+	_sink_lit(&sink, "{\"available\":true,\"services\":[")
+	first = true
+	if not _scan_services(fd, &sink, true, &first) then
+		if sink.err then return cli.fail("cannot write JSON output\n") end
+		return cli.fail("invalid peer services\n")
+	end
+	_sink_lit(&sink, "]}\n")
+	return _sink_finish(&sink)
+end
+
+// Stable hub snapshot matching the dashboard Road schema without configuration:
+// {id, version, policy, hub_online, presence_fresh, hub_version, members: [...], invited}
+export function json_devices(dir: *const u8): i64
+	local s: state.State
+	defer mem.secure_zero(&s as *u8, sizeof(state.State))
+	if dir ~= nil then
+		if osfs.chdir(dir) ~= 0 then return cli.fail("cannot enter specified Road directory\n") end
+	elseif _select_road() ~= 0 then return 1 end
+	if not store.load(&s, false) then return cli.fail("cannot load road.db; check directory, permissions and database format\n") end
+	local p: cli.Presence
+	mem.zero(&p as *u8, sizeof(cli.Presence))
+	local hub_online = _presence(&p)
+	local fresh = hub_online and p.version == s.version
+	local vt: directory.VersionTable
+	mem.zero(&vt as *u8, sizeof(directory.VersionTable))
+	local have_ver = hub_online and directory.read_versions_file(".versions", &vt)
+
+	local sink: JsonSink
+	_sink_init(&sink)
+	_sink_lit(&sink, "{\"id\":")
+	_sink_u64_string(&sink, s.road_id)
+	_sink_lit(&sink, ",\"version\":")
+	_sink_u64_string(&sink, s.version)
+	_sink_lit(&sink, ",\"policy\":")
+	if s.connect_all then _sink_lit(&sink, "\"all\"") else _sink_lit(&sink, "\"manual\"") end
+	_sink_lit(&sink, ",\"hub_online\":")
+	_sink_bool(&sink, hub_online)
+	_sink_lit(&sink, ",\"presence_fresh\":")
+	_sink_bool(&sink, fresh)
+	_sink_lit(&sink, ",\"hub_version\":")
+	if have_ver and vt.hub.len > 0 then
+		_sink_string(&sink, &vt.hub.text[0], vt.hub.len as usize)
+	else
+		_sink_null(&sink)
+	end
+	_sink_lit(&sink, ",\"members\":[")
+	local first = true
+	local i: usize = 0
+	while i < state.SLOTS do
+		local member = &s.slots[i]
+		if member.enrolled then
+			if not first then _sink_byte(&sink, 44) end
+			first = false
+			_sink_lit(&sink, "{\"slot\":")
+			_sink_u64(&sink, i as u64)
+			_sink_lit(&sink, ",\"address\":")
+			_emit_address(&sink, i)
+			_sink_lit(&sink, ",\"name\":")
+			local name = &s.registrations[i].name[0]
+			local nlen = _bounded_len(name, 64)
+			if nlen > 0 and state.valid_name(name, nlen) then
+				_sink_string(&sink, name, nlen)
+			else
+				_sink_null(&sink)
+			end
+			_sink_lit(&sink, ",\"approved\":")
+			_sink_bool(&sink, member.approved)
+			local connected = fresh and member.approved and p.peers[i] ~= 0
+			_sink_lit(&sink, ",\"connected\":")
+			_sink_bool(&sink, connected)
+			_sink_lit(&sink, ",\"version\":")
+			if connected and have_ver and vt.peers[i].len > 0 then
+				_sink_string(&sink, &vt.peers[i].text[0], vt.peers[i].len as usize)
+			else
+				_sink_null(&sink)
+			end
+			_sink_lit(&sink, ",\"expires\":")
+			if not member.approved and s.registrations[i].expires ~= 0 then
+				_sink_u64(&sink, s.registrations[i].expires)
+			else
+				_sink_null(&sink)
+			end
+			_sink_lit(&sink, ",\"public_key\":")
+			local b64: [44]u8
+			local blen, bok = codec.base64_encode(&member.public_key[0], 32, &b64[0], 44)
+			if not bok or blen ~= 44 then return cli.fail("cannot encode device key\n") end
+			_sink_string(&sink, &b64[0], 44)
+			_sink_lit(&sink, ",\"endpoint\":")
+			local ep: [64]u8
+			local eplen = udp.addr_format(&member.endpoint, &ep[0], 64)
+			if eplen <= 0 then return cli.fail("cannot format device endpoint\n") end
+			_sink_string(&sink, &ep[0], eplen as usize)
+			_sink_lit(&sink, ",\"grants\":[")
+			local gfirst = true
+			local peer: usize = 0
+			while peer < state.SLOTS do
+				if state._is_granted(&s, i, peer) then
+					if not gfirst then _sink_byte(&sink, 44) end
+					gfirst = false
+					_sink_u64(&sink, peer as u64)
+				end
+				peer += 1
+			end
+			_sink_lit(&sink, "]}")
+		end
+		i += 1
+	end
+	_sink_lit(&sink, "],\"invited\":[")
+	first = true
+	i = 0
+	while i < state.SLOTS do
+		if s.slots[i].invite_valid and not s.slots[i].enrolled then
+			if not first then _sink_byte(&sink, 44) end
+			first = false
+			_sink_u64(&sink, i as u64)
+		end
+		i += 1
+	end
+	_sink_lit(&sink, "]}\n")
+	return _sink_finish(&sink)
 end
 
 export function manage(cmd: *const u8, name: *const u8, directory: *const u8, color: bool): i64

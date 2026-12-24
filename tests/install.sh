@@ -81,6 +81,9 @@ for attempt in 1 2; do
     timeout 5 sh -ec 'until ip -4 route show 10.10.0.0/24 | grep -q "dev sr1 .*src 10.10.0.254"; do sleep .05; done'
     ip link show sr1 | grep -q 'mtu 1200'
     timeout 5 sh -ec 'until test -f /run/silphroad-client/firewall.link; do sleep .05; done'
+    timeout 5 sh -ec 'until test -S /run/silphroad-client/ping.sock && test -s /run/silphroad-client/.presence; do sleep .05; done'
+    "$BIN" status --json | node -e 'if (!JSON.parse(require("fs").readFileSync(0)).presence_fresh) process.exit(1)'
+    test ! -e /run/silphroad-client/authorized_keys
     kill "$pid"
     wait "$pid" || test $? = 143
     $(sed -n 's/^ExecStopPost=//p' "$unit")

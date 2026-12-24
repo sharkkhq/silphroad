@@ -234,6 +234,40 @@ for attempt in 1 2; do
     grep -Fq 'Hub: Connected' overview.log
     grep -Fq 10.10.0.2 overview.log
     if [ "$attempt" = 1 ]; then
+        if [ -n "${DIAGNOSTICS-}" ]; then
+            direct() { client_cmd status | grep -F '10.10.0.2' | grep -q Direct; }
+            relayed() { client_cmd status | grep -F '10.10.0.2' | grep -q Relay; }
+            wait_for direct
+            test "$(stat -c %a /run/silphroad-client/ping.sock)" = 600
+            reject setpriv --reuid=1001 /usr/local/bin/silphroad ping laptop
+            "$bin" devices --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(m["name"]=="workstation" and m["address"]=="10.10.0.1" and m["connected"] for m in d["members"])'
+            client_cmd doctor laptop > diagnosis
+            grep -Fq 'Path: direct' diagnosis
+            grep -Fq 'Routes: 10.10.0.2 via sr' diagnosis
+            client_cmd status --json | python3 -c 'import json,sys; p=json.load(sys.stdin)["peers"]; assert any(x["name"]=="laptop" and x["path"]=="direct" for x in p)'
+            kill -STOP "$client"
+            rc=0
+            timeout 5 "$bin" ping laptop > stalled.log 2>&1 || rc=$?
+            kill -CONT "$client"
+            test "$rc" = 1
+            grep -q 'cannot reach local ping service' stalled.log
+            nft add table ip diagnostics
+            nft 'add chain ip diagnostics out { type filter hook output priority 0; }'
+            nft add rule ip diagnostics out ip daddr 10.10.0.2 ip protocol icmp drop
+            reject ping -c1 -W1 10.10.0.2
+            client_cmd ping laptop.road > direct.log
+            grep -Ei 'direct.*ms|ms.*direct' direct.log
+            # The hub shares this namespace. Preserve its relay traffic only.
+            nft add rule ip diagnostics out ip daddr 192.0.2.2 udp sport != 51800 drop
+            wait_for relayed
+            client_cmd ping 10.10.0.2 > relay.log
+            grep -Ei 'relay.*ms|ms.*relay' relay.log
+            nft add rule ip diagnostics out ip daddr 192.0.2.2 udp sport 51800 drop
+            if client_cmd ping laptop > lost.log; then exit 1; fi
+            grep -Fq '4 sent, 0 received, 100% loss' lost.log
+            nft delete table ip diagnostics
+            wait_for direct
+        fi
         # Count only 16-byte encrypted control requests, not relay traffic.
         nft add table ip silph_test
         nft 'add chain ip silph_test out { type filter hook output priority 0; }'
@@ -362,6 +396,10 @@ while True:
         "$bin" road revoke 0 1
         wait_for no_peer
         reject ping -c1 -W1 10.10.0.2
+        if [ -n "${DIAGNOSTICS-}" ]; then
+            if client_cmd ping 10.10.0.2 > revoked.log 2>&1; then exit 1; fi
+            grep -Fq 'peer is not active' revoked.log
+        fi
     fi
     kill "$client"
     wait "$client" || test $? = 143

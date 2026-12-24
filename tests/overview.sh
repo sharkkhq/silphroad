@@ -6,7 +6,7 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 
 "$bin" --help > help
-grep -Fq 'status [--watch]' help
+grep -Fq 'status [--watch | --json]' help
 grep -Fq 'logs [--follow] [--since TIME]' help
 
 cat > journalctl <<'EOF'
@@ -46,6 +46,11 @@ reject logs --since today --since yesterday
 reject logs --unit other
 reject status --watch extra
 reject status --unknown
+reject doctor ''
+reject doctor laptop extra
+reject ping
+reject ping laptop extra
+reject status --watch --json
 
 if ! unshare -Urnm true 2>/dev/null; then
     echo 'Skipping isolated status checks: user namespaces unavailable' >&2

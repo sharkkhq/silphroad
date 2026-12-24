@@ -27,7 +27,10 @@ import "state.asm" as state
 import "map.asm" as maps
 import "store.asm" as store
 import "cli.asm" as cli
+import "std/parse.asm" as parse
+import "std/json.asm" as json
 import "admin.asm" as admin
+import "ping.asm" as ping
 import "join.asm" as join
 import "directory.asm" as directory
 import "dns.asm" as road_dns
@@ -83,6 +86,11 @@ emit store.text
 emit store.rodata
 emit cli.text
 emit cli.rodata
+emit parse.text
+emit json.text
+emit json.text_writer
+emit ping.text
+emit ping.rodata
 emit admin.text
 emit admin.rodata
 emit join.text

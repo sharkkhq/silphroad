@@ -21,6 +21,7 @@ import "directory.asm" as directory
 import "services.asm" as services
 import "dns.asm" as road_dns
 import "version.asm" as ver
+import "ping.asm" as ping
 
 // Reserve an outer transport header, tag and one padded relay header.
 export const MTU: usize = transport.MAX_PAYLOAD - 48
@@ -52,12 +53,14 @@ export struct Mesh
 	next_map: u64
 	map_timeout: u64
 	service: bool
+	invited: bool
 	hubless: bool
 	roster: [16]u8
 	last_reply: u64
 	routes: [state.SLOTS]Route
 	socket: *udp.UdpSocket
 	device: *tun.Tun
+	loop: *poll.Poller
 	outer: [transport.MTU + 2]u8
 	inner: [transport.MTU + 4]u8
 	plain: [transport.MAX_PAYLOAD]u8
@@ -96,6 +99,7 @@ export struct Mesh
 	dns_rx: [512]u8
 	dns_tx: [512]u8
 	svc: services.State
+	ping: ping.Server
 end
 
 region text
@@ -371,6 +375,7 @@ function _read_pub_key(path: *const u8, out_key: *u8): bool
 end
 
 function _write_ssh_info(m: *Mesh)
+	if m.invited then return end
 	local info: [4]u8
 	local host_pub = m.ssh_pub_confirmed and m.local_has_host
 	local user_pub = m.ssh_pub_confirmed and m.local_has_user
@@ -403,6 +408,10 @@ end
 
 function _flush_dir_files(m: *Mesh)
 	local ok = directory.write_peers(&m.dir, "peers")
+	if m.invited then
+		m.dir_files_dirty = not ok
+		return
+	end
 	if not directory.write_known_hosts(&m.dir, m.slot, "known_hosts") then ok = false end
 	if not directory.write_authorized_keys(&m.dir, m.slot, "authorized_keys") then ok = false end
 	if m.use_hosts then
@@ -490,7 +499,7 @@ function managed_tick(m: *Mesh, now: u64): (bool, bool)
 			m.dir_files_dirty = true
 		end
 		if m.dir_files_dirty then _flush_dir_files(m) end
-		_sync_local_ssh_keys(m, now)
+		if not m.invited then _sync_local_ssh_keys(m, now) end
 		if m.hub_ver_len > 0 and ((m.last_reply ~= 0 and now >= m.last_reply + 15000) or (m.last_reply == 0 and now >= m.hub_ver_seen + 15000) or (not m.version_synced and m.hub_ver_deadline ~= 0 and now >= m.hub_ver_deadline)) then
 			m.hub_ver_len = 0
 			m.hub_proto = 0
@@ -623,6 +632,19 @@ function receive(m: *Mesh, slot: usize, now: u64, wire: *const u8, n: usize, dir
 		end
 		return true
 	end
+	if len == (ping.WIRE_SIZE as i64) and data[0] == ping.MSG_REQ then
+		data[0] = ping.MSG_RSP
+		if direct then data[1] = 1 else data[1] = 0 end
+		local reply = transport.seal(&r.link.current, &data[0], ping.WIRE_SIZE, &m.inner[4], INNER)
+		if reply > 0 then transmit(m, slot, now, reply, false) end
+		return true
+	end
+	if len == (ping.WIRE_SIZE as i64) and data[0] == ping.MSG_RSP then
+		if m.ping.active and m.loop ~= nil then
+			ping.server_match(&m.ping, m.loop, slot, &data[2], direct and data[1] == 1, clock.clock_monotonic_ns())
+		end
+		return true
+	end
 	local size = packet(&data[0], len as usize, &r.tunnel, &m.ours)
 	if size == 0 then return true end
 	local written = tun.write(m.device, &data[0], size)
@@ -740,6 +762,44 @@ function outgoing(m: *Mesh, now: u64, buf: *u8): bool
 	return transmit(m, slot, now, sealed, false)
 end
 
+function _handle_ping_client(m: *Mesh, idx: usize, now: u64)
+	if m.loop == nil then return end
+	local slot: usize = 0
+	if not ping.server_read(&m.ping, m.loop, idx, &slot) then return end
+	if slot >= state.SLOTS or slot == m.slot then
+		ping.server_reply(&m.ping, m.loop, idx, ping.STATUS_NO_ROUTE, ping.PATH_RELAY, 0)
+		return
+	end
+	local r = &m.routes[slot]
+	if not _route_active(m, r, now) then
+		ping.server_reply(&m.ping, m.loop, idx, ping.STATUS_NO_ROUTE, ping.PATH_RELAY, 0)
+		return
+	end
+	if now >= r.link.expires then
+		ping.server_reply(&m.ping, m.loop, idx, ping.STATUS_NO_SESSION, ping.PATH_RELAY, 0)
+		return
+	end
+	local pkt: [ping.WIRE_SIZE]u8
+	pkt[0] = ping.MSG_REQ
+	pkt[1] = 0
+	if random.fill_bytes(&pkt[2], 14) ~= 0 then
+		ping.server_reply(&m.ping, m.loop, idx, ping.STATUS_FAILED, ping.PATH_RELAY, 0)
+		return
+	end
+	local sealed = transport.seal(&r.link.current, &pkt[0], ping.WIRE_SIZE, &m.inner[4], INNER)
+	if sealed <= 0 then
+		ping.server_reply(&m.ping, m.loop, idx, ping.STATUS_NO_SESSION, ping.PATH_RELAY, 0)
+		return
+	end
+	local sent_ns = clock.clock_monotonic_ns()
+	if not transmit(m, slot, now, sealed, false) then
+		ping.server_reply(&m.ping, m.loop, idx, ping.STATUS_FAILED, ping.PATH_RELAY, 0)
+		return
+	end
+	local sent_direct = m.hubless or now < r.direct_until
+	ping.server_armed(&m.ping, idx, &pkt[2], sent_direct, sent_ns, now)
+end
+
 export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	m.socket = socket
 	m.device = device
@@ -747,17 +807,18 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	local loop: poll.Poller
 	if poll.open(&loop) < 0 then return cli.fail("cannot open poller\n") end
 	defer poll.close(&loop)
+	m.loop = &loop
 	if poll.add(&loop, socket.fd as i64, poll.POLL_READ, 1) < 0 or poll.add(&loop, device.handle, poll.POLL_READ, 2) < 0 then return cli.fail("cannot watch UDP/TUN\n") end
 	defer _close_dns(m)
-	if m.service or m.hubless then
+	defer ping.server_close(&m.ping, &loop)
+	if m.service then
+		_flush_dir_files(m)
+		_write_version_info(m)
+		if not ping.server_open(&m.ping, &loop) then cli.fail("warning: cannot start local Road ping service\n") end
+	end
+	if (m.service and not m.invited) or m.hubless then
 		if m.iface_name[0] == 0 then
 			tun.name(device, &m.iface_name[0], 16)
-		end
-		if m.service then
-			directory.write_peers(&m.dir, "peers")
-			directory.write_known_hosts(&m.dir, m.slot, "known_hosts")
-			directory.write_authorized_keys(&m.dir, m.slot, "authorized_keys")
-			_write_version_info(m)
 		end
 		local dns_bind: udp.UdpAddr
 		local dns_port: u16 = 53
@@ -785,11 +846,11 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 		end
 	end
 	local buf: [65535]u8
-	local events: [4]poll.PollEvent
+	local events: [16]poll.PollEvent
 	local next_tick: u64 = 0
 	local next_report: u64 = 0
 	while true do
-		local count = poll.wait(&loop, &events[0], 4, 100)
+		local count = poll.wait(&loop, &events[0], 16, 100)
 		if count == -4 then continue end
 		if count < 0 then return cli.fail("mesh poll failed\n") end
 		local now = clock.clock_monotonic_ns() / 1000000
@@ -798,6 +859,7 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 		m.checked = sec
 		if now >= next_tick then
 			if not tick(m, now) then return cli.fail("mesh handshake or control send failed\n") end
+			ping.server_tick(&m.ping, &loop, now)
 			next_tick = now + 100
 		end
 		if m.service and now >= next_report then
@@ -823,6 +885,10 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 				if not incoming(m, now, &buf[0]) then return cli.fail("mesh receive failed\n") end
 			elseif events[i].user_data == 3 then
 				_handle_dns(m)
+			elseif events[i].user_data == ping.POLL_LISTEN then
+				ping.server_accept(&m.ping, &loop, now)
+			elseif events[i].user_data >= ping.POLL_CLIENT_BASE and events[i].user_data < ping.POLL_CLIENT_BASE + (ping.MAX_CLIENTS as u64) then
+				_handle_ping_client(m, (events[i].user_data - ping.POLL_CLIENT_BASE) as usize, now)
 			elseif not outgoing(m, now, &buf[0]) then return cli.fail("mesh send failed\n") end
 			i += 1
 		end
