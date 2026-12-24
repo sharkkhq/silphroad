@@ -85,12 +85,11 @@
   /* Gradients & depth */
   --grad-gold: linear-gradient(180deg, var(--gold-bright) 0%, var(--gold) 52%, var(--gold-deep) 100%);
   --grad-gold-hover: linear-gradient(180deg, #ffe388 0%, #ffd254 52%, #e8ab24 100%);
-  --grad-outline: linear-gradient(180deg, #323641 0%, #282c35 100%);
+  --grad-outline: linear-gradient(180deg, var(--surface-high), var(--surface-raised));
   --grad-outline-hover: linear-gradient(180deg, #3c414f 0%, #313540 100%);
 
   --sheen-strong: inset 0 1px 0 rgb(255 255 255 / 11%);
   --inset-shadow: inset 0 1px 3px rgb(0 0 0 / 38%);
-  --shadow-btn: 0 3px 10px rgb(0 0 0 / 24%), var(--sheen-strong);
   --focus-ring: 0 0 0 4px rgb(246 200 68 / 24%);
 
   /* Radii */
@@ -273,19 +272,17 @@ body {
 /* Typography & Hierarchy */
 h2 {
   margin: 0;
-  font-family: var(--font-display);
-  font-size: clamp(1.65rem, 4vw, 2.15rem);
-  font-weight: 700;
-  letter-spacing: -0.01em;
+  font-size: clamp(1.5rem, 3vw, 1.875rem);
+  font-weight: 650;
+  letter-spacing: -0.035em;
   line-height: 1.25;
-  color: var(--gold);
 }
 
 h3 {
   margin: 0;
-  font-family: var(--font-display);
-  font-size: 1.25rem;
-  font-weight: 650;
+  font-size: 1.125rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   line-height: 1.3;
   color: var(--ink);
 }
@@ -367,8 +364,8 @@ h3 {
 /* Details & Summary */
 summary {
   cursor: pointer;
-  color: var(--gold);
-  font-weight: 600;
+  color: var(--ink-muted);
+  font-weight: 500;
   font-size: 0.88rem;
   border-radius: var(--radius-sm);
   padding: 0.15rem 0.25rem;
@@ -381,10 +378,9 @@ summary:hover {
 }
 
 details.panel > summary {
-  font-family: var(--font-display);
-  font-size: 1.1rem;
-  font-weight: 650;
-  color: var(--ink);
+  font-size: 0.94rem;
+  font-weight: 550;
+  color: var(--ink-soft);
   padding: 0.2rem 0.3rem;
   margin: -0.2rem -0.3rem;
 }
@@ -462,7 +458,7 @@ details > p {
   letter-spacing: 0.005em;
   cursor: pointer;
   max-width: 100%;
-  --button-shadow: var(--shadow-btn);
+  --button-shadow: 0 0 0 transparent;
   box-shadow: var(--button-shadow);
   transition:
     background 160ms ease,
@@ -488,15 +484,18 @@ details > p {
 }
 
 .btn-primary {
+  min-height: 2.25rem;
+  padding-inline: 1rem;
+  font-size: 0.875rem;
   background: var(--grad-gold);
   color: var(--gold-ink);
   font-weight: 650;
-  --button-shadow: 0 4px 14px rgb(246 200 68 / 22%), inset 0 1px 0 rgb(255 255 255 / 45%);
+  --button-shadow: 0 2px 8px rgb(246 200 68 / 12%), var(--sheen-strong);
 }
 
 .btn-primary:hover:not(:disabled) {
   background: var(--grad-gold-hover);
-  --button-shadow: 0 6px 18px rgb(246 200 68 / 30%), inset 0 1px 0 rgb(255 255 255 / 55%);
+  --button-shadow: 0 3px 10px rgb(246 200 68 / 18%), var(--sheen-strong);
 }
 
 .btn-primary:active {
@@ -505,17 +504,17 @@ details > p {
 
 .btn-outline {
   background: var(--grad-outline);
-  color: var(--ink);
+  color: var(--ink-soft);
 }
 
 .btn-outline:hover:not(:disabled) {
   background: var(--grad-outline-hover);
+  color: var(--ink);
 }
 
 .btn-danger-outline {
   background: var(--red-surface);
   color: var(--red);
-  --button-shadow: 0 3px 10px rgb(0 0 0 / 20%), inset 0 1px 0 rgb(255 152 146 / 12%);
 }
 
 .btn-danger-outline:hover:not(:disabled) {
@@ -523,9 +522,10 @@ details > p {
 }
 
 .btn-ghost {
-  background: rgb(255 255 255 / 6%);
-  color: var(--ink-soft);
-  --button-shadow: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 0.8rem;
+  font-weight: 500;
 }
 
 .btn-ghost:hover:not(:disabled) {
@@ -884,7 +884,8 @@ details > pre.code-box {
 }
 
 .slot-tag {
-  font-weight: 650;
+  font-size: 0.94rem;
+  font-weight: 550;
 }
 
 :is(.slot-title, .member-ident) .mono {
@@ -945,9 +946,9 @@ details > pre.code-box {
 
 .matrix-summary {
   cursor: pointer;
-  font-weight: 650;
+  font-weight: 550;
   font-size: 0.9rem;
-  color: var(--ink);
+  color: var(--ink-soft);
 }
 
 .matrix-summary:hover {

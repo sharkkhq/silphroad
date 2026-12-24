@@ -378,6 +378,8 @@
     const full = road.members.length > MAX_SLOT;
     els.addDevice.disabled = full;
     els.addDevice.textContent = full ? "Network full" : els.setup.hidden ? "Add device" : "Close setup";
+    els.addDevice.classList.toggle("btn-primary", els.setup.hidden);
+    els.addDevice.classList.toggle("btn-outline", !els.setup.hidden);
     els.addDevice.setAttribute("aria-expanded", String(!els.setup.hidden));
     els.inviteForm.hidden = !!state.issuedInvite || (next === null && !state.slotEditedByUser);
     if (next === null && !full) els.unused.open = true;
