@@ -15,7 +15,7 @@ import "map.asm" as maps
 region text
 
 function usage(): i64
-	return cli.fail("usage: silphroad road init ID | version | status | invite SLOT | enroll SLOT PUBKEY ENDPOINT < INVITE | approve SLOT PUBKEY | grant SLOT [PEER] | revoke SLOT [PEER] | map SLOT TTL_SECONDS [PEER]\n")
+	return cli.fail("usage: silphroad road init ID [all|manual] | policy all|manual | version | status | invite SLOT | enroll SLOT PUBKEY ENDPOINT < INVITE | approve SLOT PUBKEY | grant SLOT [PEER] | revoke SLOT [PEER] | map SLOT TTL_SECONDS [PEER]\n")
 end
 
 function _slot(text: *const u8, out: *usize): bool
@@ -121,14 +121,19 @@ export function run(argc: u64, argv: **const u8): i64
 	end
 	if argc < 4 then return usage() end
 	local slot: usize = 0
-	if not creating and not _slot(argv[3], &slot) then
+	local policy = strings.eq(cmd, "policy")
+	if not creating and not policy and not _slot(argv[3], &slot) then
 		return cli.fail("expected slot 0 to 253\n")
 	end
 	local key: [32]u8
 	local peer: usize = 0
 	local result: i64 = state.ERR_INVALID
-	if creating and argc == 4 then
-		result = state.init(&s, cli.number(argv[3]))
+	if creating and (argc == 4 or argc == 5) then
+		if argc == 5 and not strings.eq(argv[4], "all") and not strings.eq(argv[4], "manual") then return usage() end
+		result = state.initialize(&s, cli.number(argv[3]), argc == 4, argc == 5 and strings.eq(argv[4], "all"))
+	elseif policy and argc == 4 then
+		if not strings.eq(argv[3], "all") and not strings.eq(argv[3], "manual") then return usage() end
+		result = state.policy(&s, strings.eq(argv[3], "all"))
 	elseif strings.eq(cmd, "invite") and argc == 4 then
 		result = state.invite(&s, slot)
 	elseif strings.eq(cmd, "enroll") and argc == 6 then

@@ -74,6 +74,22 @@ export function run(): i64
 	_endpoint(198, 51, 100, 40, 51823, &ep_d)
 	_endpoint(203, 0, 113, 50, 51824, &ep_e)
 
+	local assigned: usize = 0
+	if state.init(&s, 42) ~= 0 or state.policy(&s, true) ~= 0 then return 201 end
+	if state.register_node(&s, "bad name", 8, &key_a[0], &ep_a, 10, true, &assigned) == 0 then return 202 end
+	if state.register_node(&s, "desk", 4, &key_a[0], &ep_a, 10, true, &assigned) ~= 0 or assigned ~= 2 then return 203 end
+	if state.register_node(&s, "desk", 4, &key_b[0], &ep_b, 10, true, &assigned) == 0 then return 204 end
+	if state.register_node(&s, "desk", 4, &key_a[0], &ep_a, 20, false, &assigned) ~= 0 or s.version ~= 3 then return 205 end
+	if state.approve(&s, 2) ~= 0 then return 206 end
+	if state.register_node(&s, "phone", 5, &key_b[0], &ep_b, 20, true, &assigned) ~= 0 or assigned ~= 3 then return 207 end
+	if state.issue_pair(&s, 2, 3, 1000, &m) == 0 then return 208 end
+	state.expire(&s, 620)
+	if s.slots[3].enrolled or not s.slots[2].approved then return 209 end
+	if state.register_node(&s, "phone", 5, &key_b[0], &ep_b, 630, false, &assigned) == 0 then return 210 end
+	if state.register_node(&s, "phone", 5, &key_b[0], &ep_b, 630, true, &assigned) ~= 0 or state.approve(&s, 3) ~= 0 then return 211 end
+	if not state._is_granted(&s, 2, 3) or not state._is_granted(&s, 3, 2) then return 212 end
+	if state.remove(&s, 2) ~= 0 or state._is_granted(&s, 2, 3) or state._is_granted(&s, 3, 2) then return 213 end
+
 	// Initialization prepares invitations for the legacy slots only.
 	if state.init(&s, 0x1234) ~= state.OK then return 8 end
 	if s.road_id ~= 0x1234 or s.version ~= 1 then return 9 end

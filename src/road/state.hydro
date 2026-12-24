@@ -52,6 +52,11 @@ export struct Slot
 	approved: bool
 end
 
+export struct Registration
+	expires: u64
+	name: [64]u8
+end
+
 // grants is a directed visibility matrix: bit viewer * SLOTS + peer permits
 // viewer to see peer. slots keeps its original per-slot layout.
 export struct State
@@ -59,6 +64,8 @@ export struct State
 	version: u64
 	grants: [GRANT_BYTES]u8
 	slots: [SLOTS]Slot
+	registrations: [SLOTS]Registration
+	connect_all: bool
 end
 
 region text
@@ -147,12 +154,18 @@ end
 // until invite() is called for them. A zero State is uninitialized and rejected
 // everywhere else.
 export function init(s: *State, road_id: u64): i64
+	return initialize(s, road_id, true, false)
+end
+
+export function initialize(s: *State, road_id: u64, eager: bool, connect_all: bool): i64
 	if s == nil or road_id == 0 then
 		return ERR_INVALID
 	end
 	mem.zero(s as *u8, sizeof(State))
 	s.road_id = road_id
 	s.version = 1
+	s.connect_all = connect_all
+	if not eager then return OK end
 	local i: usize = 0
 	while i < EAGER_SLOTS do
 		if not _fill_invitation(s, i) then
@@ -242,7 +255,87 @@ export function enroll(s: *State, slot: usize, invitation: *const u8, public_key
 	return OK
 end
 
-// Approve one enrolled member. A second approval is an error.
+// Hostnames are labels, not credentials. Use a single canonical spelling.
+export function valid_name(name: *const u8, n: usize): bool
+	if n == 0 or n > 63 or name[0] == 45 or name[n - 1] == 45 then return false end
+	local i: usize = 0
+	while i < n do
+		local c = name[i]
+		if c ~= 45 and (c < 97 or c > 122) and (c < 48 or c > 57) then return false end
+		i += 1
+	end
+	return true
+end
+
+function _clear(s: *State, slot: usize)
+	local i: usize = 0
+	while i < SLOTS do
+		_set_grant(s, slot, i, false)
+		_set_grant(s, i, slot, false)
+		i += 1
+	end
+	mem.secure_zero(&s.slots[slot] as *u8, sizeof(Slot))
+	mem.zero(&s.registrations[slot] as *u8, sizeof(Registration))
+end
+
+export function remove(s: *State, slot: usize): i64
+	if slot >= SLOTS or not s.slots[slot].enrolled then return ERR_STATE end
+	if not _bump(s) then return ERR_VERSION end
+	_clear(s, slot)
+	return OK
+end
+
+// Expired reservations disappear on read and are reclaimed on the next write.
+export function expire(s: *State, now: u64)
+	local i: usize = 0
+	while i < SLOTS do
+		local deadline = s.registrations[i].expires
+		if deadline ~= 0 and now >= deadline then _clear(s, i) end
+		i += 1
+	end
+end
+
+export function register_node(s: *State, name: *const u8, n: usize, key: *const u8, ep: *const udp.UdpAddr, now: u64, create: bool, out: *usize): i64
+	if not valid_name(name, n) or not _valid_key(key) or not _valid_endpoint(ep) or now == 0 then return ERR_INVALID end
+	local free = SLOTS
+	local pending: usize = 0
+	local i: usize = 0
+	while i < SLOTS do
+		local r = &s.registrations[i]
+		if s.slots[i].enrolled then
+			local same = r.name[n] == 0 and mem.eq(&r.name[0], name, n)
+			if mem.eq(&s.slots[i].public_key[0], key, 32) then
+				if not same then return ERR_KEY end
+				out.* = i
+				return OK
+			end
+			if same then return ERR_STATE end
+			if r.expires ~= 0 then pending += 1 end
+		elseif free == SLOTS and not s.slots[i].invite_valid then
+			free = i
+		end
+		i += 1
+	end
+	// Bound pending requests independently of real members.
+	if not create or free == SLOTS or pending >= 32 then return ERR_STATE end
+	if not _bump(s) then return ERR_VERSION end
+	local member = &s.slots[free]
+	mem.copy(&member.public_key[0], key, 32)
+	mem.copy(&member.endpoint as *u8, ep as *const u8, sizeof(udp.UdpAddr))
+	member.enrolled = true
+	mem.copy(&s.registrations[free].name[0], name, n)
+	s.registrations[free].expires = now + 600
+	out.* = free
+	return OK
+end
+
+export function policy(s: *State, all: bool): i64
+	if not _bump(s) then return ERR_VERSION end
+	s.connect_all = all
+	return OK
+end
+
+// Apply the default once, never on reconnect or a subsequent policy change.
 export function approve(s: *State, slot: usize): i64
 	if s == nil or slot >= SLOTS then
 		return ERR_INVALID
@@ -254,6 +347,17 @@ export function approve(s: *State, slot: usize): i64
 		return ERR_VERSION
 	end
 	s.slots[slot].approved = true
+	s.registrations[slot].expires = 0
+	if s.connect_all then
+		local i: usize = 0
+		while i < SLOTS do
+			if i ~= slot and s.slots[i].approved then
+				_set_grant(s, slot, i, true)
+				_set_grant(s, i, slot, true)
+			end
+			i += 1
+		end
+	end
 	return OK
 end
 

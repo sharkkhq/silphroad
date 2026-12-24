@@ -3,6 +3,7 @@ module_version 0, 1, 0
 import "std/mem.asm" as mem
 import "std/net/udp.asm" as udp
 import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as clock
 import "std/hash/crc32.asm" as crc
 import "state.asm" as state
 import "map.asm" as maps
@@ -11,6 +12,9 @@ import "map.asm" as maps
 // corruption, not forgery. The directory lock survives replacement of the file.
 const STATE_V1: u32 = 0x31535253
 const STATE_V2: u32 = 0x32535253
+const STATE_V3: u32 = 0x33535253
+// V3 appends aligned registration records after the complete V2 prefix.
+const V2_SIZE: usize = 30440
 const MAP_V1: u32 = 0x314D5253
 
 struct Header
@@ -119,7 +123,15 @@ export function load(s: *state.State, creating: bool): bool
 	if creating then return false end
 	local size = osfs.handle_size(fd)
 	if size == ((sizeof(Header) + sizeof(state.State)) as i64) then
-		return read_record(fd, STATE_V2, s as *u8, sizeof(state.State)) and s.road_id ~= 0 and s.version ~= 0
+		if not read_record(fd, STATE_V3, s as *u8, sizeof(state.State)) or s.road_id == 0 or s.version == 0 then return false end
+		local now = clock.clock_realtime_ns() / 1000000000
+		if now == 0 then return false end
+		state.expire(s, now)
+		return true
+	end
+	if size == ((sizeof(Header) + V2_SIZE) as i64) then
+		mem.zero(s as *u8, sizeof(state.State))
+		return read_record(fd, STATE_V2, s as *u8, V2_SIZE) and s.road_id ~= 0 and s.version ~= 0
 	end
 	if size == ((sizeof(Header) + sizeof(StateV1)) as i64) then
 		return _migrate(s, fd)
@@ -133,7 +145,7 @@ export function save(dir: i64, s: *const state.State): bool
 	if removed < 0 and removed ~= -2 then return false end
 	local fd = osfs.open_excl_temp(".road.db.new")
 	if fd < 0 then return false end
-	local ok = write_record(fd, STATE_V2, s as *const u8, sizeof(state.State)) and osfs.flush(fd) == 0
+	local ok = write_record(fd, STATE_V3, s as *const u8, sizeof(state.State)) and osfs.flush(fd) == 0
 	if osfs.close(fd) ~= 0 or not ok then return false end
 	return osfs.rename(".road.db.new", "road.db") == 0 and osfs.flush(dir) == 0
 end

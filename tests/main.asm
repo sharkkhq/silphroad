@@ -30,6 +30,7 @@ emit maps.text
 emit state.text
 emit map_tests.text
 emit state_tests.text
+emit state_tests.rodata
 emit udp.text
 emit net.text
 emit poll.text

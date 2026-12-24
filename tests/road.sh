@@ -185,7 +185,7 @@ test "$(road version)" = 9
 test "$(size road.db)" = 208
 road grant 1
 test "$(road version)" = 10
-test "$(size road.db)" = 30448
+test "$(size road.db)" = 48744
 "$bin" genkey > m.key
 m=$("$bin" pubkey < m.key)
 road invite 200 > inv200
