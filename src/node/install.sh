@@ -24,14 +24,26 @@ socket=silphroad-control.socket
 service=silphroad-control@.service
 socket_unit=/etc/systemd/system/$socket
 service_unit=/etc/systemd/system/$service
+home=/var/lib/silphroad
 for path in "$bin" "$socket_unit" "$service_unit"; do
     [ ! -d "$path" ] || die "refusing to replace directory $path"
+done
+fresh_install=1
+for existing in "$bin" "$socket_unit" "$service_unit" \
+    /etc/systemd/system/silphroad-client.service \
+    /etc/systemd/system/silphroad-mesh.service \
+    "$home" /opt/silphroad; do
+    if [ -e "$existing" ] || [ -L "$existing" ]; then
+        fresh_install=0
+        break
+    fi
 done
 if [ ! -e /usr/local/bin ]; then mkdir -m 755 /usr/local/bin || die 'cannot create /usr/local/bin'; fi
 [ -d /usr/local/bin ] && [ ! -L /usr/local/bin ] || die 'invalid /usr/local/bin'
 [ -d /etc/systemd/system ] || die 'missing /etc/systemd/system'
-tmp_bin= tmp_socket= tmp_service= tmp_ssh_config=
+tmp_bin= tmp_socket= tmp_service= tmp_ssh_config= tmp_home=
 cleanup() {
+    if [ -n "$tmp_home" ]; then rm -f "$tmp_home/update-url"; rmdir "$tmp_home"; fi
     for file in "$tmp_bin" "$tmp_socket" "$tmp_service" "$tmp_ssh_config"; do
         if [ -n "$file" ]; then rm -f "$file"; fi
     done
@@ -74,6 +86,14 @@ StandardOutput=socket
 StandardError=journal
 EOF
 chmod 644 "$tmp_service"
+# Publish the initial source before committing the executable or units. A
+# failed write must not make the next install look like an explicit opt-out.
+if [ "$fresh_install" = 1 ]; then
+    tmp_home=$(mktemp -d /var/lib/.silphroad.XXXXXXXX)
+    printf 'github\n' > "$tmp_home/update-url"
+    mv -T "$tmp_home" "$home" || die 'cannot initialize update source'
+    tmp_home=
+fi
 # Stop accepted sessions too, so a former operator cannot finish a pending up.
 if [ -f "$socket_unit" ]; then systemctl stop "$socket" 'silphroad-control@*.service'; fi
 mv -f "$tmp_bin" "$bin" || die 'cannot install executable'

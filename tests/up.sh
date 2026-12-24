@@ -404,6 +404,7 @@ rm -f /run/restarted
 client_cmd reup | grep -q 'Client restarted (10.10.0.1)'
 test -e /run/enabled && test -e /run/restarted
 client_cmd logout
+if [ -n "${OPERATOR-}" ]; then grep -Fxq github /var/lib/silphroad/update-url; fi
 reject client_cmd reup
 test ! -e "$key" && test ! -e "$unit"
 "$bin" status | grep -q 'Not registered'

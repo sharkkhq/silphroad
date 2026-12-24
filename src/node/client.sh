@@ -345,14 +345,20 @@ parse_manifest() {
 read_pinned_url_from() {
     rp_dir=$1
     rp_f=$rp_dir/update-url
-    [ -d "$rp_dir" ] && [ ! -L "$rp_dir" ] || return 1
+    if [ -L "$rp_dir" ]; then die "expected a private root-owned $rp_dir"; fi
+    [ -d "$rp_dir" ] || return 1
     [ "$(stat -c '%u:%a' "$rp_dir")" = 0:700 ] || die "expected a private root-owned $rp_dir"
     if [ -L "$rp_f" ]; then die "refusing to follow symlink $rp_f"; fi
-    [ -f "$rp_f" ] || return 1
+    [ -e "$rp_f" ] || return 1
+    [ -f "$rp_f" ] || die "invalid update-url in $rp_f"
     [ "$(stat -c '%u:%a' "$rp_f")" = 0:600 ] || die "expected root-owned mode 0600 $rp_f"
     awk 'NR > 1 { exit 1 }' "$rp_f" || die "invalid update-url in $rp_f"
     rp_url=
     IFS= read -r rp_url < "$rp_f" || true
+    if [ "$rp_url" = github ]; then
+        pinned_url=--github
+        return 0
+    fi
     valid_origin "$rp_url" || die "invalid update-url in $rp_f"
     pinned_url=$rp_url
     return 0
@@ -409,7 +415,8 @@ do_update_check() {
         if read_update_url; then uc_src=$pinned_url; fi
     fi
     if [ -z "$uc_src" ]; then
-        echo 'Source: none (configure with: sudo silphroad update --set-url https://...)'
+        [ "$uc_is_root" = 1 ] || die 'operator socket unavailable; cannot check the configured update source'
+        echo 'Source: none (configure with: sudo silphroad update --set-url --github or --set-url https://...)'
         return 0
     fi
     detect_arch
@@ -421,19 +428,21 @@ do_update_check() {
         upd_tmp1=$(mktemp) || die 'cannot create temp file'
         stage '2/2' 'Fetching release information'
         if [ "$uc_src" = --github ]; then
-            curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --connect-timeout 15 --max-time 60 \
+            curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --max-redirs 5 --connect-timeout 15 --max-time 60 \
                 'https://github.com/sharkkhq/silphroad/releases/latest/download/version.json' -o "$upd_tmp1" \
                 || die 'cannot download version manifest from GitHub'
+            uc_label=GitHub
         else
             valid_origin "$uc_src" || die 'invalid HTTPS origin (expected https://host[:port])'
             curl -qfsS --proto =https --tlsv1.2 --connect-timeout 15 --max-time 60 \
                 "$uc_src/version.json" -o "$upd_tmp1" \
                 || die "cannot download $uc_src/version.json"
+            uc_label=$uc_src
         fi
         parse_manifest "$upd_tmp1"
         rm -f "$upd_tmp1"
         upd_tmp1=
-        echo "Available: $manifest_ver ($uc_src)"
+        echo "Available: $manifest_ver ($uc_label)"
         if [ "$uc_cur_sha" = "$manifest_sha" ]; then
             success 'Status: Up to date'
         else
@@ -483,7 +492,12 @@ if [ "$action" = update-check ]; then
 fi
 if [ "$action" = update-set-url ]; then
     [ "$control" != control ] || die 'administrator privileges required'
-    valid_origin "$target" || die 'invalid HTTPS origin (expected https://host[:port])'
+    if [ "$target" = --github ]; then
+        url_val=github
+    else
+        valid_origin "$target" || die 'invalid HTTPS origin (expected https://host[:port] or --github)'
+        url_val=$target
+    fi
     if [ -d /opt/silphroad ] && [ ! -d "$home" ]; then
         url_dir=/opt/silphroad
     else
@@ -494,11 +508,15 @@ if [ "$action" = update-set-url ]; then
     [ ! -L "$url_dir/update-url" ] && [ ! -d "$url_dir/update-url" ] || die "refusing to replace $url_dir/update-url"
     set_upd_traps
     upd_tmp1=$(mktemp "$url_dir/.update-url.XXXXXXXX") || die 'cannot write update-url'
-    printf '%s\n' "$target" > "$upd_tmp1" || die 'cannot write update-url'
+    printf '%s\n' "$url_val" > "$upd_tmp1" || die 'cannot write update-url'
     chmod 600 "$upd_tmp1" || die 'cannot set update-url permissions'
     mv -f "$upd_tmp1" "$url_dir/update-url" || die 'cannot install update-url'
     upd_tmp1=
-    echo "Update URL set to $target."
+    if [ "$url_val" = github ]; then
+        echo 'Update source set to GitHub Releases.'
+    else
+        echo "Update URL set to $url_val."
+    fi
     exit 0
 fi
 if [ "$action" = update-clear-url ]; then
@@ -509,6 +527,9 @@ if [ "$action" = update-clear-url ]; then
             rm -f "$uc_d/update-url"
         fi
     done
+    if [ ! -e "$home" ] && [ ! -L "$home" ] && [ ! -e /opt/silphroad ] && [ ! -L /opt/silphroad ]; then
+        mkdir -m 700 "$home" || die "cannot create $home"
+    fi
     echo 'Update URL cleared.'
     exit 0
 fi
@@ -553,15 +574,16 @@ if [ "$action" = update ] || [ "$action" = update-force ]; then
         upd_remote=1
         command -v curl >/dev/null || die 'missing curl'
         upd_tmp1=$(mktemp "$upd_stage_dir/.manifest.XXXXXXXX") || die 'cannot create temp file'
-        curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --connect-timeout 15 --max-time 60 \
+        curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --max-redirs 5 --connect-timeout 15 --max-time 60 \
             'https://github.com/sharkkhq/silphroad/releases/latest/download/version.json' -o "$upd_tmp1" \
             || die 'cannot download version manifest from GitHub'
         parse_manifest "$upd_tmp1"
         rm -f "$upd_tmp1"
         upd_tmp1=
         upd_rel=${manifest_url#/}
+        case $upd_rel in ''|*/*) die "invalid download URL in manifest: $manifest_url";; esac
         upd_tmp2=$(mktemp "$upd_stage_dir/.cand.XXXXXXXX") || die 'cannot create temp file'
-        curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --connect-timeout 15 --max-time 300 \
+        curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --max-redirs 5 --connect-timeout 15 --max-time 300 \
             "https://github.com/sharkkhq/silphroad/releases/latest/download/$upd_rel" -o "$upd_tmp2" \
             || die 'cannot download binary from GitHub'
     elif case $upd_src in https://*) true;; *) false;; esac; then
@@ -922,10 +944,13 @@ cd "$home"
 exec 9< .
 flock -n 9 || die 'another client command is running; interrupt any pending up and retry'
 if [ "$action" = down ] || [ "$action" = logout ]; then
+    if [ ! -f identity ] && [ ! -f node.key ] && [ ! -f assignment ] && [ ! -f "$unit" ]; then
+        die 'not registered; use silphroad up HOST'
+    fi
     if [ -f "$unit" ]; then systemctl disable --now "$service"; fi
     "$self" dns-cleanup || true
     if [ "$action" = logout ]; then
-        rm -f "$unit" node.key identity assignment silphroad .key .identity .assignment .client ssh_user.pub update-url
+        rm -f "$unit" node.key identity assignment silphroad .key .identity .assignment .client ssh_user.pub
         systemctl daemon-reload
         rm -f "$ssh_client_conf"
         if [ -e "$sshd_conf" ] && [ ! -d "$sshd_conf" ]; then
@@ -962,6 +987,7 @@ if [ "$action" = reup ]; then
     exit 0
 fi
 if [ "$action" = ssh-key ]; then
+    [ -f identity ] || die 'not registered; run silphroad up first'
     [ -n "$target" ] || die 'invalid SSH public key'
     [ "${#target}" = 68 ] || die 'invalid SSH public key'
     case $target in *[!A-Za-z0-9+/]*) die 'invalid SSH public key';; esac

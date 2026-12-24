@@ -127,6 +127,8 @@ cat > /opt/curl <<'EOF'
 set -euo pipefail
 printf '%s\n' "$*" >> /run/curl.log
 has_proto=0
+has_proto_redir=0
+has_location=0
 has_tls=0
 prev=""
 out_file=""
@@ -136,6 +138,7 @@ skip_next=0
 for a in "$@"; do
     if [[ $skip_next -eq 1 ]]; then
         if [[ "$prev" == "--proto" && "$a" == "=https" ]]; then has_proto=1; fi
+        if [[ "$prev" == "--proto-redir" && "$a" == "=https" ]]; then has_proto_redir=1; fi
         skip_next=0
         prev="$a"
         continue
@@ -156,6 +159,11 @@ for a in "$@"; do
             prev="$a"
             continue
             ;;
+        --proto-redir==https|--proto-redir=https)
+            has_proto_redir=1
+            prev="$a"
+            continue
+            ;;
         --proto-redir=*)
             prev="$a"
             continue
@@ -170,6 +178,9 @@ for a in "$@"; do
             fwd_args+=("$a")
             continue
             ;;
+        -*L*|--location)
+            has_location=1
+            ;;
     esac
     if [[ "$prev" == "-o" || "$prev" == "--output" ]]; then
         out_file="$a"
@@ -178,6 +189,9 @@ for a in "$@"; do
     case "$a" in
         https://road.example.com/*)
             fwd_args+=("http://127.0.0.1:8080/${a#https://road.example.com/}")
+            ;;
+        https://github.com/sharkkhq/silphroad/releases/latest/download/*)
+            fwd_args+=("http://127.0.0.1:8080/${a#https://github.com/sharkkhq/silphroad/releases/latest/download/}")
             ;;
         https://bad-sha.example.com/version.json)
             mode="bad_sha"
@@ -200,6 +214,9 @@ for a in "$@"; do
 done
 test "$has_proto" = 1 || { echo "stub curl: missing --proto =https" >&2; exit 2; }
 test "$has_tls" = 1 || { echo "stub curl: missing --tlsv1.2" >&2; exit 2; }
+if [[ "$has_location" = 1 ]]; then
+    test "$has_proto_redir" = 1 || { echo "stub curl: missing --proto-redir =https with -L" >&2; exit 2; }
+fi
 if [[ -n "$mode" ]]; then
     # Fetch JSON to stdout regardless of -o so we can tamper cleanly.
     json_args=()
@@ -305,6 +322,7 @@ sock=$(sed -n 's/^ListenStream=//p' "$socket_unit")
 operator=$(sed -n 's/^SocketUser=//p' "$socket_unit")
 handler=$(sed -n 's/^ExecStart=//p' /etc/systemd/system/silphroad-control@.service)
 systemd-socket-activate --accept --inetd -l "$sock" $handler 2>/opt/socket.log &
+sock_pid=$!
 wait_for test -S "$sock"
 chown "$operator" "$sock"
 chmod 600 "$sock"
@@ -442,13 +460,79 @@ cmp -s "$bin" /usr/local/bin/silphroad
 cmp -s "$bin" /var/lib/silphroad/silphroad
 test -e /run/restarted
 
-# Clear pinned URL and verify no-arg update fails with a clear message.
+# Clear pinned URL and verify no-arg update fails with a clear message and re-install preserves clear-url.
 /usr/local/bin/silphroad update --clear-url
 test ! -e /var/lib/silphroad/update-url
 reject /usr/local/bin/silphroad update
+"$bin" install nobody
+test ! -e /var/lib/silphroad/update-url
+reject setpriv --reuid="$operator" /usr/local/bin/silphroad update
+setpriv --reuid="$operator" /usr/local/bin/silphroad update --check | grep -Fq 'Source: none'
 
-# Pure invitation-based /opt/silphroad/silphroad + update-url + silphroad-mesh.service.
-rm -rf /var/lib/silphroad /usr/local/bin/silphroad /etc/systemd/system/silphroad-client.service
+# Root --set-url --github pins GitHub Releases; operator cannot set it; re-install preserves custom URL.
+reject setpriv --reuid="$operator" /usr/local/bin/silphroad update --set-url --github
+/usr/local/bin/silphroad update --set-url --github
+test "$(stat -c '%u:%a' /var/lib/silphroad/update-url)" = 0:600
+test "$(cat /var/lib/silphroad/update-url)" = github
+/usr/local/bin/silphroad update --set-url https://road.example.com
+"$bin" install nobody
+test "$(cat /var/lib/silphroad/update-url)" = 'https://road.example.com'
+
+# 8. Fresh CLI install remembers GitHub as default update source and enables argument-free operator update & check.
+kill "$sock_pid"
+wait "$sock_pid" || test $? = 143
+reset_cli() {
+    rm -rf /var/lib/silphroad /run/silphroad-client
+    rm -f /usr/local/bin/silphroad "$sock" "$socket_unit" \
+        /etc/systemd/system/silphroad-control@.service /etc/systemd/system/silphroad-client.service
+}
+reset_cli
+
+"$old_bin" install nobody
+test -d /var/lib/silphroad && test ! -L /var/lib/silphroad
+test "$(stat -c '%u:%a' /var/lib/silphroad)" = 0:700
+test -f /var/lib/silphroad/update-url && test ! -L /var/lib/silphroad/update-url
+test "$(stat -c '%u:%a' /var/lib/silphroad/update-url)" = 0:600
+test "$(cat /var/lib/silphroad/update-url)" = github
+
+handler=$(sed -n 's/^ExecStart=//p' /etc/systemd/system/silphroad-control@.service)
+systemd-socket-activate --accept --inetd -l "$sock" $handler 2>/opt/socket.log &
+sock_pid=$!
+wait_for test -S "$sock"
+chown "$operator" "$sock"
+chmod 600 "$sock"
+
+# Before registration, down/logout must fail without wiping update-url.
+reject setpriv --reuid="$operator" /usr/local/bin/silphroad down
+reject setpriv --reuid="$operator" /usr/local/bin/silphroad logout
+test "$(cat /var/lib/silphroad/update-url)" = github
+
+# Operator argument-free update --check and update work securely against GitHub Releases.
+gh_check=$(setpriv --reuid="$operator" /usr/local/bin/silphroad update --check)
+printf '%s\n' "$gh_check" | grep -Fq "CLI: $v_old"
+printf '%s\n' "$gh_check" | grep -Fq "Available: $v_new (GitHub)"
+printf '%s\n' "$gh_check" | grep -Fq 'Update available'
+reject setpriv --reuid=1001 /usr/local/bin/silphroad update --check
+reject setpriv --reuid=1001 /usr/local/bin/silphroad update
+
+gh_upd=$(setpriv --reuid="$operator" /usr/local/bin/silphroad update)
+printf '%s\n' "$gh_upd" | grep -Fq "Updated Silph Road: $v_old -> $v_new"
+cmp -s "$bin" /usr/local/bin/silphroad
+test "$(stat -c '%u:%a' /usr/local/bin/silphroad)" = 0:755
+setpriv --reuid="$operator" /usr/local/bin/silphroad update | grep -Fq 'Already up to date'
+
+# Pre-install --clear-url on a clean host is preserved by subsequent install.
+kill "$sock_pid"
+wait "$sock_pid" || test $? = 143
+reset_cli
+"$bin" update --clear-url
+test ! -e /var/lib/silphroad/update-url
+"$bin" install nobody
+test ! -e /var/lib/silphroad/update-url
+reject /usr/local/bin/silphroad update
+
+# 9. Dashboard /opt/silphroad install is preserved when CLI install runs afterward.
+reset_cli
 mkdir -m 700 /opt/silphroad
 cp "$old_bin" /opt/silphroad/silphroad
 chmod 700 /opt/silphroad/silphroad
@@ -465,6 +549,23 @@ WantedBy=multi-user.target
 EOF
 chmod 644 /etc/systemd/system/silphroad-mesh.service
 touch /run/mesh-enabled
+
+# Installing CLI alongside dashboard must not shadow /opt/silphroad/update-url with GitHub.
+"$old_bin" install nobody
+test ! -e /var/lib/silphroad/update-url
+handler=$(sed -n 's/^ExecStart=//p' /etc/systemd/system/silphroad-control@.service)
+systemd-socket-activate --accept --inetd -l "$sock" $handler 2>/opt/socket.log &
+sock_pid=$!
+wait_for test -S "$sock"
+chown "$operator" "$sock"
+chmod 600 "$sock"
+dash_check=$(setpriv --reuid="$operator" /usr/local/bin/silphroad update --check)
+printf '%s\n' "$dash_check" | grep -Fq "Available: $v_new (https://road.example.com)"
+kill "$sock_pid"
+wait "$sock_pid" || test $? = 143
+
+# Pure invitation-based /opt/silphroad/silphroad + update-url + silphroad-mesh.service update.
+reset_cli
 rm -f /run/mesh-restarted /run/systemctl.log
 mesh_upd_out=$(/opt/silphroad/silphroad update)
 printf '%s\n' "$mesh_upd_out" | grep -Fq "Updated Silph Road: $v_old -> $v_new"
@@ -473,6 +574,6 @@ test "$(stat -c '%u:%a' /opt/silphroad/silphroad)" = 0:700
 test -e /run/mesh-restarted
 grep -Fq 'restart silphroad-mesh.service' /run/systemctl.log
 
-echo 'PASS: versioning, MSG_VERSION sync, dashboard telemetry, update validation, rollback safety, operator boundary, local/mesh updates and release artifacts'
+echo 'PASS: versioning, MSG_VERSION sync, dashboard telemetry, update validation, rollback safety, operator boundary, GitHub default install, local/mesh updates and release artifacts'
 ISOLATED
 )"
