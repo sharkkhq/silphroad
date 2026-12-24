@@ -67,16 +67,21 @@ export struct Mesh
 	dir_expect: usize
 	dir_syncing: bool
 	dir_synced: bool
+	dir_files_dirty: bool
+	dir_deadline: u64
+	dir_page_retry: u64
+	dir_expires: u64
 	dir: directory.Directory
 	dir_stage: directory.Directory
 	local_has_host: bool
 	local_has_user: bool
 	local_host_key: [32]u8
 	local_user_key: [32]u8
-	ssh_pub_dirty: bool
+	ssh_pub_confirmed: bool
 	ssh_info_written: bool
 	last_ctrl_idx: u32
 	next_ssh_check: u64
+	next_ssh_pub: u64
 	dns_rx: [512]u8
 	dns_tx: [512]u8
 end
@@ -245,8 +250,18 @@ function _configure_os_dns(m: *Mesh)
 			a3[2] = &m.iface_name[0]
 			a3[3] = "false"
 			a3[4] = nil
-			if _run_cmd(rctl, &a1[0], m.envp) and _run_cmd(rctl, &a2[0], m.envp) and _run_cmd(rctl, &a3[0], m.envp) then
-				m.use_hosts = false
+			if _run_cmd(rctl, &a1[0], m.envp) then
+				if _run_cmd(rctl, &a2[0], m.envp) and _run_cmd(rctl, &a3[0], m.envp) then
+					m.use_hosts = false
+					directory.clean_hosts_file("/etc/hosts")
+				else
+					local rev: [4]*const u8
+					rev[0] = rctl
+					rev[1] = "revert"
+					rev[2] = &m.iface_name[0]
+					rev[3] = nil
+					_run_cmd(rctl, &rev[0], m.envp)
+				end
 			end
 		end
 	end
@@ -299,10 +314,44 @@ function _read_pub_key(path: *const u8, out_key: *u8): bool
 	return directory.parse_ed25519_pub(&buf[0], n as usize, out_key)
 end
 
+function _write_ssh_info(m: *Mesh)
+	local info: [4]u8
+	local host_pub = m.ssh_pub_confirmed and m.local_has_host
+	local user_pub = m.ssh_pub_confirmed and m.local_has_user
+	info[0] = 48
+	if host_pub then info[0] = 49 end
+	info[1] = 32
+	info[2] = 48
+	if user_pub then info[2] = 49 end
+	info[3] = 10
+	_write_atomic("ssh.info", "ssh.info.new", &info[0], 4)
+	m.ssh_info_written = true
+end
+
+function _flush_dir_files(m: *Mesh)
+	local ok = directory.write_peers(&m.dir, "peers")
+	if not directory.write_known_hosts(&m.dir, m.slot, "known_hosts") then ok = false end
+	if not directory.write_authorized_keys(&m.dir, m.slot, "authorized_keys") then ok = false end
+	if m.use_hosts then
+		if not directory.update_hosts_file(&m.dir, "/etc/hosts") then ok = false end
+	end
+	m.dir_files_dirty = not ok
+end
+
+function _self_keys_confirmed(m: *const Mesh, d: *const directory.Directory): bool
+	local e = &d.entries[m.slot]
+	if e.has_host_key ~= m.local_has_host or e.has_user_key ~= m.local_has_user then return false end
+	if m.local_has_host and not mem.eq(&e.host_key[0], &m.local_host_key[0], 32) then return false end
+	if m.local_has_user and not mem.eq(&e.user_key[0], &m.local_user_key[0], 32) then return false end
+	return true
+end
+
 function _sync_local_ssh_keys(m: *Mesh, now: u64)
 	if m.control.current.local_index ~= 0 and m.control.current.local_index ~= m.last_ctrl_idx then
 		m.last_ctrl_idx = m.control.current.local_index
-		m.ssh_pub_dirty = true
+		m.ssh_pub_confirmed = false
+		m.next_ssh_pub = 0
+		_write_ssh_info(m)
 	end
 	if now >= m.next_ssh_check then
 		m.next_ssh_check = now + 2000
@@ -316,27 +365,33 @@ function _sync_local_ssh_keys(m: *Mesh, now: u64)
 			(h_ok and not mem.eq(&h_key[0], &m.local_host_key[0], 32)) or
 			(u_ok and not mem.eq(&u_key[0], &m.local_user_key[0], 32))
 		if changed or not m.ssh_info_written then
+			local had_user = m.local_has_user
 			m.local_has_host = h_ok
 			m.local_has_user = u_ok
 			if h_ok then mem.copy(&m.local_host_key[0], &h_key[0], 32) else mem.zero(&m.local_host_key[0], 32) end
 			if u_ok then mem.copy(&m.local_user_key[0], &u_key[0], 32) else mem.zero(&m.local_user_key[0], 32) end
-			local info: [4]u8
-			info[0] = 48
-			if m.local_has_host then info[0] = 49 end
-			info[1] = 32
-			info[2] = 48
-			if m.local_has_user then info[2] = 49 end
-			info[3] = 10
-			_write_atomic("ssh.info", "ssh.info.new", &info[0], 4)
-			m.ssh_info_written = true
-			if changed then m.ssh_pub_dirty = true end
+			if changed then
+				m.ssh_pub_confirmed = false
+				m.next_ssh_pub = 0
+				if u_ok and not had_user and m.dir_synced then
+					// Prompt fast confirmation when the user first publishes a key.
+					m.next_map = now + 250
+				end
+			end
+			_write_ssh_info(m)
 		end
 	end
-	if m.ssh_pub_dirty and now < m.control.expires then
-		local msg: [directory.SSH_PUB_SIZE]u8
-		local n = directory.encode_ssh_pub(&msg[0], m.local_has_host, &m.local_host_key[0], m.local_has_user, &m.local_user_key[0])
-		if n == directory.SSH_PUB_SIZE and control(m, &msg[0], directory.SSH_PUB_SIZE) then
-			m.ssh_pub_dirty = false
+	if not m.ssh_pub_confirmed and now >= m.next_ssh_pub and now < m.control.expires then
+		if not m.local_has_host and not m.local_has_user and m.dir_synced and _self_keys_confirmed(m, &m.dir) then
+			m.ssh_pub_confirmed = true
+			_write_ssh_info(m)
+		elseif m.local_has_host or m.local_has_user or (m.dir_synced and not _self_keys_confirmed(m, &m.dir)) then
+			local msg: [directory.SSH_PUB_SIZE]u8
+			local n = directory.encode_ssh_pub(&msg[0], m.local_has_host, &m.local_host_key[0], m.local_has_user, &m.local_user_key[0])
+			if n == directory.SSH_PUB_SIZE then
+				control(m, &msg[0], directory.SSH_PUB_SIZE)
+			end
+			m.next_ssh_pub = now + 2000
 		end
 	end
 end
@@ -348,17 +403,41 @@ function tick(m: *Mesh, now: u64): bool
 		m.map_timeout = 0
 	end
 	if not send_hub(m, peer.tick(&m.control, now, &m.outer[2])) then return false end
-	if m.service then _sync_local_ssh_keys(m, now) end
+	if m.service then
+		if m.dir_synced and m.dir_expires ~= 0 and now >= m.dir_expires then
+			directory.clear(&m.dir)
+			m.dir_synced = false
+			m.dir_expires = 0
+			m.ssh_pub_confirmed = false
+			m.next_ssh_pub = 0
+			_write_ssh_info(m)
+			m.dir_files_dirty = true
+		end
+		if m.dir_files_dirty then _flush_dir_files(m) end
+		_sync_local_ssh_keys(m, now)
+		if m.dir_syncing and m.dir_expect > 0 and now < m.dir_deadline and now >= m.dir_page_retry and now < m.control.expires then
+			local req: [16]u8
+			req[0] = directory.MSG_DIR
+			req[1] = m.dir_expect as u8
+			mem.copy(&req[2], &m.names_nonce[0], 14)
+			control(m, &req[0], 16)
+			m.dir_page_retry = now + 1000
+		end
+	end
 	local refresh = now >= m.next_map and now < m.control.expires
 	if refresh then
 		m.next_map = now + 5000
 		if m.service then
 			m.roster[0] = 3
 			if random.fill_bytes(&m.roster[2], 14) ~= 0 or not control(m, &m.roster[0], 16) then return false end
-			mem.copy(&m.names_nonce[0], &m.roster[2], 14)
-			m.dir_expect = 0
-			m.dir_syncing = true
-			directory.clear(&m.dir_stage)
+			if not m.dir_syncing or now >= m.dir_deadline then
+				mem.copy(&m.names_nonce[0], &m.roster[2], 14)
+				m.dir_expect = 0
+				m.dir_syncing = true
+				m.dir_deadline = now + 15000
+				m.dir_page_retry = now + 1000
+				directory.clear(&m.dir_stage)
+			end
 		end
 	end
 	local i: usize = 0
@@ -438,7 +517,10 @@ function incoming(m: *Mesh, now: u64, buf: *u8): bool
 		if reply > 0 then
 			m.next_map = 0
 			m.map_timeout = now + 11000
-			if m.service then m.ssh_pub_dirty = true end
+			if m.service then
+				m.ssh_pub_confirmed = false
+				m.next_ssh_pub = 0
+			end
 		end
 		return send_hub(m, reply)
 	end
@@ -465,16 +547,21 @@ function incoming(m: *Mesh, now: u64, buf: *u8): bool
 		if directory.decode_dir_page(&m.plain[0], len as usize, &m.names_nonce[0], m.dir_expect, &m.dir_stage, &next_slot) then
 			if next_slot == directory.DIR_COMPLETE then
 				m.dir_syncing = false
+				m.dir_expires = now + 30000
+				local was_confirmed = m.ssh_pub_confirmed
+				m.ssh_pub_confirmed = _self_keys_confirmed(m, &m.dir_stage)
+				if m.ssh_pub_confirmed ~= was_confirmed or not m.ssh_info_written then
+					_write_ssh_info(m)
+				end
 				if not m.dir_synced or not directory.equal(&m.dir, &m.dir_stage) then
 					mem.copy(&m.dir as *u8, &m.dir_stage as *const u8, sizeof(directory.Directory))
 					m.dir_synced = true
-					directory.write_peers(&m.dir, "peers")
-					directory.write_known_hosts(&m.dir, m.slot, "known_hosts")
-					directory.write_authorized_keys(&m.dir, m.slot, "authorized_keys")
-					if m.use_hosts then directory.update_hosts_file(&m.dir, "/etc/hosts") end
+					m.dir_files_dirty = true
+					_flush_dir_files(m)
 				end
 			elseif (next_slot as usize) < state.SLOTS then
 				m.dir_expect = next_slot as usize
+				m.dir_page_retry = now + 1000
 				local req: [16]u8
 				req[0] = directory.MSG_DIR
 				req[1] = next_slot

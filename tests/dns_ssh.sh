@@ -279,28 +279,29 @@ function query(txid, name, qtype) {
 })();
 NODE
 
-# 4. Verify operator SSH enable/disable security boundary!
+# 4. Real cold-start end-to-end SSH over the Road via `silphroad ssh` with leading SSH flags!
+# No ~/.ssh/id_ed25519, no ~/.ssh/known_hosts, no ssh-copy-id, and no pre-waiting!
+test ! -e /opt/home/silphop/.ssh/id_ed25519
+test ! -e /opt/home/silphop/.ssh/known_hosts
+test ! -e /opt/home/silphop/.ssh/authorized_keys
+test ! -e /var/lib/silphroad/ssh_user.pub
+ssh_out=$(op_cmd ssh -o BatchMode=yes -o StrictHostKeyChecking=yes silphop@laptop echo road-ssh-ok </dev/null)
+test "$ssh_out" = 'road-ssh-ok'
+test -f /opt/home/silphop/.ssh/id_ed25519.pub
+test -f /var/lib/silphroad/ssh_user.pub
+grep -Fq 'from="10.10.0.1" ssh-ed25519 ' /opt/laptop_run/authorized_keys
+grep -Fq 'workstation.road' /opt/laptop_run/authorized_keys
+echo 'PASS: cold-start zero-password, verified-host-key silphroad ssh over encrypted Road tunnel'
+
+# 5. Verify operator SSH enable/disable security boundary and status!
 reject op_cmd ssh enable root
 reject op_cmd ssh enable silphop2
 op_cmd ssh enable | grep -Fq 'Road SSH enabled for silphop'
 test -f /etc/ssh/sshd_config.d/50-silphroad.conf
 grep -Fq 'Match Address 10.10.0.0/24 User silphop' /etc/ssh/sshd_config.d/50-silphroad.conf
 sshd -t
-test -f /opt/home/silphop/.ssh/id_ed25519.pub
-test -f /var/lib/silphroad/ssh_user.pub
 op_cmd ssh status | grep -Fq 'Incoming Road SSH: Enabled (user silphop)'
-
-# Wait for workstation's SSH user key to propagate through Hub into laptop's authorized_keys!
-wait_for grep -Fq 'from="10.10.0.1" ssh-ed25519 ' /opt/laptop_run/authorized_keys
-grep -Fq 'workstation.road' /opt/laptop_run/authorized_keys
-
-# 5. Real end-to-end SSH over the Road via `silphroad ssh` (zero password, zero host-key prompt, strict check)!
-# Note: silphop has NO ~/.ssh/known_hosts and NO manual authorized_keys on laptop.
-test ! -e /opt/home/silphop/.ssh/known_hosts
-test ! -e /opt/home/silphop/.ssh/authorized_keys
-ssh_out=$(op_cmd ssh silphop@laptop echo road-ssh-ok </dev/null)
-test "$ssh_out" = 'road-ssh-ok'
-echo 'PASS: zero-password, verified-host-key silphroad ssh over encrypted Road tunnel'
+op_cmd ssh status | grep -Fq 'host key published, user key published'
 
 # Also test ssh disable cleans drop-in.
 op_cmd ssh disable | grep -Fq 'Road SSH disabled.'

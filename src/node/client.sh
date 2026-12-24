@@ -130,8 +130,38 @@ if [ "$action" = status ]; then
 fi
 if [ "$action" = ssh-disable ]; then
     [ -z "$target" ] || die 'ssh disable takes no argument'
-    if [ -e "$sshd_conf" ] && [ ! -d "$sshd_conf" ]; then rm -f "$sshd_conf"; fi
-    if command -v sshd >/dev/null 2>&1 && sshd -t 2>/dev/null; then reload_sshd; fi
+    if [ -d "$sshd_conf" ]; then die "refusing to remove directory $sshd_conf"; fi
+    sshd_backup=
+    if [ -e "$sshd_conf" ] || [ -L "$sshd_conf" ]; then
+        if [ -f "$sshd_conf" ] && [ ! -L "$sshd_conf" ]; then
+            sshd_backup=$(mktemp "$sshd_conf.prev.XXXXXXXX") || die 'cannot back up sshd configuration'
+            if ! cp -p "$sshd_conf" "$sshd_backup"; then
+                rm -f "$sshd_backup"
+                die 'cannot back up sshd configuration'
+            fi
+        fi
+        rm -f "$sshd_conf" || { if [ -n "$sshd_backup" ]; then rm -f "$sshd_backup"; fi; die 'cannot remove sshd configuration'; }
+    fi
+    if command -v sshd >/dev/null 2>&1; then
+        if ! sshd -t; then
+            if [ -n "$sshd_backup" ]; then mv -f "$sshd_backup" "$sshd_conf" || rm -f "$sshd_backup"; fi
+            die 'sshd configuration check failed after disable; restored previous configuration'
+        fi
+        if command -v systemctl >/dev/null 2>&1; then
+            if systemctl is-active --quiet sshd.service 2>/dev/null; then
+                if ! systemctl reload sshd.service; then
+                    if [ -n "$sshd_backup" ]; then mv -f "$sshd_backup" "$sshd_conf" || rm -f "$sshd_backup"; fi
+                    die 'cannot reload sshd; restored previous configuration'
+                fi
+            elif systemctl is-active --quiet ssh.service 2>/dev/null; then
+                if ! systemctl reload ssh.service; then
+                    if [ -n "$sshd_backup" ]; then mv -f "$sshd_backup" "$sshd_conf" || rm -f "$sshd_backup"; fi
+                    die 'cannot reload sshd; restored previous configuration'
+                fi
+            fi
+        fi
+    fi
+    if [ -n "$sshd_backup" ]; then rm -f "$sshd_backup"; fi
     echo 'Road SSH disabled.'
     exit 0
 fi
@@ -162,9 +192,20 @@ if [ "$action" = ssh-enable ]; then
     command -v sshd >/dev/null 2>&1 || die 'openssh server (sshd) is not installed'
     [ -d "$sshd_dir" ] && [ ! -L "$sshd_dir" ] || die "/etc/ssh/sshd_config.d not found"
     [ -w "$sshd_dir" ] || die '/etc/ssh/sshd_config.d is not writable'
+    [ ! -d "$sshd_conf" ] || die "refusing to replace directory $sshd_conf"
     if [ ! -f /etc/ssh/ssh_host_ed25519_key.pub ]; then
         command -v ssh-keygen >/dev/null 2>&1 || die 'missing SSH host key and ssh-keygen'
-        ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key || die 'cannot generate SSH host key'
+        if [ -f /etc/ssh/ssh_host_ed25519_key ]; then
+            pub_tmp=$(mktemp /etc/ssh/ssh_host_ed25519_key.pub.XXXXXXXX) || die 'cannot derive SSH host public key'
+            if ! ssh-keygen -y -f /etc/ssh/ssh_host_ed25519_key > "$pub_tmp" || ! chmod 644 "$pub_tmp"; then
+                rm -f "$pub_tmp"
+                die 'cannot derive SSH host public key'
+            fi
+            mv -f "$pub_tmp" /etc/ssh/ssh_host_ed25519_key.pub || { rm -f "$pub_tmp"; die 'cannot install SSH host public key'; }
+        else
+            ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key || die 'cannot generate SSH host key'
+            chmod 644 /etc/ssh/ssh_host_ed25519_key.pub || true
+        fi
     fi
     write_ssh_client_conf
     sshd_tmp=$(mktemp "$sshd_conf.XXXXXXXX") || die 'cannot create sshd configuration'
@@ -180,32 +221,35 @@ if [ "$action" = ssh-enable ]; then
             die 'cannot back up sshd configuration'
         fi
     fi
+    restore_sshd_conf() {
+        if [ -n "$sshd_backup" ]; then mv -f "$sshd_backup" "$sshd_conf" || rm -f "$sshd_backup"
+        else rm -f "$sshd_conf"
+        fi
+    }
     if ! mv -f "$sshd_tmp" "$sshd_conf"; then
         rm -f "$sshd_tmp" "$sshd_backup"
         die 'cannot install sshd configuration'
     fi
     if ! sshd -t; then
-        if [ -n "$sshd_backup" ]; then mv -f "$sshd_backup" "$sshd_conf" || rm -f "$sshd_backup"
-        else rm -f "$sshd_conf"
-        fi
+        restore_sshd_conf
         die 'sshd configuration check failed'
     fi
-    if [ -n "$sshd_backup" ]; then rm -f "$sshd_backup"; fi
     if command -v systemctl >/dev/null 2>&1; then
         if systemctl is-active --quiet sshd.service 2>/dev/null; then
-            systemctl reload sshd.service || die 'cannot reload sshd'
+            if ! systemctl reload sshd.service; then restore_sshd_conf; die 'cannot reload sshd'; fi
         elif systemctl is-active --quiet ssh.service 2>/dev/null; then
-            systemctl reload ssh.service || die 'cannot reload sshd'
+            if ! systemctl reload ssh.service; then restore_sshd_conf; die 'cannot reload sshd'; fi
         elif systemctl list-unit-files sshd.service 2>/dev/null | grep -q '^sshd\.service'; then
-            systemctl enable --now sshd.service || die 'cannot start sshd'
+            if ! systemctl enable --now sshd.service; then restore_sshd_conf; die 'cannot start sshd'; fi
         elif systemctl list-unit-files ssh.service 2>/dev/null | grep -q '^ssh\.service'; then
-            systemctl enable --now ssh.service || die 'cannot start sshd'
+            if ! systemctl enable --now ssh.service; then restore_sshd_conf; die 'cannot start sshd'; fi
         else
             echo 'Configured sshd; start sshd manually if not using systemd'
         fi
     else
         echo 'Configured sshd; start sshd manually if not using systemd'
     fi
+    if [ -n "$sshd_backup" ]; then rm -f "$sshd_backup"; fi
     echo "Road SSH enabled for $ssh_user (10.10.0.0/24 only)."
     exit 0
 fi

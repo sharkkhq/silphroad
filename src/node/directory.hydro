@@ -25,7 +25,7 @@ export const SSH_ED25519_LINE_LEN: usize = 80 // "ssh-ed25519 " (12) + 68 base64
 const assert(SSH_PUB_SIZE % transport.PADDING == 0)
 const assert(DIR_HEADER_SIZE == 18)
 
-const HOSTS_EBUSY_MAX: usize = 262144
+const HOSTS_EBUSY_MAX: usize = 65536
 const PATH_BUF_CAP: usize = 4096
 const EPERM: i64 = -1
 const ENOENT: i64 = -2
@@ -823,29 +823,33 @@ function _mw_ip(w: *MemWriter, slot: usize)
 end
 
 // Safe in-place update when rename() returns EBUSY or the parent directory is
-// read-only (e.g. bind-mounted /etc/hosts in containers or unshare): builds
-// the complete new body in memory, writes at offset 0 without pre-truncating,
-// ftruncates to exact new size, and restores original bytes on write failure.
+// read-only (e.g. bind-mounted /etc/hosts in containers or unshare): keeps a
+// single O_RDWR | O_NOFOLLOW fd open across read and rewrite to avoid TOCTOU
+// and symlink following, writes without pre-truncating, ftruncates to exact
+// new size, and restores original bytes on write failure.
 function _overwrite_in_place(path: *const u8, d: *const Directory, add_block: bool): bool
 	local orig: [HOSTS_EBUSY_MAX]u8
 	local next_buf: [HOSTS_EBUSY_MAX]u8
-	local orig_fd = osfs.open_ro(path)
-	if orig_fd < 0 then return false end
+	local flags: i32 = (sys.O_RDWR | sys.O_NOFOLLOW | sys.O_CLOEXEC) as i32
+	local fd = osfs.openat(sys.AT_FDCWD as i32, path, flags, 0) as i64
+	if fd < 0 then return false end
 	local orig_len: usize = 0
 	while orig_len < HOSTS_EBUSY_MAX do
-		local got = osfs.read(orig_fd, &orig[orig_len], HOSTS_EBUSY_MAX - orig_len)
+		local got = osfs.read(fd, &orig[orig_len], HOSTS_EBUSY_MAX - orig_len)
 		if got == EINTR then continue end
 		if got < 0 then
-			osfs.close(orig_fd)
+			osfs.close(fd)
 			return false
 		end
 		if got == 0 then break end
 		orig_len += got as usize
 	end
 	local probe: [1]u8
-	local extra = osfs.read(orig_fd, &probe[0], 1)
-	osfs.close(orig_fd)
-	if extra ~= 0 then return false end
+	local extra = osfs.read(fd, &probe[0], 1)
+	if extra ~= 0 then
+		osfs.close(fd)
+		return false
+	end
 
 	local w: MemWriter
 	w.buf = &next_buf[0]
@@ -880,14 +884,20 @@ function _overwrite_in_place(path: *const u8, d: *const Directory, add_block: bo
 		end
 		pos = next_pos
 	end
-	if in_block or w.err then return false end
+	if in_block or w.err then
+		osfs.close(fd)
+		return false
+	end
 	if add_block then
 		if wrote_any and last_byte ~= 10 then _mw_byte(&w, 10) end
 		_mw_str(&w, "# BEGIN SILPHROAD\n")
 		local slot: usize = 0
 		while slot < state.SLOTS do
 			local e = &d.entries[slot]
-			if not _entry_name_ok(e) then return false end
+			if not _entry_name_ok(e) then
+				osfs.close(fd)
+				return false
+			end
 			if e.name_len > 0 then
 				_mw_ip(&w, slot)
 				_mw_byte(&w, 32)
@@ -900,17 +910,19 @@ function _overwrite_in_place(path: *const u8, d: *const Directory, add_block: bo
 		end
 		_mw_str(&w, "# END SILPHROAD\n")
 	end
-	if w.err then return false end
+	if w.err then
+		osfs.close(fd)
+		return false
+	end
 
-	local flags: i32 = (sys.O_RDWR | sys.O_CLOEXEC) as i32
-	local fd = osfs.openat(sys.AT_FDCWD as i32, path, flags, 0) as i64
-	if fd < 0 then return false end
-	local ok = _write_all(fd, &next_buf[0], w.used) and osfs.ftruncate(fd, w.used as u64) == 0 and osfs.flush(fd) == 0
+	local ok = osfs.seek(fd, 0, 0) == 0 and _write_all(fd, &next_buf[0], w.used) and osfs.ftruncate(fd, w.used as u64) == 0 and osfs.flush(fd) == 0
 	if not ok then
 		if osfs.seek(fd, 0, 0) == 0 then
-			_write_all(fd, &orig[0], orig_len)
-			osfs.ftruncate(fd, orig_len as u64)
-			osfs.flush(fd)
+			local _r = _write_all(fd, &orig[0], orig_len)
+			if _r then
+				osfs.ftruncate(fd, orig_len as u64)
+				osfs.flush(fd)
+			end
 		end
 		osfs.close(fd)
 		return false
@@ -919,7 +931,8 @@ function _overwrite_in_place(path: *const u8, d: *const Directory, add_block: bo
 end
 
 function _commit_hosts(path: *const u8, d: *const Directory, add_block: bool): bool
-	local src_fd = osfs.open_ro(path)
+	local ro_flags: i32 = (sys.O_NOFOLLOW | sys.O_CLOEXEC) as i32
+	local src_fd = osfs.openat(sys.AT_FDCWD as i32, path, ro_flags, 0) as i64
 	if src_fd == ENOENT then
 		if not add_block then return true end
 		src_fd = -1

@@ -95,7 +95,7 @@ function _hdr(resp: *const u8, n: isize, txid: u16, aa: bool, rcode: u8, ancount
 	if (resp[2] & 0x02) ~= 0 then return false end
 	local aa_on = (resp[2] & 0x04) ~= 0
 	if aa_on ~= aa then return false end
-	if (resp[3] & 0x80) == 0 then return false end
+	if (resp[3] & 0x80) ~= 0 then return false end
 	if (resp[3] & 0x0F) ~= rcode then return false end
 	if _u16(resp, 4) ~= 1 then return false end
 	if _u16(resp, 6) ~= ancount then return false end
@@ -196,7 +196,7 @@ export function run(): i64
 	if qlen ~= 31 then return 30 end
 	r = dns.handle_query(&d, &req[0], qlen, &resp[0], 512)
 	if not _hdr(&resp[0], r, 0x1234, true, dns.RCODE_OK, 1) then return 31 end
-	if resp[2] ~= 0x85 or resp[3] ~= 0x80 then return 32 end
+	if resp[2] ~= 0x85 or resp[3] ~= 0x00 then return 32 end
 	if not _same_question(&req[0], &resp[0], qlen) then return 33 end
 	if not _a_rr(&resp[0], r, qlen, 1) then return 34 end
 
@@ -247,7 +247,7 @@ export function run(): i64
 	r = dns.handle_query(&d, &req[0], qlen, &resp[0], 512)
 	if r ~= (qlen as isize) then return 50 end
 	if not _hdr(&resp[0], r, 0x0301, true, dns.RCODE_NXDOMAIN, 0) then return 51 end
-	if resp[2] ~= 0x85 or resp[3] ~= 0x83 then return 52 end
+	if resp[2] ~= 0x85 or resp[3] ~= 0x03 then return 52 end
 
 	qlen = _build_query(&req[0], 0x0302, "sub.jumpgate.road", strings.len("sub.jumpgate.road"), dns.QTYPE_A, dns.QCLASS_IN)
 	r = dns.handle_query(&d, &req[0], qlen, &resp[0], 512)
@@ -270,7 +270,7 @@ export function run(): i64
 	qlen = _build_query(&req[0], 0x0501, "example.com", strings.len("example.com"), dns.QTYPE_A, dns.QCLASS_IN)
 	r = dns.handle_query(&d, &req[0], qlen, &resp[0], 512)
 	if not _hdr(&resp[0], r, 0x0501, false, dns.RCODE_REFUSED, 0) then return 59 end
-	if resp[2] ~= 0x81 or resp[3] ~= 0x85 then return 60 end
+	if resp[2] ~= 0x81 or resp[3] ~= 0x05 then return 60 end
 	if r ~= (qlen as isize) then return 61 end
 
 	// Class ANY is accepted; a foreign class is REFUSED.

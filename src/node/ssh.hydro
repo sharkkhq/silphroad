@@ -11,6 +11,7 @@ import "std/mem.asm" as mem
 import "std/str.asm" as strings
 import "std/fmt.asm" as fmt
 import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as clock
 import "std/os/linux_proc.asm" as proc
 import "cli.asm" as cli
 import "control.asm" as control
@@ -143,11 +144,36 @@ function _run_keygen(envp: **const u8, key_path: *const u8): bool
 	args[7] = key_path
 	args[8] = nil
 	local out: [64]u8
-	local status: i32 = 0
+	local status: i32 = -1
 	local got = proc.spawn_capture(&exe[0], &args[0], envp, &out[0], 64, &status)
 	if got < 0 then return false end
-	local code = (((status as i64) >> 8) & 0xff)
-	return code == 0
+	return status == 0
+end
+
+// Derive missing ~/.ssh/id_ed25519.pub from an existing private key.
+function _derive_pub(envp: **const u8, key_path: *const u8, pub_path: *const u8): bool
+	local exe: [4096]u8
+	if _find_tool(envp, "ssh-keygen", "/usr/bin/ssh-keygen", &exe[0], 4096) == 0 then return false end
+	local args: [5]*const u8
+	args[0] = &exe[0]
+	args[1] = "-y"
+	args[2] = "-f"
+	args[3] = key_path
+	args[4] = nil
+	local out: [512]u8
+	local status: i32 = -1
+	local got = proc.spawn_capture(&exe[0], &args[0], envp, &out[0], 512, &status)
+	if got <= 0 or status ~= 0 then return false end
+	return osfs.write_file_all(pub_path, &out[0], got as usize) == 0
+end
+
+function _daemon_user_key_published(): bool
+	local info: [32]u8
+	local n = osfs.read_file_buf("/run/silphroad-client/ssh.info", &info[0], 32)
+	if n < 3 then return false end
+	local i: usize = 0
+	while i < (n as usize) and info[i] ~= 32 do i += 1 end
+	return i + 1 < (n as usize) and info[i + 1] == 49
 end
 
 // Publish a base64 Ed25519 key as `silphroad ssh-key KEY` in a child process so
@@ -167,10 +193,10 @@ function _publish_key(b64: *const u8, envp: **const u8): bool
 	args[2] = b64
 	args[3] = nil
 	local out: [64]u8
-	local status: i32 = 0
+	local status: i32 = -1
 	local got = proc.spawn_capture(&exe[0], &args[0], envp, &out[0], 64, &status)
 	if got < 0 then return false end
-	return (((status as i64) >> 8) & 0xff) == 0
+	return status == 0
 end
 
 // Ensure the caller's ~/.ssh/id_ed25519 exists and publish its base64 token.
@@ -188,11 +214,14 @@ function _sync_user_ssh_key(envp: **const u8, force: bool): i64
 	if not _concat(&pub_path[0], 1024, home, "/.ssh/id_ed25519.pub") then return -1 end
 
 	if osfs.file_exists(&pub_path[0]) == 0 then
-		if osfs.file_exists(&key_path[0]) ~= 0 then return -1 end
-		if osfs.is_dir(&ssh_dir[0]) ~= 1 then
-			if osfs.mkdir(&ssh_dir[0], 0x1c0) ~= 0 then return -1 end
+		if osfs.file_exists(&key_path[0]) ~= 0 then
+			if not _derive_pub(envp, &key_path[0], &pub_path[0]) then return -1 end
+		else
+			if osfs.is_dir(&ssh_dir[0]) ~= 1 then
+				if osfs.mkdir(&ssh_dir[0], 0x1c0) ~= 0 then return -1 end
+			end
+			if not _run_keygen(envp, &key_path[0]) then return -1 end
 		end
-		if not _run_keygen(envp, &key_path[0]) then return -1 end
 		if osfs.file_exists(&pub_path[0]) == 0 then return -1 end
 	end
 
@@ -209,9 +238,8 @@ function _sync_user_ssh_key(envp: **const u8, force: bool): i64
 
 	local cache_dir: [1024]u8
 	local cache_path: [1024]u8
-	if not _concat(&cache_dir[0], 1024, home, "/.cache") then return 0 end
-	if not _concat(&cache_path[0], 1024, home, "/.cache/silphroad-ssh.pub") then return 0 end
-	if not force then
+	local can_cache = _concat(&cache_dir[0], 1024, home, "/.cache") and _concat(&cache_path[0], 1024, home, "/.cache/silphroad-ssh.pub")
+	if not force and can_cache and _daemon_user_key_published() then
 		local cached: [72]u8
 		local cn = osfs.read_file_buf(&cache_path[0], &cached[0], 72)
 		if cn >= 68 then
@@ -221,10 +249,12 @@ function _sync_user_ssh_key(envp: **const u8, force: bool): i64
 
 	if not _publish_key(&b64[0], envp) then return -1 end
 
-	if osfs.is_dir(&cache_dir[0]) ~= 1 then
-		osfs.mkdir(&cache_dir[0], 0x1c0)
+	if can_cache then
+		if osfs.is_dir(&cache_dir[0]) ~= 1 then
+			osfs.mkdir(&cache_dir[0], 0x1c0)
+		end
+		osfs.write_file_all(&cache_path[0], &b64[0], 68)
 	end
-	osfs.write_file_all(&cache_path[0], &b64[0], 68)
 	return 1
 end
 
@@ -387,12 +417,39 @@ function _status(): i64
 	return 0
 end
 
+// Standard OpenSSH single-letter flags that take a separate value argument.
+function _flag_takes_arg(c: u8): bool
+	return c == 66 or c == 68 or c == 69 or c == 70 or c == 73 or c == 74 or
+		c == 76 or c == 79 or c == 80 or c == 81 or c == 82 or c == 83 or
+		c == 87 or c == 98 or c == 99 or c == 101 or c == 105 or c == 108 or
+		c == 109 or c == 111 or c == 112 or c == 119
+end
+
 function _connect(argc: u64, argv: **const u8, envp: **const u8): i64
-	local spec = argv[2]
-	if spec == nil then return cli.fail("usage: silphroad ssh [user@]HOST [SSH_ARGS...]\n") end
+	// Locate [user@]HOST after any leading OpenSSH flags (e.g. -v, -L, -o).
+	local dest_idx: usize = 2
+	while dest_idx < (argc as usize) do
+		local a = argv[dest_idx]
+		if a == nil then break end
+		local alen = strings.len(a)
+		if alen == 2 and a[0] == 45 and a[1] == 45 then
+			dest_idx += 1
+			break
+		end
+		if alen < 2 or a[0] ~= 45 then break end
+		if alen == 2 and _flag_takes_arg(a[1]) then
+			dest_idx += 2
+		else
+			dest_idx += 1
+		end
+	end
+	if dest_idx >= (argc as usize) or argv[dest_idx] == nil then
+		return cli.fail("usage: silphroad ssh [SSH_OPTS...] [user@]HOST [COMMAND...]\n")
+	end
+	local spec = argv[dest_idx]
 	local n = strings.len(spec)
 	if n == 0 or n > 240 or spec[0] == 45 then
-		return cli.fail("usage: silphroad ssh [user@]HOST [SSH_ARGS...]\n")
+		return cli.fail("usage: silphroad ssh [SSH_OPTS...] [user@]HOST [COMMAND...]\n")
 	end
 
 	local at: usize = 0
@@ -483,9 +540,23 @@ function _connect(argc: u64, argv: **const u8, envp: **const u8): i64
 		dest[peer.ip_len] = 0
 	end
 
-	if _sync_user_ssh_key(envp, false) == 1 then
-		local note = "silphroad: published your SSH key to the Road\n"
+	local sync_res = _sync_user_ssh_key(envp, false)
+	if sync_res == 1 then
+		local note = "silphroad: published your SSH key to the Road; syncing...\n"
 		osfs.write(2, note, strings.len(note))
+		// Wait for Hub confirmation (up to 6s) plus one peer roster interval (5s)
+		// so the first connection succeeds without manual retries.
+		local tries: usize = 0
+		while tries < 24 and not _daemon_user_key_published() do
+			clock.sleep_ns(250000000)
+			tries += 1
+		end
+		if _daemon_user_key_published() then
+			clock.sleep_ns(5000000000)
+		end
+	elseif sync_res < 0 then
+		local warn = "silphroad: note: could not publish local SSH key; continuing with ssh\n"
+		osfs.write(2, warn, strings.len(warn))
 	end
 
 	local ssh_exe: [4096]u8
@@ -524,9 +595,19 @@ function _connect(argc: u64, argv: **const u8, envp: **const u8): i64
 			end
 		end
 	end
+	// Forward any leading OpenSSH options before the destination.
+	local li: usize = 2
+	while li < dest_idx do
+		local a = argv[li]
+		if not (strings.len(a) == 2 and a[0] == 45 and a[1] == 45) then
+			args[k] = a
+			k += 1
+		end
+		li += 1
+	end
 	args[k] = &dest[0]
 	k += 1
-	local ai: usize = 3
+	local ai: usize = dest_idx + 1
 	while ai < (argc as usize) do
 		args[k] = argv[ai]
 		k += 1

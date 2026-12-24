@@ -82,7 +82,7 @@ export function parse_reverse_ipv4(name: *const u8, len: usize, slot_out: *usize
 	return true
 end
 
-// Error or NODATA response: QR=1, RA=1, RD echoed, ARCOUNT=0, no answers.
+// Error or NODATA response: QR=1, RA=0, RD echoed, ARCOUNT=0, no answers.
 function _error(req: *const u8, req_len: usize, out: *u8, cap: usize, rcode: u8, aa: bool): isize
 	local d: dns.DnsReplyDesc
 	mem.zero(&d as *u8, sizeof(dns.DnsReplyDesc))
@@ -100,16 +100,17 @@ function _error(req: *const u8, req_len: usize, out: *u8, cap: usize, rcode: u8,
 		flags = flags & 0xFB
 	end
 	out[2] = flags
+	out[3] = out[3] & 0x7F
 	return r
 end
 
-// 12-byte header (QR=1, AA=1, RD echoed, RA=1, RCODE=0) plus question copy.
+// 12-byte header (QR=1, AA=1, RD echoed, RA=0, RCODE=0) plus question copy.
 function _base(req: *const u8, out: *u8, cap: usize, qend: usize, ancount: u8): bool
 	if cap < qend or qend < 12 then return false end
 	out[0] = req[0]
 	out[1] = req[1]
 	out[2] = ((req[2] & 0x01) | 0x84) as u8
-	out[3] = 0x80
+	out[3] = 0x00
 	out[4] = 0
 	out[5] = 1
 	out[6] = 0
