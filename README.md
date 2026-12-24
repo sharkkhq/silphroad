@@ -36,11 +36,13 @@ Replace `road.example.com` with your hub's hostname or IP. Compare the **full hu
 
 ## Connect by name
 
-On v0.2.1, use `silphroad status` and `silphroad services` separately. Newer builds also support the overview and live view below.
+On v0.2.1, use `silphroad status` and `silphroad services` separately. The development build also includes live monitoring and [connection diagnostics](GUIDE.md#monitor-a-client).
 
 ```sh
 silphroad                # Devices, connection paths and shared services
 silphroad status --watch # Follow changes live
+silphroad ping desktop   # Check the encrypted path and latency
+silphroad doctor desktop # Troubleshoot a connection
 silphroad ssh desktop    # Connect to a permitted device named desktop
 ```
 

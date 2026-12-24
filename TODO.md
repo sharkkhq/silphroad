@@ -4,8 +4,8 @@ The goal: reach another device by name without knowing how the network works or 
 
 ## Next: everyday usability
 
-- [ ] **Diagnose a connection.** `silphroad doctor [peer]` checks the running version, TUN, routes, DNS, firewall capabilities, hub, peer path and advertised services. Separate observed failures from possible causes and suggest the next action. For Abra, distinguish an outdated client from a missing advertisement or an unreachable listener.
-- [ ] **Measure the Road itself.** `silphroad ping <peer>` reports authenticated round-trip time and direct or relayed path without relying on ICMP. Show path changes and timeouts.
+- [x] **Diagnose a connection.** `silphroad doctor [peer]` checks the running version, TUN, routes, DNS, firewall capabilities, hub, peer path and advertised services. Separate observed failures from possible causes and suggest the next action. For Abra, distinguish an outdated client from a missing advertisement or an unreachable listener.
+- [x] **Measure the Road itself.** `silphroad ping <peer>` reports authenticated round-trip time and direct or relayed path without relying on ICMP. Show path changes and timeouts.
 - [x] **Make status useful at a glance.** Show status and services with no arguments. Add `status --watch`, `logs --follow` and `logs --since`.
 - [ ] **Share diagnostics safely.** Add a diagnostic `report` that excludes secrets and redacts identifying details by default.
 - [x] **Remember the update source.** Persist GitHub or the originating dashboard at install time under root control. Make `update` and `update --check` work without flags and preserve explicit administrator choices.
@@ -13,7 +13,8 @@ The goal: reach another device by name without knowing how the network works or 
 - [x] **Install and join.** Accept an optional hub in the README one-liner while keeping verification and approval interactive.
 - [ ] **Complete the install lifecycle.** Check prerequisites and route conflicts before changing the system. Preserve key verification and approval. Add repair and uninstall that clean up integrations but keep identity unless `--purge` is explicit.
 - [ ] **Provision a hub in one command.** `hub init` sets up state, keys, policy and boot services, with optional dashboard and local device enrollment. Add status, restart, update, backup and restore. Back up before upgrades and retain low-level commands.
-- [ ] **Support scripts and shells.** Document stable `--json` output for status, devices and services so Abra need not parse terminal text. Add Bash, Zsh and Fish completion for commands, peers, services and profiles.
+- [x] **Support scripts.** Document stable `--json` output for status, devices and services so Abra need not parse terminal text.
+- [ ] **Shell completion.** Add Bash, Zsh and Fish completion for commands, peers, services and profiles.
 
 **First end-to-end check:** install on two clean machines, join by hostname, approve, find Abra, interrupt the connection, diagnose it, recover and update without editing configuration files.
 

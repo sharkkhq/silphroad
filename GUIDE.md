@@ -146,7 +146,7 @@ Connected service clients automatically receive permitted device names and SSH p
   - **Connection loss:** `silphroad ssh` and the installed `*.road` OpenSSH defaults allow 10 seconds to connect and check an unresponsive peer every 5 seconds. After three unanswered keepalives, OpenSSH exits to your local shell. Healthy idle sessions stay open. To disconnect immediately in an interactive session, press Enter, then type `~.`. Override defaults with `-o` before the destination.
   - **Inspect SSH status:** run `silphroad ssh status`.
 
-The systemd socket `/run/silphroad-control.sock` (0600) starts a short-lived root handler per command. Both ends verify the peer UID. Only `up`, `reup`, `down`, `status`, `logout`, `register` (preconfigured listeners), `update` (pinned source), `update-check`, `ssh-enable` (strictly for the operator's own UID), `ssh-disable`, and `ssh-key` (validated Ed25519 public key) are accepted; hub administration stays separate. To revoke operator access without stopping the tunnel, run `sudo systemctl disable --now silphroad-control.socket`. Reinstall to enable it again.
+The systemd socket `/run/silphroad-control.sock` (0600) starts a short-lived root handler per command. Both ends verify the peer UID. Only `up`, `reup`, `down`, `status`, `ping`, `logout`, `register` (preconfigured listeners), `update` (pinned source), `update-check`, `ssh-enable` (strictly for the operator's own UID), `ssh-disable`, and `ssh-key` (validated Ed25519 public key) are accepted; hub administration stays separate. To revoke operator access without stopping the tunnel, run `sudo systemctl disable --now silphroad-control.socket`. Reinstall to enable it again.
 
 Interactive setup uses Linux x86-64 or ARM64, root for installation, TUN, systemd, `/bin/sh`, standard utilities, `flock` and `getent` for hostnames. The shell integration is embedded in the executable; the tunnel needs no external helpers. State lives in `/var/lib/silphroad` (root only). One authenticated roster poll every five seconds replaces a request for each possible peer. Only individually validated maps authorize traffic. The assignment pins the version from the last `up`; later lease versions are tracked in memory. Use `silphroad logs` for service errors.
 
@@ -161,6 +161,30 @@ silphroad logs --follow        # Stream new entries until Ctrl-C
 ```
 
 Logs cover the interactive and invitation-based client units and use your existing system journal permissions. If you can't see system entries, ask an administrator to run `sudo silphroad logs` rather than granting general journal access.
+
+### Troubleshoot a peer
+
+```sh
+silphroad doctor          # Start with local health
+silphroad doctor laptop   # Check what this client knows about laptop
+silphroad ping laptop     # Test the encrypted path, not the application
+```
+
+`doctor` runs as your user. It reports the last fresh hub and path observations, not a new handshake. With a peer name or Road IP, it checks the route and, for a named device, system DNS. If that peer advertises Abra over TCP and the route uses the Road tunnel, it attempts a three-second TCP connection without sending application data. This checks the listener, not pairing or authentication. Missing optional tools (`ip`, `getent`, Python 3 for TCP) leave their checks unknown. A version mismatch is local; missing advertisements alone cannot identify a remote client version.
+
+`ping` sends four probes through the running managed client. Use the installed operator account or root (for an invitation install, `sudo /opt/silphroad/silphroad ping 10.10.0.2`). A successful Road ping means the peer answered over its authenticated tunnel. It doesn't mean Abra or SSH is listening. **Relay** is a working path through the hub, not an error. Ordinary `ping` can fail independently if the host firewall blocks ICMP. Update both clients before testing: older peers don't answer Road pings, even when other traffic works. The hub doesn't need an upgrade.
+
+### JSON snapshots for integrations
+
+Use `--json` instead of parsing terminal output. On success stdout is one JSON object with no terminal styling. Check the exit code before parsing and ignore additional fields. Slots are zero-based; `address` is the corresponding Road IPv4 address. JSON is an interchange format, not a configuration file.
+
+| Command | Fields |
+| --- | --- |
+| `silphroad status --json` | `software_version`, `protocol`, `service_version`, `hub_version`, `hub_connected`, `presence_fresh`, `dns` (`mode`, `address`, `port`), `peers` |
+| `silphroad services --json` | `available`, `services` (each has `slot`, `address`, `name`, `protocol` (`tcp` or `udp`), and numeric `port`) |
+| `silphroad [--dir PATH] devices --json` | Hub owner only: `id` and `version` as decimal strings, `policy`, `hub_online`, `presence_fresh`, `hub_version`, `members`, `invited` |
+
+`peers` contains active sessions with `slot`, `address`, nullable `name`, and `path` (`direct` or `relay`). Join services to peers by `slot` within the same Road. A missing or stale connection report gives `presence_fresh: false` and no active peers, not proof that every peer is offline. Versions from other processes can be `null`. Service availability describes the directory, not a successful TCP connection.
 
 ## Versioning and updates
 
