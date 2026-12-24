@@ -355,7 +355,7 @@
     const invitations = road.invited.length;
     els.roadCounts.textContent = `${approvedCount} approved · ${pendingCount} waiting for approval · ${invitations} unused invitation${invitations === 1 ? "" : "s"}`;
 
-    document.getElementById("up-command").textContent = "sudo ./silphroad up " + road.hub.replace(/:51800$/, "");
+    document.getElementById("up-command").textContent = "silphroad up " + road.hub.replace(/:51800$/, "");
     document.getElementById("setup-key").textContent = road.hub_key;
     if (road.hub) {
       els.hubEndpoint.textContent = road.hub;

@@ -17,6 +17,7 @@ make preview # local dashboard with disposable sample devices
 make test    # offline suite, no privileges needed
 make dashboard-test       # HTTP API with real Road state (test tools: Node.js 22+, flock)
 make up-integration       # isolated interactive onboarding, service restart, live traffic and removal (nft, systemd-analyze)
+make operator-integration # operator install and non-root onboarding (also needs --map-auto subuids/subgids, setpriv, systemd-socket-activate)
 make install-integration  # isolated installer, hub and TUN; requires Node.js, systemd-analyze, systemd-ask-password, curl, script
 make mesh-integration                       # hub, three nodes, NAT, relay, expiry and recovery
 make windows-test                           # Windows x64 Link tests; see tests/windows/README.md
@@ -47,8 +48,11 @@ silphroad hub 0.0.0.0:51800 < hub.key
 **On the new device:**
 
 ```sh
-sudo silphroad up jumpgate     # or: sudo silphroad up 74.208.170.85
+sudo ./build/silphroad install    # once, or sudo ./silphroad install after downloading
+silphroad up jumpgate             # or: silphroad up 74.208.170.85
 ```
+
+`install` copies the executable to `/usr/local/bin/silphroad` and authorizes one local operator, by default the user who invoked sudo. Use `sudo silphroad install USER` to change operators. Installing over an existing interactive client preserves its identity and running tunnel. Run `silphroad down` then `silphroad up` to switch a running tunnel to the new build. While waiting for approval, interrupt `up` with Ctrl-C before issuing another command that changes state. Only grant this role to someone you trust to disconnect the machine, change hubs and delete the local identity. Root can still run the client commands directly without installing the socket.
 
 Hostnames use the system IPv4 resolver; use `HOST:PORT` for a nonstandard port. **Compare the entire hub key** against the administrator's copy or the trusted HTTPS dashboard before typing `yes`. Discovery alone cannot authenticate a server. The client pins that key, creates its own private key locally, and shows its public key. Leave the terminal open.
 
@@ -63,9 +67,11 @@ silphroad approve workstation
 
 Compare the displayed key with the one on the device before confirming, or refresh the dashboard and approve there. Hostnames are self-reported labels, not proof of identity. The hub verifies possession of the key over an encrypted join session. A pending device cannot receive maps or relay traffic. Its reservation expires after ten minutes; retry `up` with the same key if needed. A Road allows 32 simultaneous interactive reservations and four new reservations per source bucket per minute, with separate per-source and global packet budgets. Shared addresses or hash collisions can share a limit. Invitations are never displaced. The hub itself is not a peer unless you run `up` there too, using a separate device identity.
 
-**After approval:** systemd starts `silphroad-client.service` and enables it for boot. `sudo silphroad status` reports the local address, recent hub connectivity and active peers by address and path. `sudo silphroad down` stops and disables the service without forgetting the identity; `sudo silphroad up` resumes it. `sudo silphroad logout` removes only the local installation and identity. To revoke access or dismiss a pending request, run `silphroad remove workstation` on the hub (`@0` selects slot 0 for unnamed devices). Removal clears grants in both directions; outstanding maps can remain valid for up to 30 seconds. `devices` reports **Connected** only with recent hub traffic; **Approved** alone makes no reachability claim.
+**After approval:** systemd starts `silphroad-client.service` and enables it for boot. `silphroad status` reports the local address, recent hub connectivity and active peers by address and path. `silphroad down` stops and disables the tunnel without forgetting the identity; `silphroad up` resumes it. `silphroad logout` removes the tunnel service and local identity but leaves the CLI and operator access installed. To revoke access or dismiss a pending request, run `silphroad remove workstation` on the hub (`@0` selects slot 0 for unnamed devices). Removal clears grants in both directions; outstanding maps can remain valid for up to 30 seconds. `devices` reports **Connected** only with recent hub traffic; **Approved** alone makes no reachability claim.
 
-Interactive setup uses Linux x86-64, root, TUN, systemd, `/bin/sh`, standard utilities, `flock` and `getent` for hostnames. The shell integration is embedded in the executable; the tunnel needs no external helpers. State lives in `/var/lib/silphroad` (root only). One authenticated roster poll every five seconds replaces a request for each possible peer. Only individually validated maps authorize traffic. The assignment pins the version from the last `up`; later lease versions are tracked in memory. Use `journalctl -u silphroad-client` for service errors.
+The systemd socket `/run/silphroad-control.sock` (0600) starts a short-lived root handler per command. Both ends verify the peer UID. Only `up`, `down`, `status` and `logout` are accepted; hub administration stays separate. To revoke operator access without stopping the tunnel, run `sudo systemctl disable --now silphroad-control.socket`. Reinstall to enable it again.
+
+Interactive setup uses Linux x86-64, root for installation, TUN, systemd, `/bin/sh`, standard utilities, `flock` and `getent` for hostnames. The shell integration is embedded in the executable; the tunnel needs no external helpers. State lives in `/var/lib/silphroad` (root only). One authenticated roster poll every five seconds replaces a request for each possible peer. Only individually validated maps authorize traffic. The assignment pins the version from the last `up`; later lease versions are tracked in memory. Use `journalctl -u silphroad-client` for service errors.
 
 ## Dashboard and one-command installation
 
