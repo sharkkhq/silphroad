@@ -6,6 +6,7 @@ main() {
     export LC_ALL
     umask 077
     [ "$#" -le 1 ] || { echo 'Usage: install.sh [HUB]' >&2; exit 1; }
+    command -v getent >/dev/null || { echo 'Missing required command: getent' >&2; exit 1; }
     hub=
     if [ "$#" -eq 1 ]; then
         hub=$1
@@ -27,8 +28,7 @@ main() {
                 for label do
                     case $label in -*|*-) invalid_host ;; esac
                     [ "${#label}" -le 63 ] || invalid_host
-                done
-                command -v getent >/dev/null || { echo 'Missing required command: getent' >&2; exit 1; } ;;
+                done ;;
             *)
                 [ "$#" -eq 4 ] || invalid_host
                 for octet do
@@ -51,13 +51,14 @@ main() {
         echo 'Run as the user who will manage Silph Road, without sudo.' >&2
         exit 1
     fi
-    for tool in curl sha256sum awk sudo systemctl; do
+    for tool in curl sha256sum awk sudo systemctl mktemp; do
         command -v "$tool" >/dev/null || { echo "Missing required command: $tool" >&2; exit 1; }
     done
 
     base=https://github.com/sharkkhq/silphroad/releases/latest/download
+    case ${HOME-} in /*) ;; *) echo 'Expected an absolute home directory.' >&2; exit 1 ;; esac
     dir=$(mktemp -d "$HOME/.silphroad-install.XXXXXXXX")
-    trap 'rm -f "$dir/SHA256SUMS" "$dir/$asset"; rmdir "$dir"' EXIT
+    trap 'cd /; rm -f "$dir/SHA256SUMS" "$dir/$asset"; rmdir "$dir"' EXIT
     trap 'exit 1' HUP INT TERM
     cd "$dir"
     echo "Downloading $asset from GitHub Releases..."

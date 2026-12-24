@@ -133,7 +133,7 @@ function run(node: *Node): i64
 end
 
 function usage(): *const u8
-	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch] | logs [--follow] [--since TIME] | logout | register NAME | services | firewall status|apply|cleanup | update [--check [SOURCE] | --force [SOURCE] | --set-url URL | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
+	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch] | logs [--follow] [--since TIME] | logout | register NAME | services | firewall status|apply|cleanup | update [--check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
 end
 
 function snapshot(envp: **const u8): i64
@@ -152,6 +152,7 @@ end
 
 function overview(watch: bool, envp: **const u8): i64
 	local redraw = watch and cli.terminal(envp, 1)
+	local started = false
 	while true do
 		if redraw then
 			local clear: [7]u8
@@ -161,11 +162,19 @@ function overview(watch: bool, envp: **const u8): i64
 			mem.copy(&clear[5], "[H", 2)
 			if osfs.write(1, &clear[0], 7) ~= 7 then return cli.fail("cannot redraw status\n") end
 		end
-		if snapshot(envp) ~= 0 then return 1 end
-		if not watch then break end
+		if snapshot(envp) ~= 0 or show_services() ~= 0 then
+			if not started then return 1 end
+			cli.print("Status unavailable; retrying...\n")
+		end
+		if not watch then return 0 end
+		started = true
 		if clock.sleep_ns(2000000000) < 0 then return cli.fail("cannot wait for refresh\n") end
 		if not redraw then cli.print("\n") end
 	end
+	return 0
+end
+
+function show_services(): i64
 	local fd = osfs.open_ro("/run/silphroad-client/services")
 	if fd == -2 then
 		cli.print("Services: unavailable\n")

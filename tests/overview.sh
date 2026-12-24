@@ -75,9 +75,19 @@ if command -v script >/dev/null; then
     TERM=xterm NO_COLOR= BIN="$bin" script -qc 'timeout 1 "$BIN" status --watch' /dev/null </dev/null > tty
     grep -Fq $'\033[2J\033[H' tty
 fi
-result=0
-timeout -s INT 3 "$bin" status --watch > actual || result=$?
-test "$result" = 124
-{ cat status; echo; cat status; } > expected
-diff -u expected actual
+# A partial state file during a restart must not end an established watch.
+mkdir -m700 /var/lib/silphroad
+timeout -s INT 12 "$bin" status --watch > actual &
+watch=$!
+wait_line() {
+    until grep -Fq "$1" actual; do kill -0 "$watch"; sleep 0.1; done
+}
+wait_line 'Not registered'
+: > /var/lib/silphroad/identity
+wait_line 'Status unavailable; retrying...'
+echo 'example.test pin workstation' > /var/lib/silphroad/identity
+wait_line 'workstation on example.test'
+kill -INT "$watch"
+wait "$watch" || test $? = 130
+if grep -q $'\033' actual; then exit 1; fi
 EOF
