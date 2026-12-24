@@ -55,7 +55,16 @@ struct JoinSession
 	status: u8
 end
 
+struct Budget
+	reset: u64
+	count: usize
+end
+
 struct Hub
+	public_key: [32]u8
+	global: Budget
+	sources: [256]Budget
+	creates: [256]Budget
 	private_key: [32]u8
 	socket: udp.UdpSocket
 	checked: u64
@@ -69,6 +78,21 @@ struct Hub
 end
 
 region text
+
+function _allow(b: *Budget, now: u64, period: u64, limit: usize): bool
+	if now >= b.reset then
+		b.reset = now + period
+		b.count = 0
+	end
+	if b.count >= limit then return false end
+	b.count += 1
+	return true
+end
+
+// Fixed buckets keep source accounting bounded even with spoofed IPs.
+function _source(ep: *const udp.UdpAddr): usize
+	return (ep.ip[0] ^ ep.ip[1] ^ ep.ip[2] ^ ep.ip[3]) as usize
+end
 
 function _rd32(p: *const u8, off: usize): u32
 	local v: u32 = p[off] as u32
@@ -227,13 +251,8 @@ function _status_from_state(result: i64): u8
 	return join.STATUS_DENIED
 end
 
-// Serialize join redemption with the local Road CLI: lock the directory, reload
-// under the lock, enroll at most once, save, and never auto-approve the member.
-function _perform_join(hub: *Hub, road_id: u64, slot: usize, key: *const u8, invitation: *const u8, endpoint: *const udp.UdpAddr): u8
-	if road_id == 0 or road_id ~= hub.state.road_id or slot >= state.SLOTS or
-		key == nil or invitation == nil or endpoint == nil then
-		return join.STATUS_DENIED
-	end
+// Serialize enrollment with CLI/dashboard writes without stalling relay traffic.
+function _perform_join(hub: *Hub, slot: usize, key: *const u8, invitation: *const u8, endpoint: *const udp.UdpAddr, name_len: usize, assigned: *usize): u8
 	local now_sec = clock.clock_realtime_ns() / 1000000000
 	if now_sec == 0 or now_sec < hub.checked then
 		return join.STATUS_STATE
@@ -243,7 +262,7 @@ function _perform_join(hub: *Hub, road_id: u64, slot: usize, key: *const u8, inv
 		return join.STATUS_IO
 	end
 	defer osfs.close(dir)
-	if osfs.flock(dir, osfs.LOCK_EX) ~= 0 then
+	if osfs.flock(dir, osfs.LOCK_EX | osfs.LOCK_NB) ~= 0 then
 		return join.STATUS_IO
 	end
 	local s: state.State
@@ -255,9 +274,16 @@ function _perform_join(hub: *Hub, road_id: u64, slot: usize, key: *const u8, inv
 	if s.road_id ~= hub.state.road_id or s.version < hub.state.version then
 		return join.STATUS_STATE
 	end
-	local result = state.enroll(&s, slot, invitation, key, endpoint)
+	local before = s.version
+	local result: i64 = state.ERR_INVALID
+	if name_len ~= 0 then
+		result = state.register_node(&s, &hub.plain[2], name_len, key, endpoint, now_sec, hub.plain[0] == join.REGISTER, assigned)
+		if s.version ~= before and not _allow(&hub.creates[_source(endpoint)], clock.clock_monotonic_ns() / 1000000, 60000, 4) then return join.STATUS_DENIED end
+	else
+		result = state.enroll(&s, slot, invitation, key, endpoint)
+	end
 	local status = _status_from_state(result)
-	if result == state.OK then
+	if result == state.OK and s.version ~= before then
 		if not store.save(dir, &s) then
 			return join.STATUS_IO
 		end
@@ -278,6 +304,22 @@ function _send_join_result(hub: *Hub, js: *JoinSession, origin: *const udp.UdpAd
 end
 
 function _handle_join_control(hub: *Hub, js: *JoinSession, origin: *const udp.UdpAddr, plain_len: usize)
+	if hub.plain[0] == join.REGISTER or hub.plain[0] == join.LOOKUP then
+		local size = join.registration_name(&hub.plain[0], plain_len)
+		if size == 0 or mem.eq(&js.node_key[0], &hub.public_key[0], 32) then return end
+		local assigned: usize = 0
+		local rc = _perform_join(hub, 0, &js.node_key[0], nil, origin, size, &assigned)
+		if rc == join.STATUS_IO then return end
+		if rc ~= join.STATUS_OK then
+			_send_join_result(hub, js, origin, rc)
+			return
+		end
+		local result: [32]u8
+		join.assignment(&result[0], &hub.state, assigned)
+		local n = transport.seal(&js.link.current, &result[0], 32, &hub.tx[0], transport.MTU)
+		_send_raw(hub, origin, &hub.tx[0], n)
+		return
+	end
 	if js.done then
 		mem.secure_zero(&hub.plain[0], transport.MAX_PAYLOAD)
 		_send_join_result(hub, js, origin, js.status)
@@ -295,8 +337,8 @@ function _handle_join_control(hub: *Hub, js: *JoinSession, origin: *const udp.Ud
 		not mem.ct_eq(&public_key[0], &js.node_key[0], 32) or
 		not mem.ct_eq(&public_key[0], &js.link.public_peer[0], 32) then
 		status = join.STATUS_KEY
-	else
-		status = _perform_join(hub, road_id, slot, &public_key[0], &invitation[0], origin)
+	elseif road_id == hub.state.road_id then
+		status = _perform_join(hub, slot, &public_key[0], &invitation[0], origin, 0, nil)
 	end
 	mem.secure_zero(&hub.plain[0], transport.MAX_PAYLOAD)
 	js.done = true
@@ -495,6 +537,14 @@ end
 
 function _handle_datagram(hub: *Hub, now: u64, n: usize, origin: *const udp.UdpAddr)
 	if n < 1 then return end
+	if hub.rx[0] == join.DISCOVER or hub.rx[0] == join.PREFIX_TAG then
+		if not _allow(&hub.sources[_source(origin)], now, 1000, 32) or not _allow(&hub.global, now, 1000, 256) then return end
+	end
+	if hub.rx[0] == join.DISCOVER and n == 49 then
+		mem.copy(&hub.rx[17], &hub.public_key[0], 32)
+		_send_raw(hub, origin, &hub.rx[0], 49)
+		return
+	end
 	if hub.rx[0] == join.PREFIX_TAG then
 		_handle_join_datagram(hub, now, n, origin)
 		return
@@ -533,8 +583,7 @@ export function run(bind_text: *const u8): i64
 	local hub: Hub
 	mem.zero(&hub as *u8, sizeof(Hub))
 	defer mem.secure_zero(&hub as *u8, sizeof(Hub))
-	local hub_pub: [32]u8
-	if not cli.read_key(&hub.private_key[0]) or not x25519.pubkey(&hub_pub[0], &hub.private_key[0]) then
+	if not cli.read_key(&hub.private_key[0]) or not x25519.pubkey(&hub.public_key[0], &hub.private_key[0]) then
 		return cli.fail("invalid hub private key on stdin\n")
 	end
 	local now_rt = clock.clock_realtime_ns() / 1000000000

@@ -128,6 +128,8 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	if argc >= 2 and strings.eq(argv[1], "road") then return admin.run(argc, argv) end
 	if argc == 4 and strings.eq(argv[1], "discover") then return discovery.discover(argv[2], argv[3]) end
 	if argc == 3 and strings.eq(argv[1], "hub") then return hub.run(argv[2]) end
+	if argc == 3 and strings.eq(argv[1], "hub-key") then return join.discover(argv[2]) end
+	if argc == 5 and (strings.eq(argv[1], "request") or strings.eq(argv[1], "lookup")) then return join.run(argv) end
 	if argc == 8 and strings.eq(argv[1], "join") then return join.run(argv) end
 	local network: mesh.Mesh
 	local check_client = argc == 7 and strings.eq(argv[1], "check-client")

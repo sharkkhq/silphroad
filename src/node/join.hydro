@@ -15,6 +15,7 @@ import "std/os/fs.asm" as osfs
 import "std/os/poll.asm" as poll
 import "std/os/time.asm" as clock
 import "std/net/udp.asm" as udp
+import "std/crypto/random.asm" as random
 import "std/crypto/x25519.asm" as x25519
 import "cli.asm" as cli
 import "state.asm" as state
@@ -27,6 +28,10 @@ export const PREFIX_TAG: u8 = 251
 export const KEY_SIZE: usize = 32
 export const PREFIX_SIZE: usize = 1 + KEY_SIZE
 
+export const DISCOVER: u8 = 253
+export const REGISTER: u8 = 3
+export const LOOKUP: u8 = 4
+export const ASSIGN: u8 = 5
 export const REQUEST_KIND: u8 = 1
 export const RESULT_KIND: u8 = 2
 // Request: kind, slot, 2 reserved zero bytes, road_id u64 LE, public key, invitation.
@@ -247,20 +252,87 @@ function _finish(status: u8): i64
 	return cli.fail("join rejected: request denied\n")
 end
 
-// argv: join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE < node.key (argc 8).
-export function run(argv: **const u8): i64
-	if argv == nil then
-		return cli.fail("invalid join arguments\n")
+export function registration_name(src: *const u8, n: usize): usize
+	if n ~= REQUEST_PADDED then return 0 end
+	local size = src[1] as usize
+	if not state.valid_name(&src[2], size) or not _zero_tail(src, 2 + size, n) then return 0 end
+	return size
+end
+
+export function assignment(dst: *u8, s: *const state.State, slot: usize)
+	mem.zero(dst, 32)
+	dst[0] = ASSIGN
+	if s.slots[slot].approved then dst[1] = 1 end
+	dst[2] = slot as u8
+	_put_u64(dst, 8, s.road_id)
+	_put_u64(dst, 16, s.version)
+end
+
+function _assigned(src: *const u8, n: usize): i64
+	if n ~= 32 or src[0] ~= ASSIGN or src[1] > 1 or (src[2] as usize) >= state.SLOTS or not _zero_tail(src, 3, 8) or not _zero_tail(src, 24, 32) then return cli.fail("invalid assignment\n") end
+	local road = _get_u64(src, 8)
+	local version = _get_u64(src, 16)
+	if road == 0 or version == 0 then return cli.fail("invalid Road version\n") end
+	local buf: [64]u8
+	buf[0] = 48 + src[1]
+	buf[1] = 32
+	local a, ok = fmt.u64_dec(&buf[2], 20, road)
+	buf[a + 2] = 32
+	local b, good = fmt.u64_dec(&buf[a + 3], 20, version)
+	buf[a + b + 3] = 32
+	local c, valid = fmt.u64_dec(&buf[a + b + 4], 3, src[2] as u64)
+	local size = a + b + c + 5
+	buf[size - 1] = 10
+	if not ok or not good or not valid or osfs.write(1, &buf[0], size) ~= (size as isize) then return cli.fail("cannot print assignment\n") end
+	return 0
+end
+
+// Discovery is not authentication. The operator must verify this first pin.
+export function discover(text: *const u8): i64
+	local dst: udp.UdpAddr
+	if not udp.addr_parse(text, strings.len(text), &dst) or dst.family ~= udp.AF_IPV4 or dst.port == 0 then return cli.fail("invalid hub address\n") end
+	local bind: udp.UdpAddr
+	udp.addr_ipv4(0, 0, 0, 0, 0, &bind)
+	local socket: udp.UdpSocket
+	if udp.bind_addr(&socket, &bind) < 0 then return cli.fail("cannot open UDP\n") end
+	defer udp.close(&socket)
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then return cli.fail("cannot open poller\n") end
+	defer poll.close(&loop)
+	if poll.add(&loop, socket.fd as i64, poll.POLL_READ, 1) < 0 or udp.set_nonblock(&socket, true) < 0 then return cli.fail("cannot watch UDP\n") end
+	local query: [49]u8
+	mem.zero(&query[0], 49)
+	query[0] = DISCOVER
+	if random.fill_bytes(&query[1], 16) ~= 0 then return cli.fail("randomness unavailable\n") end
+	local deadline = clock.clock_monotonic_ns() / 1000000 + TIMEOUT_MS
+	local retry: u64 = 0
+	while true do
+		local now = clock.clock_monotonic_ns() / 1000000
+		if now >= deadline then return cli.fail("hub discovery timed out\n") end
+		if now >= retry then
+			if not _send_join(&socket, &dst, &query[0], 49) then return cli.fail("cannot contact hub\n") end
+			retry = now + RETRY_MS
+		end
+		local event: poll.PollEvent
+		local count = poll.wait(&loop, &event, 1, 500)
+		if count == 0 or count == -4 then continue end
+		if count < 0 then return cli.fail("hub poll failed\n") end
+		local reply: [50]u8
+		local from: udp.UdpAddr
+		if udp.recv_from(&socket, &reply[0], 50, &from) == 49 and udp.addr_eq(&from, &dst) and mem.eq(&query[0], &reply[0], 17) then return cli.print_key(&reply[17]) end
 	end
-	local bind_text = argv[2]
-	local hub_text = argv[3]
-	local hub_key_text = argv[4]
-	local road_text = argv[5]
-	local slot_text = argv[6]
-	local invite_path = argv[7]
-	if bind_text == nil or hub_text == nil or hub_key_text == nil or
-		road_text == nil or slot_text == nil or invite_path == nil then
-		return cli.fail("usage: silphroad join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE < node.key\n")
+	return 1
+end
+
+export function run(argv: **const u8): i64
+	local invited = strings.eq(argv[1], "join")
+	local bind_text: *const u8 = "0.0.0.0:0"
+	local hub_text = argv[2]
+	local hub_key_text = argv[3]
+	if invited then
+		bind_text = argv[2]
+		hub_text = argv[3]
+		hub_key_text = argv[4]
 	end
 	local bind: udp.UdpAddr
 	local hub_addr: udp.UdpAddr
@@ -276,20 +348,6 @@ export function run(argv: **const u8): i64
 	if strings.len(hub_key_text) ~= 44 or not cli.decode(hub_key_text, &hub_key[0]) then
 		return cli.fail("invalid hub public key\n")
 	end
-	local road_id = cli.number(road_text)
-	if road_id == 0 then
-		return cli.fail("invalid Road ID\n")
-	end
-	local slot_num, slot_ok = fmt.parse_u64(slot_text, strings.len(slot_text))
-	if not slot_ok or slot_num >= (state.SLOTS as u64) then
-		return cli.fail("expected slot 0 to 253\n")
-	end
-	local slot = slot_num as usize
-	local invitation: [32]u8
-	defer mem.secure_zero(&invitation[0], 32)
-	if not _read_invitation(invite_path, &invitation[0]) then
-		return cli.fail("invalid invitation file\n")
-	end
 	local private_key: [32]u8
 	defer mem.secure_zero(&private_key[0], 32)
 	if not cli.read_key(&private_key[0]) then
@@ -301,10 +359,24 @@ export function run(argv: **const u8): i64
 	end
 	local request: [REQUEST_SIZE]u8
 	defer mem.secure_zero(&request[0], REQUEST_SIZE)
-	if not encode_request(&request[0], road_id, slot, &public_key[0], &invitation[0]) then
-		return cli.fail("invalid join request\n")
+	if invited then
+		local road_id = cli.number(argv[5])
+		if road_id == 0 then return cli.fail("invalid Road ID\n") end
+		local slot, ok = fmt.parse_u64(argv[6], strings.len(argv[6]))
+		if not ok or slot >= (state.SLOTS as u64) then return cli.fail("expected slot 0 to 253\n") end
+		local invitation: [32]u8
+		defer mem.secure_zero(&invitation[0], 32)
+		if not _read_invitation(argv[7], &invitation[0]) then return cli.fail("invalid invitation file\n") end
+		if not encode_request(&request[0], road_id, slot as usize, &public_key[0], &invitation[0]) then return cli.fail("invalid join request\n") end
+	else
+		local n = strings.len(argv[4])
+		if not state.valid_name(argv[4], n) then return cli.fail("expected a hostname of 1-63 lowercase letters, digits or internal hyphens\n") end
+		mem.zero(&request[0], REQUEST_SIZE)
+		request[0] = REGISTER
+		if strings.eq(argv[1], "lookup") then request[0] = LOOKUP end
+		request[1] = n as u8
+		mem.copy(&request[2], argv[4], n)
 	end
-	mem.secure_zero(&invitation[0], 32)
 
 	local socket: udp.UdpSocket
 	if udp.bind_addr(&socket, &bind) < 0 then
@@ -436,10 +508,12 @@ export function run(argv: **const u8): i64
 				if len == 0 then
 					continue
 				end
+				if not invited and plain[0] == ASSIGN then return _assigned(&plain[0], len as usize) end
 				local status: u8 = STATUS_DENIED
 				if not decode_result(&plain[0], len as usize, &status) then
 					return cli.fail("invalid join response\n")
 				end
+				if not invited and status == STATUS_OK then return cli.fail("missing assignment\n") end
 				return _finish(status)
 			end
 		end
