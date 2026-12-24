@@ -499,7 +499,7 @@ def fetch_from_main(
     if token:
         basic = base64.b64encode(f"x-access-token:{token}".encode("utf-8")).decode("ascii")
         clone_env["GIT_CONFIG_COUNT"] = "1"
-        clone_env["GIT_CONFIG_KEY_0"] = "http.extraHeader"
+        clone_env["GIT_CONFIG_KEY_0"] = f"http.{server_url.rstrip('/')}/.extraHeader"
         clone_env["GIT_CONFIG_VALUE_0"] = f"Authorization: Basic {basic}"
 
     log(f"shallow-cloning {git_url} (branch main)")
@@ -664,6 +664,8 @@ def main(argv: list[str] | None = None) -> int:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
         if args.github_env:
+            if "\n" in str(abs_out) or "\r" in str(abs_out):
+                raise FetchError("refusing to write --out path containing newline to GITHUB_ENV")
             gh_env = os.environ.get("GITHUB_ENV")
             if gh_env:
                 with open(gh_env, "a", encoding="utf-8") as env_f:

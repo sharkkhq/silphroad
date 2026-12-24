@@ -617,8 +617,18 @@ class ValidationAndDryRunTests(unittest.TestCase):
             200,
             {"id": 7, "tag_name": "v0.1.0", "assets": None},
         )
-        rel = client.ensure_release("v0.1.0", "Silph Road v0.1.0", "notes", False)
+        rel, needs_publish = client.ensure_release("v0.1.0", "Silph Road v0.1.0", "notes", False)
+        self.assertFalse(needs_publish)
         self.assertEqual(rel["assets"], existing["assets"])
+
+    def test_rejects_non_github_api_url_host(self):
+        r = run_cli(
+            ["--dry-run", "--tag", "v0.1.0", "--server-url", "https://github.com", str(self.asset)],
+            env={"GITHUB_API_URL": "https://evil.example.com"},
+            cwd=self.tmp,
+        )
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("non-github", r.stderr.lower())
 
     def test_safe_redirect_handler_blocks_mutating_and_downgrade_redirects(self):
         pub = load_publisher()
@@ -756,7 +766,8 @@ class GitHubPublishTests(unittest.TestCase):
         with mock_forge("github") as (state, base):
             r = run_cli(self._args(), env={"GITHUB_API_URL": base}, cwd=self.tmp)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("Created release", r.stdout)
+            self.assertIn("Created draft release", r.stdout)
+            self.assertIn("Published release id=101", r.stdout)
 
             creates = [q for q in state.requests if q["method"] == "POST" and q["path"] == "/repos/owner/repo/releases"]
             self.assertEqual(len(creates), 1)
@@ -764,7 +775,8 @@ class GitHubPublishTests(unittest.TestCase):
             self.assertEqual(payload["tag_name"], "v0.1.0")
             self.assertEqual(payload["name"], "Silph Road v0.1.0")
             self.assertFalse(payload["prerelease"])
-            self.assertFalse(payload["draft"])
+            self.assertTrue(payload["draft"], "new release must be created as draft until assets upload")
+            self.assertFalse(state.releases["v0.1.0"]["draft"], "release must be published after assets upload")
             self.assertIn("WireGuard", payload["body"])
             self.assertIn("`silphroad-linux-x86_64`", payload["body"])
             self.assertNotIn("Unreleased", payload["body"])
@@ -791,7 +803,7 @@ class GitHubPublishTests(unittest.TestCase):
             creates = [q for q in state.requests if q["method"] == "POST" and q["path"] == "/repos/owner/repo/releases"]
             self.assertEqual(len(creates), 1)
             patches = [q for q in state.requests if q["method"] == "PATCH"]
-            self.assertEqual(len(patches), 1)
+            self.assertEqual(len(patches), 2)
             self.assertEqual(patches[0]["path"], "/repos/owner/repo/releases/101")
             patch_payload = json.loads(patches[0]["body"].decode("utf-8"))
             self.assertEqual(patch_payload["name"], "Silph Road v0.1.0")
@@ -879,7 +891,8 @@ class GiteaPublishTests(unittest.TestCase):
         with mock_forge("gitea") as (state, base):
             r = run_cli(self._args(base), cwd=self.tmp)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertIn("Created release", r.stdout)
+            self.assertIn("Created draft release", r.stdout)
+            self.assertIn("Published release id=201", r.stdout)
 
             creates = [
                 q
@@ -889,6 +902,8 @@ class GiteaPublishTests(unittest.TestCase):
             self.assertEqual(len(creates), 1)
             payload = json.loads(creates[0]["body"].decode("utf-8"))
             self.assertEqual(payload["tag_name"], "v0.1.0")
+            self.assertTrue(payload["draft"], "new Gitea release must start as draft until assets upload")
+            self.assertFalse(state.releases["v0.1.0"]["draft"])
             self.assertIn("WireGuard", payload["body"])
 
             self.assertEqual(len(state.uploads), 2)
@@ -920,9 +935,12 @@ class GiteaPublishTests(unittest.TestCase):
             self.assertIn("Updated existing release", r2.stdout)
 
             patches = [q for q in state.requests if q["method"] == "PATCH"]
-            self.assertEqual(len(patches), 1)
+            self.assertEqual(len(patches), 2)
             self.assertEqual(
                 patches[0]["path"], "/api/v1/repos/owner/repo/releases/201"
+            )
+            self.assertEqual(
+                patches[1]["path"], "/api/v1/repos/owner/repo/releases/201"
             )
             deletes = [q for q in state.requests if q["method"] == "DELETE"]
             self.assertEqual(len(deletes), 2)

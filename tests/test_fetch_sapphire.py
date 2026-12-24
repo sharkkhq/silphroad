@@ -523,6 +523,34 @@ class TestFetchSapphire(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("non-https", res.stderr.lower())
 
+    def test_rejects_newline_in_out_when_writing_github_env(self):
+        tag = "v0.29.0"
+        top_dir = f"sapphire-{tag}-linux-{self.arch}"
+        tar_bytes = build_tarball(top_dir)
+        routes, tar_name = self._make_release_routes(api_prefix="/api/v1", tag=tag, tarball_bytes=tar_bytes)
+
+        with MockForgeServer(routes) as srv:
+            rel_json = json.dumps(
+                {
+                    "tag_name": tag,
+                    "assets": [
+                        {"name": tar_name, "browser_download_url": f"{srv.base_url}/dl/{tar_name}"},
+                        {"name": "SHA256SUMS", "browser_download_url": f"{srv.base_url}/dl/SHA256SUMS"},
+                    ],
+                }
+            ).encode("utf-8")
+            srv.routes["/api/v1/repos/sharkkhq/sapphire/releases/latest"] = (200, "application/json", rel_json)
+            gh_env = self.tmp_path / "github_env"
+            gh_env.write_text("", encoding="utf-8")
+            bad_out = self.tmp_path / "bad\nINJECTED=1"
+            res = run_fetch(
+                ["--out", str(bad_out), "--server-url", srv.base_url, "--allow-insecure-local", "--github-env"],
+                env_overrides={"GITHUB_ENV": str(gh_env)},
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("newline", res.stderr.lower())
+            self.assertEqual(gh_env.read_text(encoding="utf-8"), "")
+
 
 if __name__ == "__main__":
     unittest.main()

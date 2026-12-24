@@ -62,11 +62,22 @@ def is_github_server(server_url: str) -> bool:
     return urllib.parse.urlsplit(server_url).hostname in GITHUB_HOSTS
 
 
-def resolve_api_base(server_url: str, is_github: bool) -> str:
+def resolve_api_base(server_url: str, is_github: bool, allow_insecure_local: bool = False) -> str:
     if is_github:
         host = urllib.parse.urlsplit(server_url).hostname
         if host in GITHUB_HOSTS:
-            return (os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+            env_api = (os.environ.get("GITHUB_API_URL") or "").rstrip("/")
+            if env_api:
+                parts = validate_url(env_api, allow_insecure_local, "API base URL")
+                allowed = set(GITHUB_HOSTS)
+                if allow_insecure_local:
+                    allowed.update(LOCAL_HOSTS)
+                if parts.hostname not in allowed:
+                    raise PublishError(
+                        f"API base URL: refusing non-GitHub GITHUB_API_URL host {parts.hostname!r}"
+                    )
+                return env_api
+            return "https://api.github.com"
         return "https://api.github.com"
     return f"{server_url.rstrip('/')}/api/v1"
 
@@ -240,7 +251,7 @@ class ForgeClient:
         self.token = token
         self.is_github = is_github
         self.allow_insecure_local = allow_insecure_local
-        self.api_base = resolve_api_base(server_url, is_github)
+        self.api_base = resolve_api_base(server_url, is_github, allow_insecure_local=allow_insecure_local)
         validate_url(self.api_base, allow_insecure_local, "API base URL")
         self.auth_header = f"Bearer {token}" if is_github else f"token {token}"
         self.opener = urllib.request.build_opener(
@@ -294,18 +305,24 @@ class ForgeClient:
             return None
         return data
 
-    def ensure_release(self, tag: str, title: str, body: str, prerelease: bool) -> dict:
+    def ensure_release(self, tag: str, title: str, body: str, prerelease: bool) -> tuple[dict, bool]:
+        """Return (release_dict, needs_publish).
+
+        New releases are created as drafts so partial uploads are never publicly
+        visible; callers must call `publish_release()` after all assets upload.
+        """
         existing = self.get_release_by_tag(tag)
-        payload = {
-            "tag_name": tag,
-            "name": title,
-            "body": body,
-            "draft": False,
-            "prerelease": prerelease,
-        }
-        encoded = json.dumps(payload).encode("utf-8")
         if existing is not None:
             rel_id = existing["id"]
+            keep_draft = bool(existing.get("draft", False))
+            payload = {
+                "tag_name": tag,
+                "name": title,
+                "body": body,
+                "draft": keep_draft,
+                "prerelease": prerelease,
+            }
+            encoded = json.dumps(payload).encode("utf-8")
             url = f"{self.api_base}/repos/{self.repo}/releases/{rel_id}"
             _, updated = self._req("PATCH", url, data=encoded)
             if not isinstance(updated, dict):
@@ -314,14 +331,37 @@ class ForgeClient:
                 if not updated.get(key) and existing.get(key):
                     updated[key] = existing[key]
             print(f"Updated existing release id={updated.get('id', rel_id)} for tag {tag}")
-            return updated
+            return updated, keep_draft
 
+        payload = {
+            "tag_name": tag,
+            "name": title,
+            "body": body,
+            "draft": True,
+            "prerelease": prerelease,
+        }
+        encoded = json.dumps(payload).encode("utf-8")
         url = f"{self.api_base}/repos/{self.repo}/releases"
         _, created = self._req("POST", url, data=encoded)
         if not isinstance(created, dict) or "id" not in created:
             raise PublishError("release creation response missing release id")
-        print(f"Created release id={created['id']} for tag {tag}")
-        return created
+        print(f"Created draft release id={created['id']} for tag {tag}")
+        return created, True
+
+    def publish_release(self, release: dict, tag: str, title: str, body: str, prerelease: bool) -> dict:
+        rel_id = release["id"]
+        payload = {
+            "tag_name": tag,
+            "name": title,
+            "body": body,
+            "draft": False,
+            "prerelease": prerelease,
+        }
+        encoded = json.dumps(payload).encode("utf-8")
+        url = f"{self.api_base}/repos/{self.repo}/releases/{rel_id}"
+        _, published = self._req("PATCH", url, data=encoded)
+        print(f"Published release id={rel_id} for tag {tag}")
+        return published if isinstance(published, dict) else release
 
     def delete_existing_asset(self, release: dict, asset_name: str) -> None:
         rel_id = release["id"]
@@ -338,8 +378,11 @@ class ForgeClient:
 
     def upload_asset(self, release: dict, path: Path) -> None:
         name = path.name
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise PublishError(f"cannot read asset {path}: {exc}") from exc
         self.delete_existing_asset(release, name)
-        raw = path.read_bytes()
         ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
         qname = urllib.parse.quote(name, safe="")
         if self.is_github:
@@ -347,7 +390,8 @@ class ForgeClient:
             if not upload_url:
                 raise PublishError("GitHub release response is missing upload_url")
             upload_base = str(upload_url).split("{", 1)[0]
-            url = f"{upload_base}?name={qname}"
+            sep = "&" if "?" in upload_base else "?"
+            url = f"{upload_base}{sep}name={qname}"
             self._req("POST", url, data=raw, content_type=ctype)
         else:
             rel_id = release["id"]
@@ -399,7 +443,9 @@ def main(argv: list[str] | None = None) -> int:
         validate_tag(args.tag)
         validate_url(args.server_url, args.allow_insecure_local, "server URL")
         is_github = is_github_server(args.server_url)
-        api_base = resolve_api_base(args.server_url, is_github)
+        api_base = resolve_api_base(
+            args.server_url, is_github, allow_insecure_local=args.allow_insecure_local
+        )
         validate_url(api_base, args.allow_insecure_local, "API base URL")
 
         asset_paths = [Path(a) for a in args.assets]
@@ -443,9 +489,11 @@ def main(argv: list[str] | None = None) -> int:
             is_github,
             allow_insecure_local=args.allow_insecure_local,
         )
-        release = client.ensure_release(args.tag, title, body, prerelease)
+        release, needs_publish = client.ensure_release(args.tag, title, body, prerelease)
         for p in asset_paths:
             client.upload_asset(release, p)
+        if needs_publish:
+            client.publish_release(release, args.tag, title, body, prerelease)
         print(
             f"Published {len(asset_paths)} asset(s) to {args.server_url}/{args.repo} "
             f"({args.tag}, forge={forge})"

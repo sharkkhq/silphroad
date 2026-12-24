@@ -147,7 +147,7 @@ release-artifacts: node dashboard
 else
 release-artifacts: node
 endif
-	SILPHROAD_SKIP_BUILD=1 sh scripts/release.sh artifacts dist
+	ARCH="$(ARCH)" SILPHROAD_SKIP_BUILD=1 sh scripts/release.sh artifacts dist
 
 check: $(SAPPHIRE) node build/dashboard.asm
 	$(SAPPHIRE) check --target sysv_x64 --failures-only -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard src/node/main.asm

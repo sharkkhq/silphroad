@@ -30,7 +30,9 @@ function crc32(data) {
 
 function expectStartupFailure(args, input, directory = cwd) {
   const result = spawnSync(dashboard, args, { cwd: directory, input, encoding: 'utf8', timeout: 5000 });
-  assert.equal(result.error, undefined, `dashboard should reject startup cleanly: ${JSON.stringify(args)}`);
+  if (result.error && result.error.code !== 'EPIPE') {
+    assert.equal(result.error, undefined, `dashboard should reject startup cleanly: ${JSON.stringify(args)}`);
+  }
   assert.equal(result.signal, null, `dashboard should reject startup quickly: ${JSON.stringify(args)}`);
   assert.notEqual(result.status, 0, `dashboard should reject startup: ${JSON.stringify(args)}`);
   assert(!result.stdout.includes('Listening on'), 'rejected dashboard must not report listening');

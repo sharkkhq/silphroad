@@ -264,6 +264,7 @@ case $cmd in
 					version.json
 			) > "$stage_dir/SHA256SUMS"
 			chmod 0644 "$stage_dir/SHA256SUMS"
+			rm -f "$out_dir/silphroad-linux-arm64"
 			for f in "$bin_name" dashboard-linux-x86_64 install.sh version.json SHA256SUMS; do
 				mv -f "$stage_dir/$f" "$out_dir/$f"
 			done
@@ -279,6 +280,7 @@ case $cmd in
 					version.json
 			) > "$stage_dir/SHA256SUMS"
 			chmod 0644 "$stage_dir/SHA256SUMS"
+			rm -f "$out_dir/silphroad-linux-x86_64" "$out_dir/dashboard-linux-x86_64" "$out_dir/install.sh"
 			for f in "$bin_name" version.json SHA256SUMS; do
 				mv -f "$stage_dir/$f" "$out_dir/$f"
 			done
@@ -289,7 +291,6 @@ case $cmd in
 	artifacts-all)
 		[ "$#" -le 1 ] || usage
 		out_dir=${1:-dist}
-		host_arch=$(uname -m)
 
 		mkdir -p "$out_dir"
 		stage_dir=$(mktemp -d "${out_dir}/.stage.XXXXXX")
