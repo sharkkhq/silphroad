@@ -3,8 +3,7 @@ module_version 0, 1, 0
 import "std/mem.asm" as mem
 import "std/str.asm" as strings
 import "std/os/fs.asm" as osfs
-import "std/os/linux_proc.asm" as proc
-import "lifecycle.asm" as lifecycle
+import "control.asm" as control
 import "std/os/poll.asm" as poll
 import "std/os/time.asm" as clock
 import "std/os/tun.asm" as tun
@@ -127,22 +126,10 @@ function run(node: *Node): i64
 end
 
 export function main(argc: u64, argv: **const u8, envp: **const u8): i64
-	if (argc == 3 and strings.eq(argv[1], "up")) or (argc == 2 and (strings.eq(argv[1], "up") or strings.eq(argv[1], "down") or strings.eq(argv[1], "status") or strings.eq(argv[1], "logout") or strings.eq(argv[1], "resume"))) then
-		local path: [4096]u8
-		local n = osfs.readlinkat(-100, "/proc/self/exe", &path[0], 4096)
-		if n <= 0 or n >= 4096 then return cli.fail("cannot resolve client executable\n") end
-		path[n as usize] = 0
-		local args: [8]*const u8
-		args[0] = "/bin/sh"
-		args[1] = "-c"
-		args[2] = lifecycle.script()
-		args[3] = "silphroad"
-		args[4] = &path[0]
-		args[5] = argv[1]
-		args[6] = argv[2]
-		args[7] = nil
-		proc.execve(args[0], &args[0], envp)
-		return cli.fail("cannot start /bin/sh\n")
+	if argc == 2 or argc == 3 then
+		if control.allowed(argv[1], argv[2]) or strings.eq(argv[1], "install") or (argc == 2 and strings.eq(argv[1], "resume")) or (argc == 3 and strings.eq(argv[1], "control")) then
+			return control.dispatch(argv[1], argv[2], envp)
+		end
 	end
 	local directory: *const u8 = nil
 	local command: u64 = 1
@@ -208,7 +195,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		if not address(argv[5], &node.ours) or not address(argv[6], &node.theirs) or udp.addr_eq(&node.ours, &node.theirs) then return cli.fail("expected distinct tunnel IPv4 addresses\n") end
 		if strings.len(argv[7]) ~= 44 or not cli.decode(argv[7], &node.link.public_peer[0]) or not cli.read_key(key) then return cli.fail("invalid key\n") end
 	else
-		return cli.fail("usage: silphroad up [HOST[:PORT]] | down | status | logout | [--dir PATH] (devices | approve NAME | remove NAME) | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
+		return cli.fail("usage: silphroad install [USER] | up [HOST[:PORT]] | down | status | logout | [--dir PATH] (devices | approve NAME | remove NAME) | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
 	end
 	local bind: udp.UdpAddr
 	if automatic then

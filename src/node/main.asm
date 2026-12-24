@@ -4,6 +4,7 @@ import "std/str.asm" as strings
 import "std/os/fs.asm" as osfs
 import "std/os/linux_proc.asm" as proc
 import "lifecycle.asm" as lifecycle
+import "control.asm" as control
 import "std/os/time.asm" as clock
 import "std/os/net.asm" as net
 import "std/os/poll.asm" as poll
@@ -43,6 +44,8 @@ emit strings.text
 emit osfs.text
 emit proc.text
 emit lifecycle.text
+emit control.text
+emit control.rodata
 emit clock.text
 emit net.text
 emit poll.text

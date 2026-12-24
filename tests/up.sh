@@ -1,6 +1,6 @@
 #!/bin/bash
 set -euo pipefail
-exec unshare -Urnmupf --mount-proc --propagation private bash -euo pipefail -c "$(cat <<'ISOLATED'
+exec unshare ${OPERATOR:+--map-auto} -Urnmupf --mount-proc --propagation private bash -euo pipefail -c "$(cat <<'ISOLATED'
 bin=$PWD/build/silphroad
 api=$PWD/build/dashboard
 for dir in /run /var/lib /opt /etc/systemd/system; do mount -t tmpfs tmpfs "$dir"; done
@@ -22,7 +22,9 @@ cat > systemctl <<'EOF'
 #!/bin/sh
 case $1 in
     list-units|daemon-reload) exit 0;;
-    enable) test "$2 $3" = '--now silphroad-client.service' && touch /run/enabled;;
+    enable)
+        if [ "$2 $3" = '--now silphroad-control.socket' ]; then exit 0; fi
+        test "$2 $3" = '--now silphroad-client.service' && touch /run/enabled;;
     disable) test "$2 $3" = '--now silphroad-client.service' && rm -f /run/enabled;;
     is-active) test -e /run/enabled;;
     *) exit 1;;
@@ -50,9 +52,40 @@ request() {
 }
 key=/var/lib/silphroad/node.key
 unit=/etc/systemd/system/silphroad-client.service
-reject "$bin" up jumpgate <<<no
+client_cmd() { "$bin" "$@"; }
+if [ -n "${OPERATOR-}" ]; then
+    mount -t tmpfs tmpfs /usr/local/bin
+    "$bin" install nobody
+    socket_unit=/etc/systemd/system/silphroad-control.socket
+    sock=$(sed -n 's/^ListenStream=//p' "$socket_unit")
+    operator=$(sed -n 's/^SocketUser=//p' "$socket_unit")
+    handler=$(sed -n 's/^ExecStart=//p' /etc/systemd/system/silphroad-control@.service)
+    systemd-socket-activate --accept --inetd -l "$sock" $handler 2>socket.log &
+    wait_for test -S "$sock"
+    chown "$operator" "$sock"
+    chmod 600 "$sock"
+    client_cmd() { setpriv --reuid="$operator" /usr/local/bin/silphroad "$@"; }
+    client_cmd status | grep -q 'Not registered'
+    reject setpriv --reuid=1001 /usr/local/bin/silphroad status
+    chmod 666 "$sock"
+    reject setpriv --reuid=1001 /usr/local/bin/silphroad status
+    chmod 600 "$sock"
+    reject client_cmd install
+    reject client_cmd up $'jumpgate\nlogout'
+fi
+reject client_cmd up jumpgate <<<no
 test ! -e "$key"
-"$bin" up jumpgate <<<yes > log &
+if [ -n "${OPERATOR-}" ]; then
+    setpriv --reuid="$operator" /usr/local/bin/silphroad up jumpgate <<<yes > pending &
+    pending=$!
+    wait_for grep -q 'Waiting for' pending
+    reject client_cmd down
+    kill "$pending"
+    wait "$pending" || test $? = 143
+    wait_for flock -n /var/lib/silphroad true
+    test ! -e "$unit"
+fi
+client_cmd up jumpgate <<<yes > log &
 up=$!
 wait_for grep -q 'Waiting for' log
 test ! -e "$unit"
@@ -89,7 +122,7 @@ mkdir -m700 /run/silphroad-client
 start=$(sed -n 's/^ExecStart=//p' "$unit")
 ip netns exec laptop "$bin" client 192.0.2.1:51800 "$pub" 42 5 1 0 < second.key &
 connected() { "$bin" status 2>/dev/null | grep -q 'Hub: Connected'; }
-peer_ready() { "$bin" status | grep -Fq 10.10.0.2; }
+peer_ready() { client_cmd status | grep -Fq 10.10.0.2; }
 no_peer() { connected && ! peer_ready; }
 seen() { "$bin" devices | grep -q 'workstation.*Connected'; }
 for attempt in 1 2; do
@@ -114,19 +147,19 @@ for attempt in 1 2; do
     fi
     kill "$client"
     wait "$client" || test $? = 143
-    "$bin" down
+    client_cmd down
     rm -f /run/silphroad-client/.presence
     test ! -e /run/enabled
-    "$bin" status | grep -q Disconnected
-    reject "$bin" up 127.0.0.1
-    if [ "$attempt" = 1 ]; then "$bin" up; fi
+    client_cmd status | grep -q Disconnected
+    reject client_cmd up 127.0.0.1
+    if [ "$attempt" = 1 ]; then client_cmd up; fi
     test "$("$bin" pubkey < "$key")" = "$node"
 done
 (cd /opt/elsewhere && "$bin" remove workstation)
 reject "$bin" lookup "$hub" "$pub" workstation < "$key"
 reject "$bin" up
 reject "$bin" road map 1 30 0
-"$bin" logout
+client_cmd logout
 test ! -e "$key" && test ! -e "$unit"
 "$bin" status | grep -q 'Not registered'
 # Only successful new reservations count against the per-source creation budget.

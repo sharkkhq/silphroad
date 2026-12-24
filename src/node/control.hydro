@@ -1,0 +1,143 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/os/fs.asm" as osfs
+import "std/os/net.asm" as net
+import "std/os/linux_proc.asm" as proc
+import "lifecycle.asm" as lifecycle
+import "cli.asm" as cli
+
+region text
+
+function peer_is(fd: i64, uid: u64): bool
+	local cred: [3]u32
+	local size: u32 = 12
+	return lifecycle.credentials(fd, &cred[0], &size) == 0 and size == 12 and (cred[1] as u64) == uid
+end
+
+export function allowed(action: *const u8, target: *const u8): bool
+	if strings.eq(action, "up") then return true end
+	return target == nil and (strings.eq(action, "down") or strings.eq(action, "status") or strings.eq(action, "logout"))
+end
+
+function run(action: *const u8, target: *const u8, remote: bool, envp: **const u8): i64
+	local path: [4096]u8
+	local n = osfs.readlinkat(-100, "/proc/self/exe", &path[0], 4096)
+	if n <= 0 or n >= 4096 then return cli.fail("cannot resolve client executable\n") end
+	path[n as usize] = 0
+	local args: [9]*const u8
+	args[0] = "/bin/sh"
+	args[1] = "-c"
+	args[2] = lifecycle.script()
+	args[3] = "silphroad"
+	args[4] = &path[0]
+	args[5] = action
+	args[6] = target
+	args[7] = nil
+	if strings.eq(action, "install") then
+		args[2] = lifecycle.installer()
+		args[5] = target
+		args[6] = nil
+	elseif remote then
+		if target == nil then args[6] = "" end
+		args[7] = "control"
+	end
+	args[8] = nil
+	proc.execve(args[0], &args[0], envp)
+	return cli.fail("cannot start /bin/sh\n")
+end
+
+// One request per systemd connection: action, optional space and host, then LF.
+function serve(operator: *const u8, envp: **const u8): i64
+	local uid = cli.number(operator)
+	if uid == 0 or not peer_is(0, uid) then return cli.fail("unauthorized operator\n") end
+	local line: [272]u8
+	local target: *const u8 = nil
+	local i: usize = 0
+	while i < 272 do
+		if osfs.read(0, &line[i], 1) ~= 1 then break end
+		if line[i] == 10 then
+			line[i] = 0
+			if not allowed(&line[0], target) then break end
+			return run(&line[0], target, true, envp)
+		end
+		if line[i] == 32 and target == nil and i < 271 then
+			line[i] = 0
+			target = &line[i + 1]
+		elseif line[i] < 33 or line[i] > 126 then
+			break
+		end
+		i += 1
+	end
+	return cli.fail("invalid operator request\n")
+end
+
+function confirm(fd: i64): bool
+	local answer: [4]u8
+	local i: usize = 0
+	while i < 4 do
+		if osfs.read(0, &answer[i], 1) ~= 1 or answer[i] == 10 then break end
+		i += 1
+	end
+	if i == 3 and strings.span_eq(&answer[0], 3, "yes", 3) then return net.send_all(fd, "y", 1) == 1 end
+	return net.send_all(fd, "n", 1) == 1
+end
+
+function request(action: *const u8, target: *const u8): i64
+	local buf: [4096]u8
+	local n = strings.len(action)
+	mem.copy(&buf[0], action, n)
+	if target ~= nil then
+		local len = strings.len(target)
+		if len == 0 or n + len + 2 > 272 then return cli.fail("invalid server address\n") end
+		local j: usize = 0
+		while j < len do
+			if target[j] < 33 or target[j] > 126 then return cli.fail("invalid server address\n") end
+			j += 1
+		end
+		buf[n] = 32
+		mem.copy(&buf[n + 1], target, len)
+		n += len + 1
+	end
+	buf[n] = 10
+	local fd = lifecycle.socket()
+	if fd < 0 then return cli.fail("cannot open operator socket\n") end
+	defer osfs.close(fd)
+	local result = lifecycle.connect(fd)
+	if result == -13 then return cli.fail("access denied: not the Silph Road operator\n") end
+	if result ~= 0 then return cli.fail("operator socket unavailable; run sudo silphroad install\n") end
+	if not peer_is(fd, 0) then return cli.fail("untrusted operator socket\n") end
+	if net.send_all(fd, &buf[0], n + 1) ~= ((n + 1) as isize) then return cli.fail("cannot send operator request\n") end
+	// Text interleaved with prompt, success, failure, keepalive and commit markers.
+	while true do
+		local count = osfs.read(fd, &buf[0], 4096)
+		if count <= 0 then break end
+		local start: usize = 0
+		local i: usize = 0
+		while i < (count as usize) do
+			if buf[i] <= 5 then
+				if i > start and osfs.write(1, &buf[start], i - start) ~= ((i - start) as isize) then return 1 end
+				if buf[i] == 1 and (not strings.eq(action, "up") or not confirm(fd)) then return cli.fail("cannot confirm hub key\n") end
+				if buf[i] == 5 and (not strings.eq(action, "up") or net.send_all(fd, "y", 1) ~= 1) then return cli.fail("cannot confirm client startup\n") end
+				if buf[i] == 2 then return 0 end
+				if buf[i] == 3 then return 1 end
+				start = i + 1
+			end
+			i += 1
+		end
+		if i > start and osfs.write(1, &buf[start], i - start) ~= ((i - start) as isize) then return 1 end
+	end
+	return cli.fail("operator connection closed without a result\n")
+end
+
+export function dispatch(action: *const u8, target: *const u8, envp: **const u8): i64
+	if proc.geteuid() ~= 0 then
+		if not allowed(action, target) then return cli.fail("administrator privileges required\n") end
+		return request(action, target)
+	end
+	if strings.eq(action, "control") then return serve(target, envp) end
+	return run(action, target, false, envp)
+end
+
+end

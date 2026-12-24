@@ -24,6 +24,12 @@ resolve() {
     endpoint=$host:$port
 }
 [ "$(id -u)" = 0 ] || die 'run this command with sudo'
+control=${4-}
+if [ "$control" = control ]; then
+    # The control handler must return through EXIT, not exec the final command.
+    exec 2>&1
+    trap 'if [ "$?" = 0 ]; then printf "\002"; else printf "\003"; fi' EXIT
+fi
 if [ "$action" = resume ]; then
     read -r server pin name < "$home/identity"
     read -r road version slot < "$home/assignment"
@@ -39,7 +45,8 @@ if [ "$action" = status ]; then
     echo "Address: 10.10.0.$((slot + 1))"
     if ! systemctl is-active --quiet "$service"; then echo 'Disconnected'; exit 0; fi
     cd /run/silphroad-client || die 'service starting'
-    exec "$self" connections
+    "$self" connections
+    exit 0
 fi
 if [ ! -d "$home" ]; then
     [ "$action" = up ] && [ -n "$target" ] || die 'not registered; use silphroad up HOST'
@@ -48,7 +55,7 @@ fi
 [ "$(stat -c '%u:%a' "$home")" = 0:700 ] && [ ! -L "$home" ] || die "expected a private root-owned $home"
 cd "$home"
 exec 9< .
-flock -n 9 || die 'another client command is running'
+flock -n 9 || die 'another client command is running; interrupt any pending up and retry'
 if [ "$action" = down ] || [ "$action" = logout ]; then
     if [ -f "$unit" ]; then systemctl disable --now "$service"; fi
     if [ "$action" = logout ]; then
@@ -66,7 +73,7 @@ if [ -f identity ]; then
     read -r server pin name < identity
     [ -z "$target" ] || [ "$target" = "$server" ] || die 'already pinned to another server; use logout before switching'
     [ -f node.key ] || die 'identity key missing; refusing to replace it'
-    if systemctl is-active --quiet "$service"; then exec "$self" status; fi
+    if systemctl is-active --quiet "$service"; then "$self" status; exit 0; fi
     resolve
 else
     [ -n "$target" ] || die 'use silphroad up HOST'
@@ -75,7 +82,12 @@ else
     resolve
     pin=$("$self" hub-key "$endpoint")
     printf 'Hub key for %s: %s\nCompare with the hub administrator. Type yes if it matches: ' "$server" "$pin"
-    read -r answer && [ "$answer" = yes ] || die 'hub not trusted'
+    if [ "$control" = control ]; then
+        printf '\001'
+        [ "$(head -c 1)" = y ] || die 'hub not trusted'
+    else
+        read -r answer && [ "$answer" = yes ] || die 'hub not trusted'
+    fi
     name=$(uname -n | cut -d. -f1 | tr 'A-Z' 'a-z')
     case $name in ''|-*|*-|*[!a-z0-9-]*) die 'invalid device hostname';; esac
     [ "${#name}" -le 63 ] || die 'hostname exceeds 63 characters'
@@ -104,7 +116,14 @@ while :; do
     if [ "$op" = request ]; then echo "Waiting for the administrator to run: silphroad approve $name"; fi
     op=lookup
     sleep 3
+    # Release the operation lock if the waiting CLI was interrupted.
+    if [ "$control" = control ]; then printf '\004' || exit 1; fi
 done
+# Do not start a tunnel for an operator who disconnected during lookup.
+if [ "$control" = control ]; then
+    printf '\005'
+    [ "$(head -c 1)" = y ] || die 'registration cancelled'
+fi
 printf '%s %s %s\n' "$2" "$3" "$4" > .assignment
 mv .assignment assignment
 cp "$self" .client
