@@ -41,7 +41,7 @@
         <strong id="alert-title" class="alert-title">Notice</strong>
         <span id="alert-message" class="alert-message"></span>
       </div>
-      <button id="alert-dismiss" type="button" class="btn btn-ghost btn-sm" aria-label="Dismiss notice">Dismiss</button>
+      <button id="alert-dismiss" type="button" class="btn btn-ghost" aria-label="Dismiss notice">Dismiss</button>
     </div>
 
     <main class="ledger-main">
@@ -82,20 +82,20 @@
           <div id="issued-card" class="issued-card" hidden>
             <div class="issued-card-header">
               <h3 id="issued-card-title"></h3>
-              <button id="issued-dismiss" type="button" class="btn btn-ghost btn-sm">Clear invitation</button>
+              <button id="issued-dismiss" type="button" class="btn btn-ghost">Clear invitation</button>
             </div>
             <p class="issued-warning">Keep this code private. Once you clear it or leave this page, you can't see it again.</p>
             <div class="secret-block">
               <div class="secret-block-header">
                 <span>1. Open Terminal on the new computer. Paste this command and press Enter.</span>
-                <button id="copy-command-btn" type="button" class="btn btn-primary btn-sm">Copy command</button>
+                <button id="copy-command-btn" type="button" class="btn btn-primary">Copy command</button>
               </div>
               <details><summary>Review command</summary><pre id="issued-command" class="code-box"></pre></details>
             </div>
             <div class="secret-block">
               <div class="secret-block-header">
                 <span>2. When asked for the invitation, paste this code and press Enter. It won't appear as you type.</span>
-                <button id="copy-invitation-btn" type="button" class="btn btn-primary btn-sm">Copy code</button>
+                <button id="copy-invitation-btn" type="button" class="btn btn-primary">Copy code</button>
               </div>
               <details><summary>Show code</summary><pre id="issued-invitation" class="code-box code-box-secret"></pre></details>
             </div>
@@ -133,14 +133,14 @@
             <dt>Server address</dt>
             <dd class="copyable-row">
               <code id="hub-endpoint" class="mono-value">—</code>
-              <button id="copy-hub-btn" type="button" class="btn btn-ghost btn-xs" hidden>Copy</button>
+              <button id="copy-hub-btn" type="button" class="btn btn-ghost" hidden>Copy</button>
             </dd>
           </div>
           <div class="stat-card stat-card-full">
             <dt>Server public key</dt>
             <dd class="copyable-row">
               <code id="hub-key" class="mono-value key-value">—</code>
-              <button id="copy-hub-key-btn" type="button" class="btn btn-ghost btn-xs" hidden>Copy</button>
+              <button id="copy-hub-key-btn" type="button" class="btn btn-ghost" hidden>Copy</button>
             </dd>
           </div>
         </dl>

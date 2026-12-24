@@ -429,7 +429,7 @@
       const keyBox = el("div", "key-box");
       const keyLabelRow = el("div", "key-box-label");
       keyLabelRow.appendChild(el("span", null, "Public key"));
-      const copyBtn = el("button", "btn btn-ghost btn-xs", "Copy key");
+      const copyBtn = el("button", "btn btn-ghost", "Copy key");
       copyBtn.type = "button";
       copyBtn.addEventListener("click", () => copyText(member.public_key, copyBtn));
       keyLabelRow.appendChild(copyBtn);
@@ -446,7 +446,7 @@
       const approveKey = "approve:" + member.slot;
       const isBusy = state.busyKeys.has(approveKey);
 
-      const approveBtn = el("button", "btn btn-primary btn-sm", isBusy ? "Approving…" : "Approve device");
+      const approveBtn = el("button", "btn btn-primary", isBusy ? "Approving…" : "Approve device");
       approveBtn.type = "button";
       approveBtn.disabled = isBusy || !checkbox.checked || !member.public_key;
 
@@ -651,7 +651,7 @@
       const keyLabel = el("div", "meta-box-label");
       keyLabel.appendChild(el("span", null, "Public Key"));
       if (member.public_key) {
-        const copyKeyBtn = el("button", "btn btn-ghost btn-xs", "Copy");
+        const copyKeyBtn = el("button", "btn btn-ghost", "Copy");
         copyKeyBtn.type = "button";
         copyKeyBtn.addEventListener("click", () => copyText(member.public_key, copyKeyBtn));
         keyLabel.appendChild(copyKeyBtn);
