@@ -1,7 +1,29 @@
+.DELETE_ON_ERROR:
+
+ifneq ($(wildcard $(HOME)/Sharkk/sapphire/.),)
+SAPPHIRE_ROOT ?= $(HOME)/Sharkk/sapphire
+else ifneq ($(wildcard ../sapphire/.),)
+SAPPHIRE_ROOT ?= ../sapphire
+else ifneq ($(wildcard $(HOME)/Sharkk/sapphire-wt/silphroad/.),)
 SAPPHIRE_ROOT ?= $(HOME)/Sharkk/sapphire-wt/silphroad
-HYDRO := $(SAPPHIRE_ROOT)/hydro
-SAPPHIRE := $(SAPPHIRE_ROOT)/sapphire
-ARCH ?= $(shell uname -m)
+else
+SAPPHIRE_ROOT ?= $(HOME)/Sharkk/sapphire
+endif
+ifneq ($(wildcard $(SAPPHIRE_ROOT)/bin/sapphire),)
+SAPPHIRE_BIN_DIR := $(SAPPHIRE_ROOT)/bin
+else
+SAPPHIRE_BIN_DIR := $(SAPPHIRE_ROOT)
+endif
+HYDRO ?= $(SAPPHIRE_BIN_DIR)/hydro
+SAPPHIRE ?= $(SAPPHIRE_BIN_DIR)/sapphire
+RAW_ARCH := $(if $(ARCH),$(ARCH),$(shell uname -m))
+ifeq ($(RAW_ARCH),arm64)
+ARCH := aarch64
+else ifeq ($(RAW_ARCH),amd64)
+ARCH := x86_64
+else
+ARCH := $(RAW_ARCH)
+endif
 ifeq ($(ARCH),aarch64)
 TARGET := aapcs64
 else ifeq ($(ARCH),x86_64)
@@ -12,6 +34,7 @@ endif
 
 .PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration _force_version
 .PHONY: dashboard preview up-integration operator-integration dns-ssh-integration update-integration release-artifacts
+.PHONY: check release-artifacts-all ci-test
 all: road link node
 ifeq ($(ARCH),x86_64)
 all: dashboard
@@ -71,7 +94,8 @@ build/dns_tests.asm: tests/dns.hydro build/dns.asm build/directory.asm
 build/tests.asm: tests/main.hydro build/map_tests.asm build/state_tests.asm build/link.asm build/transport_tests.asm build/peer_tests.asm build/directory_tests.asm build/dns_tests.asm
 
 build/%.asm: $(HYDRO) | build
-	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard --reproducible -o $@
+	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard --reproducible -o $@.tmp
+	mv $@.tmp $@
 
 build/silphroad: src/node/main.asm build/node.asm build/version.asm src/node/client.sh src/node/install.sh
 build/tests: tests/main.asm build/tests.asm
@@ -118,5 +142,20 @@ update-integration: dashboard
 windows-test:
 	SAPPHIRE_ROOT="$(SAPPHIRE_ROOT)" sh tests/windows/check.sh
 
+ifeq ($(ARCH),x86_64)
 release-artifacts: node dashboard
+else
+release-artifacts: node
+endif
 	SILPHROAD_SKIP_BUILD=1 sh scripts/release.sh artifacts dist
+
+check: $(SAPPHIRE) node build/dashboard.asm
+	$(SAPPHIRE) check --target sysv_x64 --failures-only -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard src/node/main.asm
+	$(SAPPHIRE) check --target aapcs64 --failures-only -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard src/node/main.asm
+	$(SAPPHIRE) check --target sysv_x64 --failures-only -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard src/dashboard/main.asm
+
+release-artifacts-all:
+	SAPPHIRE_ROOT="$(SAPPHIRE_ROOT)" HYDRO="$(HYDRO)" SAPPHIRE="$(SAPPHIRE)" sh scripts/release.sh artifacts-all dist
+
+ci-test:
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -p 'test_*.py' -v
