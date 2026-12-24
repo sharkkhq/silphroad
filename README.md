@@ -40,4 +40,4 @@ For incoming SSH, run `silphroad ssh enable` on the destination with OpenSSH Ser
 
 Silph Road is experimental and hasn't been audited for production use.
 
-[Setup and troubleshooting](GUIDE.md) · [Updates](GUIDE.md#versioning-and-updates) · [Releases](https://github.com/sharkkhq/silphroad/releases) · [Changelog](CHANGELOG.md)
+[Setup and troubleshooting](GUIDE.md) · [Updates](GUIDE.md#versioning-and-updates) · [Releases](https://github.com/sharkkhq/silphroad/releases) · [Changelog](CHANGELOG.md) · [Wishlist](TODO.md)
