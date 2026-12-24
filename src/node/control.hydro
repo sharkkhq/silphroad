@@ -42,7 +42,7 @@ export function allowed(action: *const u8, target: *const u8): bool
 	if strings.eq(action, "up") then return true end
 	if strings.eq(action, "ssh-key") then return valid_ssh_key(target) end
 	if strings.eq(action, "ssh-enable") or strings.eq(action, "ssh-disable") then return target == nil end
-	return target == nil and (strings.eq(action, "down") or strings.eq(action, "reup") or strings.eq(action, "status") or strings.eq(action, "logout"))
+	return target == nil and (strings.eq(action, "down") or strings.eq(action, "reup") or strings.eq(action, "status") or strings.eq(action, "logout") or strings.eq(action, "update") or strings.eq(action, "update-check"))
 end
 
 function run(action: *const u8, target: *const u8, remote: bool, operator: *const u8, envp: **const u8): i64
@@ -110,7 +110,7 @@ function confirm(fd: i64): bool
 	return net.send_all(fd, "n", 1) == 1
 end
 
-function request(action: *const u8, target: *const u8): i64
+function request(action: *const u8, target: *const u8, envp: **const u8, fallback_local_check: bool): i64
 	// Validate operator-supplied keys before they reach the root service.
 	if strings.eq(action, "ssh-key") and not valid_ssh_key(target) then return cli.fail("invalid SSH public key\n") end
 	local buf: [4096]u8
@@ -134,7 +134,10 @@ function request(action: *const u8, target: *const u8): i64
 	defer osfs.close(fd)
 	local result = lifecycle.connect(fd)
 	if result == -13 then return cli.fail("access denied: not the Silph Road operator\n") end
-	if result ~= 0 then return cli.fail("operator socket unavailable; run sudo silphroad install\n") end
+	if result ~= 0 then
+		if fallback_local_check then return run("update-check-local", nil, false, "", envp) end
+		return cli.fail("operator socket unavailable; run sudo silphroad install\n")
+	end
 	if not peer_is(fd, 0) then return cli.fail("untrusted operator socket\n") end
 	if net.send_all(fd, &buf[0], n + 1) ~= ((n + 1) as isize) then return cli.fail("cannot send operator request\n") end
 	// Text interleaved with prompt, success, failure, keepalive and commit markers.
@@ -159,10 +162,72 @@ function request(action: *const u8, target: *const u8): i64
 	return cli.fail("operator connection closed without a result\n")
 end
 
+function _is_flag(s: *const u8): bool
+	return s ~= nil and s[0] == 45
+end
+
+function _valid_source_arg(s: *const u8): bool
+	if s == nil or s[0] == 0 then return false end
+	if strings.eq(s, "--github") then return true end
+	return not _is_flag(s)
+end
+
+function _update_usage(): i64
+	return cli.fail("usage: silphroad update [--check [SOURCE] | --force [SOURCE] | --set-url URL | --clear-url | SOURCE]\n")
+end
+
+export function dispatch_update(argc: u64, argv: **const u8, envp: **const u8): i64
+	local is_root = proc.geteuid() == 0
+	if argc == 2 then
+		if is_root then return run("update", nil, false, "", envp) end
+		return request("update", nil, envp, false)
+	end
+	if argc == 3 then
+		local a = argv[2]
+		if strings.eq(a, "--check") then
+			if is_root then return run("update-check", nil, false, "", envp) end
+			return request("update-check", nil, envp, true)
+		end
+		if strings.eq(a, "--force") then
+			if not is_root then return cli.fail("administrator privileges required\n") end
+			return run("update-force", nil, false, "", envp)
+		end
+		if strings.eq(a, "--clear-url") then
+			if not is_root then return cli.fail("administrator privileges required\n") end
+			return run("update-clear-url", nil, false, "", envp)
+		end
+		if strings.eq(a, "--set-url") then return _update_usage() end
+		if not _valid_source_arg(a) then return _update_usage() end
+		if not is_root then return cli.fail("administrator privileges required\n") end
+		return run("update", a, false, "", envp)
+	end
+	if argc == 4 then
+		local a = argv[2]
+		local b = argv[3]
+		if strings.eq(a, "--check") then
+			if not _valid_source_arg(b) then return _update_usage() end
+			if is_root then return run("update-check", b, false, "", envp) end
+			return run("update-check-local", b, false, "", envp)
+		end
+		if strings.eq(a, "--force") then
+			if not _valid_source_arg(b) then return _update_usage() end
+			if not is_root then return cli.fail("administrator privileges required\n") end
+			return run("update-force", b, false, "", envp)
+		end
+		if strings.eq(a, "--set-url") then
+			if b == nil or b[0] == 0 or _is_flag(b) then return _update_usage() end
+			if not is_root then return cli.fail("administrator privileges required\n") end
+			return run("update-set-url", b, false, "", envp)
+		end
+		return _update_usage()
+	end
+	return _update_usage()
+end
+
 export function dispatch(action: *const u8, target: *const u8, envp: **const u8): i64
 	if proc.geteuid() ~= 0 then
 		if not allowed(action, target) then return cli.fail("administrator privileges required\n") end
-		return request(action, target)
+		return request(action, target, envp, false)
 	end
 	if strings.eq(action, "control") then return serve(target, envp) end
 	if strings.eq(action, "ssh-key") and not valid_ssh_key(target) then return cli.fail("invalid SSH public key\n") end

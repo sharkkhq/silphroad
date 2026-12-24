@@ -2,7 +2,8 @@
 set -efu
 umask 077
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
-export PATH
+LC_ALL=C
+export PATH LC_ALL
 self=$1 action=$2 target=${3-}
 home=/var/lib/silphroad
 bin=$home/silphroad
@@ -110,13 +111,606 @@ Match Address 10.10.0.0/24 User $1
 Match all
 EOF
 }
-[ "$(id -u)" = 0 ] || die 'run this command with sudo'
+valid_origin() {
+    case $1 in https://?*) ;; *) return 1;; esac
+    vo_rest=${1#https://}
+    case $vo_rest in *[!a-z0-9.:-]*) return 1;; esac
+    vo_host=${vo_rest%%:*}
+    if [ "$vo_host" != "$vo_rest" ]; then
+        vo_port=${vo_rest#*:}
+        case $vo_port in ''|0*|*[!0-9]*) return 1;; esac
+        [ "${#vo_port}" -le 5 ] || return 1
+        [ "$vo_port" -ge 1 ] && [ "$vo_port" -le 65535 ] && [ "$vo_port" -ne 443 ] || return 1
+    fi
+    [ "${#vo_host}" -ge 1 ] && [ "${#vo_host}" -le 253 ] || return 1
+    case $vo_host in .*|*.|*..*) return 1;; esac
+    vo_ifs=$IFS
+    IFS=.
+    set -- $vo_host
+    IFS=$vo_ifs
+    for vo_lbl in "$@"; do
+        [ "${#vo_lbl}" -ge 1 ] && [ "${#vo_lbl}" -le 63 ] || return 1
+        case $vo_lbl in -*|*-|*[!a-z0-9-]*) return 1;; esac
+    done
+    return 0
+}
+valid_ver() {
+    case $1 in [0-9]*) ;; *) return 1;; esac
+    case $1 in *[!0-9A-Za-z.+-]*) return 1;; esac
+    [ "${#1}" -ge 1 ] && [ "${#1}" -le 40 ]
+}
+detect_arch() {
+    case "$(uname -sm)" in
+        'Linux x86_64')
+            arch_key=linux_x86_64
+            elf_mach=3e00
+            ;;
+        'Linux aarch64')
+            arch_key=linux_arm64
+            elf_mach=b700
+            ;;
+        *)
+            die 'requires Linux x86-64 or ARM64'
+            ;;
+    esac
+}
+check_elf() {
+    elf_hdr=$(od -An -tx1 -N20 "$1" 2>/dev/null | tr -d ' \n\r\t') || die 'cannot read candidate binary'
+    [ "${#elf_hdr}" = 40 ] || die 'candidate is not a valid ELF64 executable'
+    case $elf_hdr in
+        7f454c46020101*) ;;
+        *) die 'candidate is not a Linux ELF64 little-endian binary';;
+    esac
+    elf_type=$(printf '%s' "$elf_hdr" | cut -c33-36)
+    case $elf_type in
+        0200|0300) ;;
+        *) die 'candidate is not an ELF64 executable';;
+    esac
+    elf_got=$(printf '%s' "$elf_hdr" | cut -c37-40)
+    [ "$elf_got" = "$elf_mach" ] || die "candidate ELF architecture mismatch (expected $arch_key)"
+}
+parse_manifest() {
+    mf_size=$(wc -c < "$1") || die 'cannot read version manifest'
+    [ "$mf_size" -gt 0 ] && [ "$mf_size" -le 65536 ] || die 'version manifest size out of range'
+    mf_parsed=$(awk -v arch="$arch_key" '
+    function fail() { exit 1 }
+    function skip_ws() {
+        while (pos <= n) {
+            c = substr(s, pos, 1)
+            if (c == " " || c == "\t" || c == "\r" || c == "\n") pos++
+            else break
+        }
+    }
+    function read_str(   out, ch, hex, hi) {
+        if (substr(s, pos, 1) != "\"") fail()
+        pos++
+        out = ""
+        while (pos <= n) {
+            ch = substr(s, pos, 1)
+            if (ch == "\"") { pos++; return out }
+            if (ch == "\\") {
+                pos++
+                if (pos > n) fail()
+                ch = substr(s, pos, 1)
+                if (ch == "\"" || ch == "\\" || ch == "/") { out = out ch; pos++ }
+                else if (ch == "b") { out = out "\b"; pos++ }
+                else if (ch == "f") { out = out "\f"; pos++ }
+                else if (ch == "n") { out = out "\n"; pos++ }
+                else if (ch == "r") { out = out "\r"; pos++ }
+                else if (ch == "t") { out = out "\t"; pos++ }
+                else if (ch == "u") {
+                    if (pos + 4 > n) fail()
+                    hex = substr(s, pos + 1, 4)
+                    if (hex !~ /^[0-9A-Fa-f]{4}$/) fail()
+                    out = out "\\u" hex
+                    pos += 5
+                } else fail()
+            } else {
+                out = out ch
+                pos++
+            }
+        }
+        fail()
+    }
+    function skip_val(   ch, d) {
+        skip_ws()
+        if (pos > n) fail()
+        ch = substr(s, pos, 1)
+        if (ch == "\"") { read_str(); return }
+        if (ch == "{") {
+            pos++; d = 1
+            while (pos <= n && d > 0) {
+                ch = substr(s, pos, 1)
+                if (ch == "\"") read_str()
+                else if (ch == "{") { d++; pos++ }
+                else if (ch == "}") { d--; pos++ }
+                else pos++
+            }
+            if (d != 0) fail()
+            return
+        }
+        if (ch == "[") {
+            pos++; d = 1
+            while (pos <= n && d > 0) {
+                ch = substr(s, pos, 1)
+                if (ch == "\"") read_str()
+                else if (ch == "[") { d++; pos++ }
+                else if (ch == "]") { d--; pos++ }
+                else pos++
+            }
+            if (d != 0) fail()
+            return
+        }
+        while (pos <= n) {
+            ch = substr(s, pos, 1)
+            if (ch == "," || ch == "}" || ch == "]" || ch == " " || ch == "\t" || ch == "\r" || ch == "\n") break
+            pos++
+        }
+    }
+    function parse_arch_obj(   k, ch) {
+        if (substr(s, pos, 1) != "{") fail()
+        pos++
+        while (1) {
+            skip_ws()
+            if (pos > n) fail()
+            if (substr(s, pos, 1) == "}") { pos++; return }
+            k = read_str()
+            skip_ws()
+            if (substr(s, pos, 1) != ":") fail()
+            pos++
+            skip_ws()
+            if (k == "url") {
+                if (has_url) fail()
+                m_url = read_str(); has_url = 1
+            } else if (k == "sha256") {
+                if (has_sha) fail()
+                m_sha = read_str(); has_sha = 1
+            } else {
+                skip_val()
+            }
+            skip_ws()
+            ch = substr(s, pos, 1)
+            if (ch == ",") pos++
+            else if (ch == "}") { pos++; return }
+            else fail()
+        }
+    }
+    { s = s $0 "\n" }
+    END {
+        n = length(s); pos = 1
+        has_ver = 0; has_arch = 0; has_url = 0; has_sha = 0
+        skip_ws()
+        if (substr(s, pos, 1) != "{") fail()
+        pos++
+        while (1) {
+            skip_ws()
+            if (pos > n) fail()
+            if (substr(s, pos, 1) == "}") { pos++; break }
+            k = read_str()
+            skip_ws()
+            if (substr(s, pos, 1) != ":") fail()
+            pos++
+            skip_ws()
+            if (k == "version") {
+                if (has_ver) fail()
+                m_ver = read_str(); has_ver = 1
+            } else if (k == arch) {
+                if (has_arch) fail()
+                parse_arch_obj(); has_arch = 1
+            } else {
+                skip_val()
+            }
+            skip_ws()
+            ch = substr(s, pos, 1)
+            if (ch == ",") pos++
+            else if (ch == "}") { pos++; break }
+            else fail()
+        }
+        skip_ws()
+        if (pos <= n) fail()
+        if (!has_ver || !has_arch || !has_url || !has_sha) fail()
+        printf "%s\t%s\t%s\n", m_ver, m_url, m_sha
+    }' "$1") || die "invalid version.json manifest (missing version or $arch_key entry)"
+    mf_ifs=$IFS
+    IFS=$(printf '\t')
+    set -- $mf_parsed
+    IFS=$mf_ifs
+    [ "$#" = 3 ] || die 'invalid version.json manifest'
+    manifest_ver=$1
+    manifest_url=$2
+    manifest_sha=$3
+    valid_ver "$manifest_ver" || die "invalid version in manifest: $manifest_ver"
+    case $manifest_url in /?*) ;; *) die "invalid download URL in manifest: $manifest_url";; esac
+    case $manifest_url in *[!A-Za-z0-9._/-]*|*..*|*//*) die "invalid download URL in manifest: $manifest_url";; esac
+    [ "${#manifest_sha}" = 64 ] || die 'invalid sha256 in manifest'
+    case $manifest_sha in *[!0-9a-f]*) die 'invalid sha256 in manifest';; esac
+}
+read_pinned_url_from() {
+    rp_dir=$1
+    rp_f=$rp_dir/update-url
+    [ -d "$rp_dir" ] && [ ! -L "$rp_dir" ] || return 1
+    [ "$(stat -c '%u:%a' "$rp_dir")" = 0:700 ] || die "expected a private root-owned $rp_dir"
+    if [ -L "$rp_f" ]; then die "refusing to follow symlink $rp_f"; fi
+    [ -f "$rp_f" ] || return 1
+    [ "$(stat -c '%u:%a' "$rp_f")" = 0:600 ] || die "expected root-owned mode 0600 $rp_f"
+    awk 'NR > 1 { exit 1 }' "$rp_f" || die "invalid update-url in $rp_f"
+    rp_url=
+    IFS= read -r rp_url < "$rp_f" || true
+    valid_origin "$rp_url" || die "invalid update-url in $rp_f"
+    pinned_url=$rp_url
+    return 0
+}
+read_update_url() {
+    pinned_url=
+    if read_pinned_url_from "$home"; then return 0; fi
+    if read_pinned_url_from /opt/silphroad; then return 0; fi
+    return 1
+}
+read_runtime_versions() {
+    rt_svc_ver=
+    rt_hub_ver=
+    rt_f=/run/silphroad-client/version.info
+    [ -f "$rt_f" ] && [ ! -L "$rt_f" ] && [ -r "$rt_f" ] || return 0
+    while IFS=' ' read -r rt_tag rt_ver rt_proto rt_extra; do
+        [ -n "$rt_proto" ] && [ -z "$rt_extra" ] || continue
+        valid_ver "$rt_ver" || continue
+        if [ "$rt_tag" = client ] && [ -z "$rt_svc_ver" ]; then
+            rt_svc_ver=$rt_ver
+        elif [ "$rt_tag" = hub ] && [ -z "$rt_hub_ver" ]; then
+            rt_hub_ver=$rt_ver
+        fi
+    done < "$rt_f"
+}
+do_update_check() {
+    uc_is_root=$1
+    uc_src=$2
+    if [ "$uc_is_root" = 1 ]; then
+        if [ -f /usr/local/bin/silphroad ] && [ ! -L /usr/local/bin/silphroad ] && [ -r /usr/local/bin/silphroad ] && [ -x /usr/local/bin/silphroad ]; then
+            uc_bin=/usr/local/bin/silphroad
+        elif [ -f /opt/silphroad/silphroad ] && [ ! -L /opt/silphroad/silphroad ] && [ -r /opt/silphroad/silphroad ] && [ -x /opt/silphroad/silphroad ]; then
+            uc_bin=/opt/silphroad/silphroad
+        else
+            uc_bin=$self
+        fi
+    else
+        uc_bin=$self
+    fi
+    uc_cli_ver=$("$uc_bin" version --short 2>/dev/null || echo unknown)
+    echo "CLI: $uc_cli_ver"
+    read_runtime_versions
+    if [ -n "$rt_svc_ver" ]; then
+        if [ "$rt_svc_ver" != "$uc_cli_ver" ]; then
+            echo "Service: $rt_svc_ver (restart needed: silphroad reup)"
+        else
+            echo "Service: $rt_svc_ver"
+        fi
+    fi
+    if [ -n "$rt_hub_ver" ]; then
+        echo "Hub: $rt_hub_ver"
+    fi
+    if [ -z "$uc_src" ] && [ "$uc_is_root" = 1 ]; then
+        if read_update_url; then uc_src=$pinned_url; fi
+    fi
+    if [ -z "$uc_src" ]; then
+        echo 'Source: none (configure with: sudo silphroad update --set-url https://...)'
+        return 0
+    fi
+    detect_arch
+    command -v sha256sum >/dev/null || die 'missing sha256sum'
+    uc_cur_sha=$(sha256sum "$uc_bin" | awk '{print $1}')
+    if [ "$uc_src" = --github ] || case $uc_src in https://*) true;; *) false;; esac; then
+        command -v curl >/dev/null || die 'missing curl'
+        upd_tmp1=$(mktemp) || die 'cannot create temp file'
+        if [ "$uc_src" = --github ]; then
+            curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --connect-timeout 15 --max-time 60 \
+                'https://github.com/sharkkhq/silphroad/releases/latest/download/version.json' -o "$upd_tmp1" \
+                || die 'cannot download version manifest from GitHub'
+        else
+            valid_origin "$uc_src" || die 'invalid HTTPS origin (expected https://host[:port])'
+            curl -qfsS --proto =https --tlsv1.2 --connect-timeout 15 --max-time 60 \
+                "$uc_src/version.json" -o "$upd_tmp1" \
+                || die "cannot download $uc_src/version.json"
+        fi
+        parse_manifest "$upd_tmp1"
+        rm -f "$upd_tmp1"
+        upd_tmp1=
+        echo "Available: $manifest_ver ($uc_src)"
+        if [ "$uc_cur_sha" = "$manifest_sha" ]; then
+            echo 'Status: Up to date'
+        else
+            echo "Status: Update available ($uc_cli_ver -> $manifest_ver)"
+        fi
+    else
+        die 'update --check expects an HTTPS origin or --github'
+    fi
+}
+upd_tmp1= upd_tmp2= upd_tmp3=
+bak_usr= bak_home= bak_opt= bak_unit=
+swapped_usr=0 swapped_home=0 swapped_opt=0 swapped_unit=0
+client_was_active=0 mesh_was_active=0
 control=${4-}
 operator_uid=${5-}
+upd_cleanup() {
+    uc_rc=$?
+    for uc_f in "$upd_tmp1" "$upd_tmp2" "$upd_tmp3" "$bak_usr" "$bak_home" "$bak_opt" "$bak_unit"; do
+        if [ -n "$uc_f" ]; then rm -f "$uc_f"; fi
+    done
+    if [ "$control" = control ]; then
+        if [ "$uc_rc" = 0 ]; then printf '\002'; else printf '\003'; fi
+    fi
+}
+set_upd_traps() {
+    trap upd_cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+}
+if [ "$action" = update-check-local ]; then
+    set_upd_traps
+    do_update_check 0 "$target"
+    exit 0
+fi
+[ "$(id -u)" = 0 ] || die 'run this command with sudo'
 if [ "$control" = control ]; then
     # The control handler must return through EXIT, not exec the final command.
     exec 2>&1
-    trap 'if [ "$?" = 0 ]; then printf "\002"; else printf "\003"; fi' EXIT
+    set_upd_traps
+fi
+if [ "$action" = update-check ]; then
+    if [ "$control" != control ]; then set_upd_traps; fi
+    [ "$control" != control ] || [ -z "$target" ] || die 'administrator privileges required'
+    do_update_check 1 "$target"
+    exit 0
+fi
+if [ "$action" = update-set-url ]; then
+    [ "$control" != control ] || die 'administrator privileges required'
+    valid_origin "$target" || die 'invalid HTTPS origin (expected https://host[:port])'
+    if [ -d /opt/silphroad ] && [ ! -d "$home" ]; then
+        url_dir=/opt/silphroad
+    else
+        url_dir=$home
+        if [ ! -e "$home" ]; then mkdir -m 700 "$home"; fi
+    fi
+    [ -d "$url_dir" ] && [ ! -L "$url_dir" ] && [ "$(stat -c '%u:%a' "$url_dir")" = 0:700 ] || die "expected a private root-owned $url_dir"
+    [ ! -L "$url_dir/update-url" ] && [ ! -d "$url_dir/update-url" ] || die "refusing to replace $url_dir/update-url"
+    set_upd_traps
+    upd_tmp1=$(mktemp "$url_dir/.update-url.XXXXXXXX") || die 'cannot write update-url'
+    printf '%s\n' "$target" > "$upd_tmp1" || die 'cannot write update-url'
+    chmod 600 "$upd_tmp1" || die 'cannot set update-url permissions'
+    mv -f "$upd_tmp1" "$url_dir/update-url" || die 'cannot install update-url'
+    upd_tmp1=
+    echo "Update URL set to $target."
+    exit 0
+fi
+if [ "$action" = update-clear-url ]; then
+    [ "$control" != control ] || die 'administrator privileges required'
+    [ -z "$target" ] || die 'update --clear-url takes no argument'
+    for uc_d in "$home" /opt/silphroad; do
+        if [ -d "$uc_d" ] && [ ! -L "$uc_d" ] && [ "$(stat -c '%u:%a' "$uc_d")" = 0:700 ] && [ -f "$uc_d/update-url" ] && [ ! -L "$uc_d/update-url" ]; then
+            rm -f "$uc_d/update-url"
+        fi
+    done
+    echo 'Update URL cleared.'
+    exit 0
+fi
+if [ "$action" = update ] || [ "$action" = update-force ]; then
+    if [ "$control" != control ]; then set_upd_traps; fi
+    if [ "$control" = control ]; then
+        [ "$action" = update ] && [ -z "$target" ] || die 'administrator privileges required'
+    fi
+    detect_arch
+    for uc_cmd in sha256sum od mktemp stat flock; do
+        command -v "$uc_cmd" >/dev/null || die "missing $uc_cmd"
+    done
+    # Lock state directory early so concurrent updates cannot interleave.
+    if [ -L "$home" ]; then die "expected a private root-owned $home"; fi
+    if [ -d "$home" ]; then
+        [ "$(stat -c '%u:%a' "$home")" = 0:700 ] || die "expected a private root-owned $home"
+        exec 9< "$home"
+        flock -n 9 || die 'another client command is running; interrupt any pending up and retry'
+    elif [ -d /opt/silphroad ] && [ ! -L /opt/silphroad ]; then
+        [ "$(stat -c '%u:%a' /opt/silphroad)" = 0:700 ] || die 'expected a private root-owned /opt/silphroad'
+        exec 9< /opt/silphroad
+        flock -n 9 || die 'another update is already running'
+    fi
+    # Pick an executable target directory for staging (safe even when /tmp is mounted noexec).
+    if [ -d "$home" ]; then
+        upd_stage_dir=$home
+    elif [ -d /opt/silphroad ] && [ ! -L /opt/silphroad ]; then
+        upd_stage_dir=/opt/silphroad
+    else
+        if [ ! -e /usr/local/bin ]; then mkdir -m 755 /usr/local/bin || die 'cannot create /usr/local/bin'; fi
+        [ -d /usr/local/bin ] && [ ! -L /usr/local/bin ] || die 'invalid /usr/local/bin'
+        upd_stage_dir=/usr/local/bin
+    fi
+    upd_src=$target
+    upd_remote=0
+    if [ -z "$upd_src" ]; then
+        read_update_url || die 'no update URL configured; run: sudo silphroad update --set-url https://... (or pass a URL, --github, or local binary path)'
+        upd_src=$pinned_url
+    fi
+    if [ "$upd_src" = --github ]; then
+        upd_remote=1
+        command -v curl >/dev/null || die 'missing curl'
+        upd_tmp1=$(mktemp "$upd_stage_dir/.manifest.XXXXXXXX") || die 'cannot create temp file'
+        curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --connect-timeout 15 --max-time 60 \
+            'https://github.com/sharkkhq/silphroad/releases/latest/download/version.json' -o "$upd_tmp1" \
+            || die 'cannot download version manifest from GitHub'
+        parse_manifest "$upd_tmp1"
+        rm -f "$upd_tmp1"
+        upd_tmp1=
+        upd_rel=${manifest_url#/}
+        upd_tmp2=$(mktemp "$upd_stage_dir/.cand.XXXXXXXX") || die 'cannot create temp file'
+        curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --connect-timeout 15 --max-time 300 \
+            "https://github.com/sharkkhq/silphroad/releases/latest/download/$upd_rel" -o "$upd_tmp2" \
+            || die 'cannot download binary from GitHub'
+    elif case $upd_src in https://*) true;; *) false;; esac; then
+        upd_remote=1
+        valid_origin "$upd_src" || die 'invalid HTTPS origin (expected https://host[:port])'
+        command -v curl >/dev/null || die 'missing curl'
+        upd_tmp1=$(mktemp "$upd_stage_dir/.manifest.XXXXXXXX") || die 'cannot create temp file'
+        curl -qfsS --proto =https --tlsv1.2 --connect-timeout 15 --max-time 60 \
+            "$upd_src/version.json" -o "$upd_tmp1" \
+            || die "cannot download $upd_src/version.json"
+        parse_manifest "$upd_tmp1"
+        rm -f "$upd_tmp1"
+        upd_tmp1=
+        upd_tmp2=$(mktemp "$upd_stage_dir/.cand.XXXXXXXX") || die 'cannot create temp file'
+        curl -qfsS --proto =https --tlsv1.2 --connect-timeout 15 --max-time 300 \
+            "${upd_src}${manifest_url}" -o "$upd_tmp2" \
+            || die "cannot download ${upd_src}${manifest_url}"
+    else
+        [ "$control" != control ] || die 'administrator privileges required'
+        [ -f "$upd_src" ] && [ ! -L "$upd_src" ] && [ -r "$upd_src" ] && [ -s "$upd_src" ] || die "cannot read candidate binary: $upd_src"
+        upd_tmp2=$(mktemp "$upd_stage_dir/.cand.XXXXXXXX") || die 'cannot create temp file'
+        cp "$upd_src" "$upd_tmp2" || die 'cannot stage candidate binary'
+    fi
+    cand=$upd_tmp2
+    if [ "$upd_remote" = 1 ]; then
+        printf '%s  %s\n' "$manifest_sha" "$cand" | sha256sum -c - >/dev/null || die 'SHA-256 verification failed'
+    fi
+    check_elf "$cand"
+    chmod 700 "$cand" || die 'cannot set candidate permissions'
+    new_ver=$("$cand" version --short) || die 'candidate failed version check'
+    valid_ver "$new_ver" || die "candidate reported invalid version: $new_ver"
+    if [ "$upd_remote" = 1 ]; then
+        [ "$new_ver" = "$manifest_ver" ] || die "binary version ($new_ver) does not match manifest ($manifest_ver)"
+    fi
+    if [ -f /usr/local/bin/silphroad ] && [ ! -L /usr/local/bin/silphroad ]; then
+        inst_bin=/usr/local/bin/silphroad
+    elif [ -f /opt/silphroad/silphroad ] && [ ! -L /opt/silphroad/silphroad ]; then
+        inst_bin=/opt/silphroad/silphroad
+    else
+        inst_bin=$self
+    fi
+    old_ver=$("$inst_bin" version --short 2>/dev/null || echo unknown)
+    if [ "$action" != update-force ]; then
+        cand_sha=$(sha256sum "$cand" | awk '{print $1}')
+        inst_sha=$(sha256sum "$inst_bin" | awk '{print $1}')
+        up_to_date=1
+        if [ "$cand_sha" != "$inst_sha" ]; then up_to_date=0; fi
+        if [ -f "$bin" ] && [ ! -L "$bin" ] && ! cmp -s "$cand" "$bin"; then up_to_date=0; fi
+        if [ -f /opt/silphroad/silphroad ] && [ ! -L /opt/silphroad/silphroad ] && ! cmp -s "$cand" /opt/silphroad/silphroad; then up_to_date=0; fi
+        read_runtime_versions
+        if [ -n "$rt_svc_ver" ] && [ "$rt_svc_ver" != "$new_ver" ]; then up_to_date=0; fi
+        if [ "$up_to_date" = 1 ]; then
+            echo "Already up to date ($new_ver)."
+            exit 0
+        fi
+    fi
+    rollback_update() {
+        rb_msg=$1
+        if [ "$swapped_unit" = 1 ]; then
+            if [ -n "$bak_unit" ] && [ -f "$bak_unit" ]; then
+                mv -f "$bak_unit" "$unit" 2>/dev/null || true
+                bak_unit=
+            else
+                rm -f "$unit" 2>/dev/null || true
+            fi
+            systemctl daemon-reload 2>/dev/null || true
+        fi
+        if [ "$swapped_opt" = 1 ] && [ -n "$bak_opt" ] && [ -f "$bak_opt" ]; then
+            mv -f "$bak_opt" /opt/silphroad/silphroad 2>/dev/null || true
+            bak_opt=
+        fi
+        if [ "$swapped_home" = 1 ] && [ -n "$bak_home" ] && [ -f "$bak_home" ]; then
+            mv -f "$bak_home" "$bin" 2>/dev/null || true
+            bak_home=
+        fi
+        if [ "$swapped_usr" = 1 ] && [ -n "$bak_usr" ] && [ -f "$bak_usr" ]; then
+            mv -f "$bak_usr" /usr/local/bin/silphroad 2>/dev/null || true
+            bak_usr=
+        fi
+        if [ "$client_was_active" = 1 ]; then
+            systemctl restart "$service" 2>/dev/null || true
+        fi
+        if [ "$mesh_was_active" = 1 ]; then
+            systemctl restart silphroad-mesh.service 2>/dev/null || true
+        fi
+        die "$rb_msg (rolled back to previous version)"
+    }
+    stage_backup() {
+        sb_path=$1 sb_dir=$2 sb_name=$3
+        sb_bak=$(mktemp "$sb_dir/.$sb_name.bak.XXXXXXXX") || return 1
+        cp -p "$sb_path" "$sb_bak" || { rm -f "$sb_bak"; return 1; }
+        printf '%s' "$sb_bak"
+    }
+    atomic_install_bin() {
+        ai_src=$1 ai_dir=$2 ai_name=$3 ai_mode=$4
+        ai_dest=$ai_dir/$ai_name
+        [ ! -L "$ai_dest" ] && [ ! -d "$ai_dest" ] || return 1
+        upd_tmp3=$(mktemp "$ai_dir/.$ai_name.XXXXXXXX") || return 1
+        cp "$ai_src" "$upd_tmp3" || return 1
+        chmod "$ai_mode" "$upd_tmp3" || return 1
+        mv -f "$upd_tmp3" "$ai_dest" || return 1
+        upd_tmp3=
+    }
+    # Ignore SIGPIPE across the critical swap/restart window so client disconnect cannot abort mid-swap.
+    trap '' PIPE
+    if [ -f /usr/local/bin/silphroad ] || [ ! -d /opt/silphroad ]; then
+        if [ ! -e /usr/local/bin ]; then mkdir -m 755 /usr/local/bin || die 'cannot create /usr/local/bin'; fi
+        [ -d /usr/local/bin ] && [ ! -L /usr/local/bin ] || die 'invalid /usr/local/bin'
+        if [ -f /usr/local/bin/silphroad ] && [ ! -L /usr/local/bin/silphroad ]; then
+            bak_usr=$(stage_backup /usr/local/bin/silphroad /usr/local/bin silphroad) || die 'cannot back up /usr/local/bin/silphroad'
+        fi
+        atomic_install_bin "$cand" /usr/local/bin silphroad 755 || rollback_update 'cannot install /usr/local/bin/silphroad'
+        swapped_usr=1
+    fi
+    if [ -d "$home" ] && { [ -f "$home/assignment" ] || [ -f "$bin" ]; }; then
+        if [ -f "$bin" ] && [ ! -L "$bin" ]; then
+            bak_home=$(stage_backup "$bin" "$home" silphroad) || rollback_update "cannot back up $bin"
+        fi
+        atomic_install_bin "$cand" "$home" silphroad 700 || rollback_update "cannot install $bin"
+        swapped_home=1
+        write_ssh_client_conf || rollback_update 'cannot update SSH client configuration'
+        if command -v systemctl >/dev/null 2>&1 && systemctl list-units --no-pager >/dev/null 2>&1; then
+            if [ -f "$unit" ] && [ ! -L "$unit" ]; then
+                bak_unit=$(stage_backup "$unit" /etc/systemd/system silphroad-client.service) || rollback_update "cannot back up $unit"
+            fi
+            if ! (install_unit); then rollback_update "cannot install $unit"; fi
+            swapped_unit=1
+            if systemctl is-active --quiet "$service"; then
+                client_was_active=1
+                systemctl restart "$service" || rollback_update "cannot restart $service"
+            fi
+        fi
+    fi
+    if [ -f /opt/silphroad/silphroad ] && [ ! -L /opt/silphroad/silphroad ]; then
+        [ -d /opt/silphroad ] && [ ! -L /opt/silphroad ] && [ "$(stat -c '%u:%a' /opt/silphroad)" = 0:700 ] || rollback_update 'expected a private root-owned /opt/silphroad'
+        bak_opt=$(stage_backup /opt/silphroad/silphroad /opt/silphroad silphroad) || rollback_update 'cannot back up /opt/silphroad/silphroad'
+        atomic_install_bin "$cand" /opt/silphroad silphroad 700 || rollback_update 'cannot install /opt/silphroad/silphroad'
+        swapped_opt=1
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet silphroad-mesh.service 2>/dev/null; then
+            mesh_was_active=1
+            systemctl restart silphroad-mesh.service || rollback_update 'cannot restart silphroad-mesh.service'
+        fi
+    fi
+    trap - PIPE
+    if (
+        set +f
+        tab=$(printf '\t')
+        for cmdf in /proc/[0-9]*/cmdline; do
+            [ -r "$cmdf" ] || continue
+            cmd=$(tr '\0' '\t' < "$cmdf" 2>/dev/null || true)
+            IFS=$tab read -r arg0 arg1 _rest <<EOF
+$cmd
+EOF
+            case $arg0 in
+                silphroad|*/silphroad)
+                    if [ "$arg1" = hub ]; then exit 0; fi
+                    ;;
+            esac
+        done
+        exit 1
+    ); then
+        echo "Note: a silphroad hub process is running; restart your hub service to use $new_ver."
+    fi
+    if [ -n "$old_ver" ] && [ "$old_ver" != unknown ]; then
+        echo "Updated Silph Road: $old_ver -> $new_ver"
+    else
+        echo "Updated Silph Road to $new_ver"
+    fi
+    exit 0
 fi
 if [ "$action" = resume ]; then
     read -r server pin name < "$home/identity"
@@ -127,13 +721,25 @@ if [ "$action" = resume ]; then
     exec "$bin" service "$endpoint" "$pin" "$road" "$version" "$slot" < "$home/node.key"
 fi
 if [ "$action" = status ]; then
-    if [ ! -f "$home/identity" ]; then echo 'Not registered'; exit 0; fi
+    if [ ! -f "$home/identity" ]; then
+        echo "Version: $("$self" version --short)"
+        echo 'Not registered'
+        exit 0
+    fi
     read -r server pin name < "$home/identity"
     echo "$name on $server"
-    if [ ! -f "$home/assignment" ]; then echo 'Registration incomplete; run silphroad up'; exit 0; fi
+    if [ ! -f "$home/assignment" ]; then
+        echo "Version: $("$self" version --short)"
+        echo 'Registration incomplete; run silphroad up'
+        exit 0
+    fi
     read -r road version slot < "$home/assignment"
     echo "Address: 10.10.0.$((slot + 1))"
-    if ! systemctl is-active --quiet "$service"; then echo 'Disconnected'; exit 0; fi
+    if ! systemctl is-active --quiet "$service"; then
+        echo "Version: $("$self" version --short)"
+        echo 'Disconnected'
+        exit 0
+    fi
     cd /run/silphroad-client || die 'service starting'
     "$self" connections
     exit 0
@@ -276,7 +882,7 @@ if [ "$action" = down ] || [ "$action" = logout ]; then
     if [ -f "$unit" ]; then systemctl disable --now "$service"; fi
     "$self" dns-cleanup || true
     if [ "$action" = logout ]; then
-        rm -f "$unit" node.key identity assignment silphroad .key .identity .assignment .client ssh_user.pub
+        rm -f "$unit" node.key identity assignment silphroad .key .identity .assignment .client ssh_user.pub update-url
         systemctl daemon-reload
         rm -f "$ssh_client_conf"
         if [ -e "$sshd_conf" ] && [ ! -d "$sshd_conf" ]; then

@@ -124,13 +124,36 @@ case $cmd in
 	artifacts)
 		[ "$#" -le 1 ] || usage
 		out_dir=${1:-dist}
+		arch=${ARCH:-$(uname -m)}
 		if [ "${SILPHROAD_SKIP_BUILD:-0}" != 1 ]; then
-			make -C "$ROOT" node dashboard
+			if [ "$arch" = x86_64 ]; then
+				make -C "$ROOT" ARCH="$arch" node dashboard
+			else
+				make -C "$ROOT" ARCH="$arch" node
+			fi
 		fi
 
 		[ -f "$ROOT/build/silphroad" ] || die "missing $ROOT/build/silphroad (run make node)"
-		[ -f "$ROOT/build/dashboard" ] || die "missing $ROOT/build/dashboard (run make dashboard)"
-		[ -f "$ROOT/dashboard/install.sh" ] || die "missing $ROOT/dashboard/install.sh"
+		elf_mach=$(od -An -tx1 -N20 "$ROOT/build/silphroad" 2>/dev/null | tr -d ' \n\r\t' | cut -c37-40)
+		case $elf_mach in
+			3e00)
+				bin_arch=x86_64
+				bin_name=silphroad-linux-x86_64
+				arch_key=linux_x86_64
+				;;
+			b700)
+				bin_arch=aarch64
+				bin_name=silphroad-linux-arm64
+				arch_key=linux_arm64
+				;;
+			*)
+				die "unsupported ELF architecture in $ROOT/build/silphroad"
+				;;
+		esac
+		if [ "$bin_arch" = x86_64 ]; then
+			[ -f "$ROOT/build/dashboard" ] || die "missing $ROOT/build/dashboard (run make dashboard)"
+			[ -f "$ROOT/dashboard/install.sh" ] || die "missing $ROOT/dashboard/install.sh"
+		fi
 
 		mkdir -p "$out_dir"
 		stage_dir=$(mktemp -d "${out_dir}/.stage.XXXXXX")
@@ -150,36 +173,61 @@ case $cmd in
 		protocol=$(extract_protocol "$tmp_asm") || die "failed to read protocol"
 		rm -f "$tmp_asm"
 
-		cp "$ROOT/build/silphroad" "$stage_dir/silphroad-linux-x86_64"
-		chmod 0755 "$stage_dir/silphroad-linux-x86_64"
+		# Verify prebuilt binaries match the version metadata when running natively.
+		if [ "$(uname -m)" = "$bin_arch" ]; then
+			got_client_ver=$("$ROOT/build/silphroad" version --short) || die "cannot query build/silphroad version"
+			[ "$got_client_ver" = "$full" ] || die "build/silphroad version ($got_client_ver) does not match current version ($full); rebuild before packaging"
+			if [ "$bin_arch" = x86_64 ]; then
+				got_dash_ver=$("$ROOT/build/dashboard" --version) || die "cannot query build/dashboard version"
+				case $got_dash_ver in
+					"silphroad-dashboard $full (protocol $protocol)") ;;
+					*) die "build/dashboard version ($got_dash_ver) does not match current version ($full); rebuild before packaging" ;;
+				esac
+			fi
+		fi
 
-		cp "$ROOT/build/dashboard" "$stage_dir/dashboard-linux-x86_64"
-		chmod 0755 "$stage_dir/dashboard-linux-x86_64"
+		cp "$ROOT/build/silphroad" "$stage_dir/$bin_name"
+		chmod 0755 "$stage_dir/$bin_name"
+		client_sha=$(sha256sum "$stage_dir/$bin_name" | awk '{print $1}')
 
-		cp "$ROOT/dashboard/install.sh" "$stage_dir/install.sh"
-		chmod 0644 "$stage_dir/install.sh"
-
-		client_sha=$(sha256sum "$stage_dir/silphroad-linux-x86_64" | awk '{print $1}')
-		dashboard_sha=$(sha256sum "$stage_dir/dashboard-linux-x86_64" | awk '{print $1}')
-
-		printf '{"version":"%s","semver":"%s","commit":"%s","protocol":%s,"linux_x86_64":{"url":"/silphroad-linux-x86_64","sha256":"%s"},"dashboard_linux_x86_64":{"url":"/dashboard-linux-x86_64","sha256":"%s"}}\n' \
-			"$full" "$semver" "$commit" "$protocol" "$client_sha" "$dashboard_sha" \
-			> "$stage_dir/version.json"
-		chmod 0644 "$stage_dir/version.json"
-
-		(
-			cd "$stage_dir"
-			sha256sum \
-				dashboard-linux-x86_64 \
-				install.sh \
-				silphroad-linux-x86_64 \
-				version.json
-		) > "$stage_dir/SHA256SUMS"
-		chmod 0644 "$stage_dir/SHA256SUMS"
-
-		for f in silphroad-linux-x86_64 dashboard-linux-x86_64 install.sh version.json SHA256SUMS; do
-			mv -f "$stage_dir/$f" "$out_dir/$f"
-		done
+		if [ "$bin_arch" = x86_64 ]; then
+			cp "$ROOT/build/dashboard" "$stage_dir/dashboard-linux-x86_64"
+			chmod 0755 "$stage_dir/dashboard-linux-x86_64"
+			cp "$ROOT/dashboard/install.sh" "$stage_dir/install.sh"
+			chmod 0644 "$stage_dir/install.sh"
+			dashboard_sha=$(sha256sum "$stage_dir/dashboard-linux-x86_64" | awk '{print $1}')
+			printf '{"version":"%s","semver":"%s","commit":"%s","protocol":%s,"%s":{"url":"/%s","sha256":"%s"},"dashboard_linux_x86_64":{"url":"/dashboard-linux-x86_64","sha256":"%s"}}\n' \
+				"$full" "$semver" "$commit" "$protocol" "$arch_key" "$bin_name" "$client_sha" "$dashboard_sha" \
+				> "$stage_dir/version.json"
+			chmod 0644 "$stage_dir/version.json"
+			(
+				cd "$stage_dir"
+				sha256sum \
+					dashboard-linux-x86_64 \
+					install.sh \
+					"$bin_name" \
+					version.json
+			) > "$stage_dir/SHA256SUMS"
+			chmod 0644 "$stage_dir/SHA256SUMS"
+			for f in "$bin_name" dashboard-linux-x86_64 install.sh version.json SHA256SUMS; do
+				mv -f "$stage_dir/$f" "$out_dir/$f"
+			done
+		else
+			printf '{"version":"%s","semver":"%s","commit":"%s","protocol":%s,"%s":{"url":"/%s","sha256":"%s"}}\n' \
+				"$full" "$semver" "$commit" "$protocol" "$arch_key" "$bin_name" "$client_sha" \
+				> "$stage_dir/version.json"
+			chmod 0644 "$stage_dir/version.json"
+			(
+				cd "$stage_dir"
+				sha256sum \
+					"$bin_name" \
+					version.json
+			) > "$stage_dir/SHA256SUMS"
+			chmod 0644 "$stage_dir/SHA256SUMS"
+			for f in "$bin_name" version.json SHA256SUMS; do
+				mv -f "$stage_dir/$f" "$out_dir/$f"
+			done
+		fi
 		rm -rf "$stage_dir"
 		;;
 
