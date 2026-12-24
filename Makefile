@@ -2,7 +2,7 @@ SAPPHIRE_ROOT ?= $(HOME)/Sharkk/sapphire-wt/silphroad
 HYDRO := $(SAPPHIRE_ROOT)/hydro
 SAPPHIRE := $(SAPPHIRE_ROOT)/sapphire
 
-.PHONY: all road link test node integration mesh-integration windows-test
+.PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration
 all: road link node
 node: build/silphroad
 road: build/store.asm
@@ -52,6 +52,13 @@ integration: node
 
 mesh-integration: node
 	sh tests/mesh.sh
+
+dashboard-test: node
+	node --check dashboard/app.js
+	node tests/dashboard.mjs
+
+install-integration: node
+	bash tests/install.sh
 
 windows-test:
 	SAPPHIRE_ROOT="$(SAPPHIRE_ROOT)" sh tests/windows/check.sh

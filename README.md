@@ -13,6 +13,8 @@ make road    # Road policy, maps and local storage
 make link    # DERP, transport and peer modules
 make node    # build/silphroad
 make test    # offline suite, no privileges needed
+make dashboard-test       # HTTP API with real Road state (Node.js 22+)
+make install-integration  # isolated installer, hub and TUN; requires systemd-analyze, curl, script, ss
 make mesh-integration                       # hub, three nodes, NAT, relay, expiry and recovery
 make windows-test                           # Windows x64 Link tests; see tests/windows/README.md
 make integration                            # two static SilphRoad nodes
@@ -22,6 +24,50 @@ KERNEL_PEER=1 KERNEL_DIAL=1 make integration # Linux WireGuard initiator
 ```
 
 Integration uses isolated user, mount and network namespaces, `/dev/net/tun`, `ip` and `ping`. Mesh tests also need `nft`, `ss`, bridge and NAT support. Kernel peer runs need `wg` and kernel WireGuard support. The executable needs no Go or C runtime.
+
+## Dashboard and one-command installation
+
+The field ledger manages **one existing Road**. Initialize it and start the UDP hub as below; skip manually creating invitations if using the dashboard. Run the dashboard as the Road owner (not root) in that same private directory. The dependency-free Node.js 22+ server calls the Hydro CLI, never parses `road.db`, and needs only the hub **public** key. Use a dedicated HTTPS hostname, not a URL subdirectory.
+
+```sh
+umask 077
+# Once only; keep this password in a password manager.
+openssl rand -hex 32 > admin.password
+repo=/absolute/path/to/silphroad
+hub_pub=$("$repo/build/silphroad" pubkey < hub.key)
+node "$repo/dashboard/server.mjs" https://road.example.com 192.0.2.1:51800 "$hub_pub" 8080 < admin.password
+```
+
+Replace both example addresses. The server binds only `127.0.0.1`; put an HTTPS proxy in front, e.g. this Caddyfile with DNS pointing to your VPS and TCP 80/443 open:
+
+```caddyfile
+road.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Do not expose the Road directory, enable CORS or log request/response bodies or Authorization headers. Restrict admin access at the proxy where possible. Only `GET /install.sh` and `GET /silphroad-linux-x86_64` are public. Restart the dashboard after rebuilding; downloads are pinned at startup. Login with HTTP Basic (`admin` and the generated password); use a private browser window and close it to clear cached credentials. A dashboard administrator controls the whole Road.
+
+1. Issue an invitation. Reissuing invalidates the old token. Fresh Roads already reserve invitations for slots 0 and 1; select either to rotate it. Give the recipient the command and separate secret privately. Verify the command's hub public key independently.
+2. On a Linux x86-64 host with systemd, TUN, Bash, sudo, curl, coreutils and iproute2, reserve UDP 51820, `sr0` and `10.10.0.0/24`. Apply firewall policy first. Review the command before running it as root. It verifies both SHA-256 digests, generates the private key locally, prompts without echo and installs `silphroad-mesh.service`. The hashes protect against changed downloads, not a compromised dashboard.
+3. Refresh the ledger and compare the **entire** public key printed by the client before approving. Grant both directions for each intended pair. The service requests maps for every other slot every five seconds; the hub still enforces approval and directed grants. This costs more traffic than a manual short peer list. The roster reports stored state, not live reachability. The startup version floor is pinned at invitation time; newer floors are memory-only. Raise the version in the unit before restarting if required.
+
+Inspect `systemctl status silphroad-mesh` and `journalctl -u silphroad-mesh`. A lost join reply may mean the hub already committed. Never delete `/opt/silphroad/node.key` or reissue blindly. Compare `/opt/silphroad/silphroad pubkey < /opt/silphroad/node.key` with the ledger. If enrolled, review and install `/opt/silphroad/mesh.service` as `/etc/systemd/system/silphroad-mesh.service` if missing, then `systemctl daemon-reload && systemctl enable --now silphroad-mesh`. If not enrolled, retry the manual `join` below using that same key and a valid invitation. To stop the client, `systemctl disable --now silphroad-mesh`; revoke both grants independently on the Road.
+
+### Management API
+
+Use the same Basic credentials over HTTPS. POST bodies are `application/json`, up to 4096 bytes. Supply only the listed fields. Slots are integers 0–253. Successful writes return `{}` unless noted. Errors return JSON `{error}` (400 invalid fields, 401 auth, 403 origin, 409 policy conflict, 413 size, 415 content type, 500 coordinator failure). Check state before retrying an uncertain mutation.
+
+| Method and path | Input and result |
+| --- | --- |
+| `GET /api/road` | `id` and `version` as decimal strings, `hub`, `hub_key`, `invited` slot numbers and `members` with `slot`, `public_key`, `endpoint`, `approved`, `grants` (outgoing slot numbers). No secrets. |
+| `POST /api/invite` | `slot` → `command`, `invitation` (shown once) |
+| `POST /api/enroll` | `slot`, `public_key`, `endpoint` (IPv4:port), `invitation`; manual admin enrollment only. Installed clients use encrypted UDP `join`, never admin credentials. |
+| `POST /api/approve` | `slot`, `public_key` |
+| `POST /api/grant`, `POST /api/revoke` | `slot`, `peer` (directed) |
+| `POST /api/map` | `slot`, `peer`, `ttl` (positive integer seconds) → `map` (base64 binary map for `managed`) |
+
+`curl -u admin https://road.example.com/api/road` prompts for the password. Road creation and key management remain local CLI operations.
 
 ## Run a managed mesh
 
@@ -129,6 +175,8 @@ road map 0 300 > map0.bin
 road map 1 300 > map1.bin
 road version
 ```
+
+`road status` prints `ROAD_ID VERSION`, then one line per reserved slot: `SLOT` alone for unused invitations or `SLOT APPROVED PUBLIC_KEY ENDPOINT [GRANTED_SLOT ...]` for members. Approval is 0 or 1.
 
 Commands: `road init ID` creates the Road and is rejected if `road.db` exists; `road version` prints the state version; `road invite SLOT` rotates an unused invitation; `road enroll SLOT PUBKEY ENDPOINT < INVITE` consumes the invitation and stores the key and UDP endpoint; `road approve SLOT PUBKEY` approves an enrolled slot only if `PUBKEY` matches the enrolled key; `road grant SLOT [PEER]` and `road revoke SLOT [PEER]` add or remove directed visibility and reject repeated/absent operations. Only slots 0 and 1 default to each other when `PEER` is omitted. `road map SLOT TTL_SECONDS [PEER]` writes a binary map record to stdout and exits nonzero if approval or grant is missing. Each successful mutation advances the version; `map` does not.
 
