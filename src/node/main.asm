@@ -36,6 +36,11 @@ import "services.asm" as services
 import "mesh.asm" as mesh
 import "rtnetlink.asm" as rtnetlink
 import "interface.asm" as iface
+import "std/crypto/sha256.asm" as sha256
+import "std/crypto/sha512.asm" as sha512
+import "std/crypto/ed25519.asm" as ed25519
+import "manifest.asm" as manifest
+import "standalone.asm" as standalone
 import "node.asm" as node
 import "std/net/stun.asm" as stun
 import "std/hash/crc32.asm" as crc32
@@ -95,6 +100,15 @@ emit mesh.rodata
 emit rtnetlink.text
 emit iface.text
 emit iface.rodata
+emit sha256.text
+emit sha512.text
+emit sha512.rodata
+emit ed25519.text
+emit ed25519.rodata
+emit manifest.text
+emit manifest.rodata
+emit standalone.text
+emit standalone.rodata
 emit node.text
 emit node.rodata
 emit stun.text

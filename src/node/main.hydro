@@ -18,6 +18,8 @@ import "admin.asm" as admin
 import "hub.asm" as hub
 import "join.asm" as join
 import "mesh.asm" as mesh
+import "manifest.asm" as views
+import "standalone.asm" as standalone
 import "interface.asm" as iface
 import "map.asm" as maps
 import "store.asm" as store
@@ -177,7 +179,8 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	local check_client = argc == 7 and strings.eq(argv[1], "check-client")
 	local service = argc == 7 and strings.eq(argv[1], "service")
 	local managed_service = service or (argc == 7 and strings.eq(argv[1], "mesh-service"))
-	local automatic = check_client or managed_service or (argc >= 7 and strings.eq(argv[1], "client"))
+	local independent = argc >= 2 and strings.eq(argv[1], "standalone")
+	local automatic = independent or check_client or managed_service or (argc >= 7 and strings.eq(argv[1], "client"))
 	local multi = automatic or (argc >= 10 and strings.eq(argv[1], "mesh"))
 	local node: Node
 	mem.zero(&node as *u8, sizeof(Node))
@@ -195,7 +198,14 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		return cli.print_key(&pub[0])
 	end
 	defer mem.secure_zero(&network as *u8, sizeof(mesh.Mesh))
-	if multi then
+	if independent then
+		local dir = osfs.open_ro(".")
+		if dir < 0 then return cli.fail("cannot open profile directory\n") end
+		local view: views.Manifest
+		local rc = standalone.run(dir, argc, argv, &view, key)
+		if rc ~= 0 or argc ~= 4 or not strings.eq(argv[2], "run") then return rc end
+		if not mesh.configure_standalone(&network, &view, key) then return cli.fail("invalid standalone routes\n") end
+	elseif multi then
 		mem.zero(&network as *u8, sizeof(mesh.Mesh))
 		network.service = service
 		local start: u64 = 4
@@ -223,23 +233,28 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		if not address(argv[5], &node.ours) or not address(argv[6], &node.theirs) or udp.addr_eq(&node.ours, &node.theirs) then return cli.fail("expected distinct tunnel IPv4 addresses\n") end
 		if strings.len(argv[7]) ~= 44 or not cli.decode(argv[7], &node.link.public_peer[0]) or not cli.read_key(key) then return cli.fail("invalid key\n") end
 	else
-		return cli.fail("usage: silphroad version [--short] | install [USER] | up [HOST[:PORT]] | reup | down | status | logout | register NAME | services | firewall status|apply|cleanup | update [--check [SOURCE] | --force [SOURCE] | --set-url URL | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices | approve NAME | remove NAME) | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
+		return cli.fail("usage: silphroad version [--short] | install [USER] | up [HOST[:PORT]] | reup | down | status | logout | register NAME | services | firewall status|apply|cleanup | update [--check [SOURCE] | --force [SOURCE] | --set-url URL | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
 	end
 	local bind: udp.UdpAddr
 	if automatic then
 		udp.addr_ipv4(0, 0, 0, 0, 0, &bind)
+		if independent then
+			local port = cli.number(argv[3])
+			if port == 0 or port > 65535 then return cli.fail("invalid UDP port\n") end
+			bind.port = port as u16
+		end
 		if network.hub.ip[0] == 10 and network.hub.ip[1] == 10 and network.hub.ip[2] == 0 then return cli.fail("hub is within the tunnel subnet\n") end
 		if not iface.available() then return cli.fail("10.10.0.0/24 overlaps an existing route or cannot be checked\n") end
 	elseif not udp.addr_parse(argv[3], strings.len(argv[3]), &bind) or bind.port == 0 or bind.family ~= node.endpoint.family then return cli.fail("invalid UDP bind address\n") end
 	local check: [32]u8
 	defer mem.secure_zero(&check[0], 32)
-	if not x25519.shared_secret(&check[0], key, &node.link.public_peer[0]) then return cli.fail("invalid peer key\n") end
+	if not independent and not x25519.shared_secret(&check[0], key, &node.link.public_peer[0]) then return cli.fail("invalid peer key\n") end
 	if udp.bind_addr(&node.socket, &bind) < 0 then return cli.fail("UDP bind failed\n") end
 	defer udp.close(&node.socket)
 	if udp.set_nonblock(&node.socket, true) < 0 then return cli.fail("cannot set nonblocking UDP\n") end
 	local cfg: tun.TunConfig
 	mem.zero(&cfg as *u8, sizeof(tun.TunConfig))
-	if managed_service then
+	if managed_service or independent then
 		cfg.name = ("sr%d" as *const u8) as u64
 		cfg.name_len = 4
 	elseif not automatic then

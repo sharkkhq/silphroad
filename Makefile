@@ -34,7 +34,7 @@ endif
 
 .PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration _force_version
 .PHONY: dashboard preview firewall-integration up-integration operator-integration dns-ssh-integration update-integration release-artifacts
-.PHONY: check release-artifacts-all ci-test
+.PHONY: check release-artifacts-all ci-test standalone-integration
 all: road link node
 ifeq ($(ARCH),x86_64)
 all: dashboard
@@ -77,11 +77,11 @@ build/admin.asm: src/node/admin.hydro build/store.asm build/cli.asm build/direct
 build/join.asm: src/node/join.hydro build/peer.asm build/cli.asm build/state.asm
 build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm build/directory.asm build/version.asm
 build/services.asm: src/node/services.hydro build/directory.asm build/state.asm
-build/mesh.asm: src/node/mesh.hydro build/services.asm build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm build/version.asm
+build/mesh.asm: src/node/mesh.hydro build/manifest.asm build/services.asm build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm build/version.asm
 build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.asm
 build/control.asm: src/node/control.hydro src/node/lifecycle.asm build/cli.asm
 build/ssh.asm: src/node/ssh.hydro build/control.asm build/directory.asm build/cli.asm
-build/node.asm: src/node/main.hydro build/control.asm src/node/lifecycle.asm build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm build/directory.asm build/ssh.asm build/version.asm
+build/node.asm: src/node/main.hydro build/standalone.asm build/control.asm src/node/lifecycle.asm build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm build/directory.asm build/ssh.asm build/version.asm
 
 build/auth.asm: src/dashboard/auth.hydro
 build/request.asm: src/dashboard/request.hydro
@@ -123,6 +123,9 @@ integration: node
 
 mesh-integration: node
 	sh tests/mesh.sh
+
+standalone-integration: node
+	bash tests/standalone.sh
 
 dashboard-test: dashboard
 	node --check dashboard/app.js

@@ -33,6 +33,7 @@ make dns-ssh-integration  # live UDP DNS, PTR, /etc/hosts fallback, operator SSH
 make install-integration  # isolated installer, hub and TUN; requires Node.js, systemd-analyze, systemd-ask-password, curl, script
 make update-integration   # live MSG_VERSION sync, update validation, rollback safety and operator update boundary
 make mesh-integration                       # hub, three nodes, NAT, relay, expiry and recovery
+make standalone-integration                 # signed views, three direct peers, owner-offline restart
 make windows-test                           # Windows x64 Link tests; see tests/windows/README.md
 make integration                            # two static Silph Road nodes
 MANAGED=1 make integration                  # renewal, expiry, rollback and withdrawal
@@ -41,6 +42,36 @@ KERNEL_PEER=1 KERNEL_DIAL=1 make integration # Linux WireGuard initiator
 ```
 
 Integration uses isolated user, mount and network namespaces, `/dev/net/tun`, `ip` and `ping`. Mesh tests also need `nft`, `ss`, bridge and NAT support. Kernel peer runs need `wg` and kernel WireGuard support. The executable needs no Go or C runtime.
+
+## Standalone mesh (offline preview)
+
+Use this for Linux devices with stable, mutually reachable IPv4 UDP endpoints, for example on a LAN. No hub, internet, or running owner is required for traffic. This preview uses manual, confidential file transfer, not automatic pairing or synchronization. Managed Roads still require a hub and expiring leases.
+
+Start in **separate private directories** (`mkdir -m 700`) for the owner and each device. Commands use the current directory as the profile. Keep `authority.db` private and backed up: it contains the Ed25519 signing seed and membership database. Never give it to a device. Even the owner's own device needs a separate client profile.
+
+```sh
+# Owner directory: create once. `standalone owner` prints the same public key later.
+silphroad standalone create
+
+# Each device directory: verify OWNER_PUB with the owner first.
+silphroad standalone request OWNER_PUB
+# Returns DEVICE_PUB. Keep device.key private; repeat to print the same key.
+
+# Owner: verify each device key out of band and supply its reachable UDP endpoint.
+silphroad standalone approve desktop 192.168.1.20:51820 DESKTOP_PUB
+silphroad standalone approve laptop 192.168.1.21:51820 LAPTOP_PUB
+silphroad standalone devices
+silphroad standalone export desktop > desktop.view
+silphroad standalone export laptop > laptop.view
+
+# Transfer only the corresponding view to each device. On the laptop:
+silphroad standalone import laptop.view
+sudo silphroad standalone run 51820
+```
+
+Run in the foreground on each device, using the port approved for that device. Allow inbound UDP on that port and configure host firewall policy for the TUN separately. The client checks `10.10.0.0/24` for conflicts. Stop with Ctrl-C; restart with the same `run` command. Use the addresses printed by `devices`. The standalone client answers `.road` DNS queries at `127.53.10.10:53` (fallback `:5354`) using the signed device names. It does not modify `/etc/hosts` or your system resolver.
+
+Approval grants mutual access to all existing members. Change a pair with `standalone deny desktop laptop` or `standalone allow desktop laptop`; use `standalone remove laptop` to remove a member. Removed slots are retired rather than recycled. **After each change, export fresh views for all remaining devices, stop their clients, import and restart.** Until updated, disconnected or stale clients retain their previous permissions indefinitely. Views are signed, not encrypted. Import checks the pinned owner, recipient key, assigned slot, revision and digest against `device.key`. Re-import the latest signed view to repair a missing or damaged `membership` file. Never restore a stale `device.key` or `authority.db`: there is no external rollback counter or recovery authority.
 
 ## Connect a device
 

@@ -13,6 +13,7 @@ import "std/crypto/random.asm" as random
 import "std/crypto/x25519.asm" as x25519
 import "cli.asm" as cli
 import "state.asm" as state
+import "manifest.asm" as views
 import "map.asm" as maps
 import "peer.asm" as peer
 import "transport.asm" as transport
@@ -51,6 +52,7 @@ export struct Mesh
 	next_map: u64
 	map_timeout: u64
 	service: bool
+	hubless: bool
 	roster: [16]u8
 	last_reply: u64
 	routes: [state.SLOTS]Route
@@ -150,16 +152,56 @@ function control(m: *Mesh, data: *const u8, size: usize): bool
 	return send_hub(m, transport.seal(&m.control.current, data, size, &m.outer[2], transport.MTU))
 end
 
+function _route_active(m: *const Mesh, r: *const Route, now: u64): bool
+	if m.hubless then return r.wanted end
+	return m.checked < r.expires and now < r.deadline
+end
+
+// Caller has verified the recipient, signature, revision and unique slots.
+export function configure_standalone(m: *Mesh, view: *const views.Manifest, key: *const u8): bool
+	mem.zero(m as *u8, sizeof(Mesh))
+	m.hubless = true
+	m.slot = view.viewer_slot as usize
+	m.floor = view.revision
+	m.road = view.road_id
+	udp.addr_ipv4(10, 10, 0, (m.slot + 1) as u8, 0, &m.ours)
+	local self = &m.dir.entries[m.slot]
+	mem.copy(&self.name[0], &view.viewer_name[0], 64)
+	self.name_len = strings.len(&self.name[0]) as u8
+	local shared: [32]u8
+	defer mem.secure_zero(&shared[0], 32)
+	local i: usize = 0
+	while i < view.peer_count do
+		local p = &view.peers[i]
+		if p.endpoint.ip[0] == 10 and p.endpoint.ip[1] == 10 and p.endpoint.ip[2] == 0 then return false end
+		if not x25519.shared_secret(&shared[0], key, &p.public_key[0]) then return false end
+		local slot = p.slot as usize
+		local r = &m.routes[slot]
+		r.wanted = true
+		r.link.dial = m.slot > slot
+		mem.copy(&r.link.private_key[0], key, 32)
+		mem.copy(&r.link.public_peer[0], &p.public_key[0], 32)
+		mem.copy(&r.endpoint as *u8, &p.endpoint as *const u8, sizeof(udp.UdpAddr))
+		udp.addr_ipv4(10, 10, 0, (slot + 1) as u8, 0, &r.tunnel)
+		local e = &m.dir.entries[slot]
+		mem.copy(&e.name[0], &p.name[0], 64)
+		e.name_len = strings.len(&e.name[0]) as u8
+		i += 1
+	end
+	return true
+end
+
 // inner[4:] always contains an independently authenticated peer message.
 function transmit(m: *Mesh, slot: usize, now: u64, n: i64, probe: bool): bool
 	if n <= 0 then return n == 0 end
 	if n > (INNER as i64) then return false end
 	local r = &m.routes[slot]
-	if probe or now < r.direct_until then
+	if m.hubless or probe or now < r.direct_until then
 		m.inner[2] = DIRECT
 		m.inner[3] = m.slot as u8
 		local sent = udp.send_to(m.socket, &r.endpoint, &m.inner[2], (n as usize) + 2)
 		if sent == ((n + 2) as isize) then return true end
+		if m.hubless then return sent == (udp.ERR_AGAIN as isize) or sent == (udp.ERR_IO as isize) end
 		r.direct_until = 0
 		if probe then return true end
 	end
@@ -428,13 +470,13 @@ function _sync_local_ssh_keys(m: *Mesh, now: u64)
 	end
 end
 
-function tick(m: *Mesh, now: u64): bool
+function managed_tick(m: *Mesh, now: u64): (bool, bool)
 	// A NAT rebind needs a fresh confirmation before the 30-second leases lapse.
 	if m.map_timeout ~= 0 and now >= m.map_timeout then
 		m.control.retry = 0
 		m.map_timeout = 0
 	end
-	if not send_hub(m, peer.tick(&m.control, now, &m.outer[2])) then return false end
+	if not send_hub(m, peer.tick(&m.control, now, &m.outer[2])) then return false, false end
 	if m.service then
 		if m.dir_synced and m.dir_expires ~= 0 and now >= m.dir_expires then
 			directory.clear(&m.dir)
@@ -472,7 +514,7 @@ function tick(m: *Mesh, now: u64): bool
 		m.next_map = now + 5000
 		if m.service then
 			m.roster[0] = 3
-			if random.fill_bytes(&m.roster[2], 14) ~= 0 or not control(m, &m.roster[0], 16) then return false end
+			if random.fill_bytes(&m.roster[2], 14) ~= 0 or not control(m, &m.roster[0], 16) then return false, false end
 			if not m.dir_syncing or now >= m.dir_deadline then
 				mem.copy(&m.names_nonce[0], &m.roster[2], 14)
 				m.dir_expect = 0
@@ -483,11 +525,21 @@ function tick(m: *Mesh, now: u64): bool
 			end
 		end
 	end
+	return true, refresh
+end
+
+function tick(m: *Mesh, now: u64): bool
+	local refresh = false
+	if not m.hubless then
+		local ok, due = managed_tick(m, now)
+		if not ok then return false end
+		refresh = due
+	end
 	local i: usize = 0
 	while i < state.SLOTS do
 		local r = &m.routes[i]
 		if r.wanted then
-			if r.expires ~= 0 and (m.checked >= r.expires or now >= r.deadline) then withdraw(m, i) end
+			if not m.hubless and r.expires ~= 0 and (m.checked >= r.expires or now >= r.deadline) then withdraw(m, i) end
 			if m.service and now >= r.link.expires and m.svc.remote[i].size > 0 then services.forget(&m.svc, i) end
 			if refresh then
 				r.request[0] = 1
@@ -496,12 +548,12 @@ function tick(m: *Mesh, now: u64): bool
 					mem.copy(&r.request[2], &m.roster[2], 14)
 				elseif random.fill_bytes(&r.request[2], 14) ~= 0 or not control(m, &r.request[0], 16) then return false end
 			end
-			if r.expires ~= 0 then
+			if _route_active(m, r, now) then
 				// Recover promptly if only the listening peer lost its session.
 				if r.link.dial and r.link.quiet_until ~= 0 and now + 40000 >= r.link.quiet_until then r.link.retry = 0 end
 				if r.link.keepalive > now + 5000 then r.link.keepalive = now + 5000 end
 				if not transmit(m, i, now, peer.tick(&r.link, now, &m.inner[4]), false) then return false end
-				if now < r.link.expires and now >= r.next_probe then
+				if not m.hubless and now < r.link.expires and now >= r.next_probe then
 					r.next_probe = now + 2000
 					r.probe[0] = 3
 					if random.fill_bytes(&r.probe[1], 15) ~= 0 then return false end
@@ -523,7 +575,7 @@ function tick(m: *Mesh, now: u64): bool
 		local j: usize = 0
 		while j < state.SLOTS do
 			local r = &m.routes[j]
-			if r.expires ~= 0 and now < r.link.expires and (now < r.direct_until or now < m.control.expires) then
+			if _route_active(m, r, now) and now < r.link.expires and (now < r.direct_until or now < m.control.expires) then
 				local len = services.encode(&m.svc, j, &snap[0], services.SNAPSHOT_MAX)
 				if len > services.HEADER_SIZE or (len == services.HEADER_SIZE and m.svc.sent_nonempty[j]) then
 					local sealed = transport.seal(&r.link.current, &snap[0], len, &m.inner[4], INNER)
@@ -544,7 +596,7 @@ end
 
 function receive(m: *Mesh, slot: usize, now: u64, wire: *const u8, n: usize, direct: bool): bool
 	local r = &m.routes[slot]
-	if m.checked >= r.expires or now >= r.deadline or n == 0 or n > INNER then return true end
+	if not _route_active(m, r, now) or n == 0 or n > INNER then return true end
 	if wire[0] ~= 4 then
 		return transmit(m, slot, now, peer.negotiate(&r.link, now, wire, n, &m.inner[4]), false)
 	end
@@ -585,6 +637,7 @@ function incoming(m: *Mesh, now: u64, buf: *u8): bool
 		if slot >= state.SLOTS or not udp.addr_eq(&origin, &m.routes[slot].endpoint) then return true end
 		return receive(m, slot, now, &buf[2], (n as usize) - 2, true)
 	end
+	if m.hubless then return true end
 	if not udp.addr_eq(&origin, &m.hub) then return true end
 	if buf[0] ~= 4 then
 		local reply = peer.negotiate(&m.control, now, buf, n as usize, &m.outer[2])
@@ -680,7 +733,7 @@ function outgoing(m: *Mesh, now: u64, buf: *u8): bool
 	if n < 20 or n > (MTU as isize) or buf[19] == 0 or buf[19] == 255 then return true end
 	local slot = (buf[19] as usize) - 1
 	local r = &m.routes[slot]
-	if m.checked >= r.expires or now >= r.deadline or now >= r.link.expires or packet(buf, n as usize, &m.ours, &r.tunnel) ~= (n as usize) then return true end
+	if not _route_active(m, r, now) or now >= r.link.expires or packet(buf, n as usize, &m.ours, &r.tunnel) ~= (n as usize) then return true end
 	local sealed = transport.seal(&r.link.current, buf, n as usize, &m.inner[4], INNER)
 	return transmit(m, slot, now, sealed, false)
 end
@@ -694,14 +747,16 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	defer poll.close(&loop)
 	if poll.add(&loop, socket.fd as i64, poll.POLL_READ, 1) < 0 or poll.add(&loop, device.handle, poll.POLL_READ, 2) < 0 then return cli.fail("cannot watch UDP/TUN\n") end
 	defer _close_dns(m)
-	if m.service then
+	if m.service or m.hubless then
 		if m.iface_name[0] == 0 then
 			tun.name(device, &m.iface_name[0], 16)
 		end
-		directory.write_peers(&m.dir, "peers")
-		directory.write_known_hosts(&m.dir, m.slot, "known_hosts")
-		directory.write_authorized_keys(&m.dir, m.slot, "authorized_keys")
-		_write_version_info(m)
+		if m.service then
+			directory.write_peers(&m.dir, "peers")
+			directory.write_known_hosts(&m.dir, m.slot, "known_hosts")
+			directory.write_authorized_keys(&m.dir, m.slot, "authorized_keys")
+			_write_version_info(m)
+		end
 		local dns_bind: udp.UdpAddr
 		local dns_port: u16 = 53
 		udp.addr_ipv4(127, 53, 10, 10, 53, &dns_bind)
@@ -719,7 +774,13 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 				udp.close(&m.dns_sock)
 			end
 		end
-		_configure_os_dns(m)
+		if m.service then
+			_configure_os_dns(m)
+		elseif not m.dns_active then
+			cli.fail("standalone DNS unavailable on loopback\n")
+		elseif m.dns_port ~= 53 then
+			cli.fail("standalone DNS using 127.53.10.10:5354\n")
+		end
 	end
 	local buf: [65535]u8
 	local events: [4]poll.PollEvent
@@ -745,7 +806,7 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 			local slot: usize = 0
 			while slot < state.SLOTS do
 				local route = &m.routes[slot]
-				if sec < route.expires and now < route.deadline and now < route.link.expires then
+				if _route_active(m, route, now) and now < route.link.expires then
 					report.peers[slot] = 1
 					if now < route.direct_until then report.peers[slot] = 2 end
 				end
