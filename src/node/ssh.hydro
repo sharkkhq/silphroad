@@ -605,6 +605,12 @@ function _connect(argc: u64, argv: **const u8, envp: **const u8): i64
 		end
 		li += 1
 	end
+	// The numeric destination bypasses Host *.road. OpenSSH takes the first
+	// value, so explicit caller options still override these defaults.
+	args[k] = "-oConnectTimeout=10"
+	args[k + 1] = "-oServerAliveInterval=5"
+	args[k + 2] = "-oServerAliveCountMax=3"
+	k += 3
 	args[k] = &dest[0]
 	k += 1
 	local ai: usize = dest_idx + 1

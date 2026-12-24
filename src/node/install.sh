@@ -90,6 +90,9 @@ if [ -d "$ssh_config_dir" ] && [ ! -L "$ssh_config_dir" ] && [ -w "$ssh_config_d
     cat > "$tmp_ssh_config" <<'SSHCONF'
 # Managed by Silph Road
 Host *.road
+    ConnectTimeout 10
+    ServerAliveInterval 5
+    ServerAliveCountMax 3
     GlobalKnownHostsFile /run/silphroad-client/known_hosts /etc/ssh/ssh_known_hosts
 SSHCONF
     chmod 644 "$tmp_ssh_config" || die 'cannot write SSH client configuration'

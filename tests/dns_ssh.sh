@@ -293,6 +293,18 @@ grep -Fq 'from="10.10.0.1" ssh-ed25519 ' /opt/laptop_run/authorized_keys
 grep -Fq 'workstation.road' /opt/laptop_run/authorized_keys
 echo 'PASS: cold-start zero-password, verified-host-key silphroad ssh over encrypted Road tunnel'
 
+# A silent network loss must return control locally without a TCP reset.
+op_cmd ssh -G -o ServerAliveInterval=8 laptop </dev/null | grep -Fx 'serveraliveinterval 8'
+op_cmd ssh -o BatchMode=yes silphop@laptop 'echo ready; sleep 60' </dev/null >ssh.out 2>ssh.err &
+ssh_pid=$!
+wait_for grep -Fxq ready ssh.out
+ip route add blackhole 10.10.0.2/32
+timeout 28 tail --pid="$ssh_pid" -f /dev/null
+wait "$ssh_pid" && exit 1 || test "$?" = 255
+grep -Fiq 'not responding' ssh.err
+ip route del blackhole 10.10.0.2/32
+echo 'PASS: silent SSH loss returns to the local shell'
+
 # 5. Verify operator SSH enable/disable security boundary and status!
 reject op_cmd firewall apply
 reject op_cmd firewall cleanup

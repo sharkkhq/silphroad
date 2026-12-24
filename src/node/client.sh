@@ -32,6 +32,9 @@ ssh_client_conf_body() {
     cat <<'SSHCONF'
 # Managed by Silph Road
 Host *.road
+    ConnectTimeout 10
+    ServerAliveInterval 5
+    ServerAliveCountMax 3
     GlobalKnownHostsFile /run/silphroad-client/known_hosts /etc/ssh/ssh_known_hosts
 SSHCONF
 }
