@@ -10,8 +10,8 @@ else
 $(error Unsupported architecture: $(ARCH))
 endif
 
-.PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration
-.PHONY: dashboard preview up-integration operator-integration dns-ssh-integration
+.PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration _force_version
+.PHONY: dashboard preview up-integration operator-integration dns-ssh-integration release-artifacts
 all: road link node
 ifeq ($(ARCH),x86_64)
 all: dashboard
@@ -30,6 +30,11 @@ link: build/link.asm build/peer.asm build/discover.asm
 
 build:
 	mkdir -p $@
+
+_force_version:
+
+build/version.asm: _force_version VERSION scripts/gen_version.sh | build
+	@sh scripts/gen_version.sh $@
 
 build/road.asm: src/road/membership.hydro
 build/map.asm: src/road/map.hydro
@@ -109,3 +114,6 @@ install-integration: dashboard
 
 windows-test:
 	SAPPHIRE_ROOT="$(SAPPHIRE_ROOT)" sh tests/windows/check.sh
+
+release-artifacts: node dashboard
+	SILPHROAD_SKIP_BUILD=1 sh scripts/release.sh artifacts dist
