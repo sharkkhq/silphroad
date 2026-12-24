@@ -23,7 +23,6 @@
           <circle class="insignia-center" cx="32" cy="32" r="3.2" />
         </svg>
         <div class="masthead-titles">
-          <p class="eyebrow">Expedition Mesh Coordinator</p>
           <h1>Silphroad Field Ledger</h1>
         </div>
       </div>
@@ -48,10 +47,7 @@
     <main class="ledger-main">
       <section class="panel overview-panel" aria-labelledby="overview-heading">
         <div class="panel-header">
-          <div>
-            <p class="eyebrow">Coordinate Header</p>
-            <h2 id="overview-heading">Road Overview</h2>
-          </div>
+          <h2 id="overview-heading">Road Overview</h2>
           <p class="state-disclaimer">Coordinator state only — no live peer telemetry or reachability is inferred.</p>
         </div>
 
@@ -87,12 +83,7 @@
 
       <div class="two-column-band">
         <section class="panel invite-panel" aria-labelledby="invite-heading">
-          <div class="panel-header">
-            <div>
-              <p class="eyebrow">Single-Use Credentials</p>
-              <h2 id="invite-heading">Issue Invitation</h2>
-            </div>
-          </div>
+          <h2 class="panel-header" id="invite-heading">Issue Invitation</h2>
 
           <p class="field-note">
             Assign a slot (<span class="mono">0–253</span>, mapped to tunnel <span class="mono">10.10.0.&lt;slot+1&gt;</span>) to mint a single-use invitation.
@@ -113,14 +104,11 @@
 
           <div id="issued-card" class="issued-card" hidden>
             <div class="issued-card-header">
-              <div>
-                <p class="eyebrow">Copy Separately — Shown Once</p>
-                <h3 id="issued-card-title">Slot Invitation Ready</h3>
-              </div>
+              <h3 id="issued-card-title">Slot Invitation Ready</h3>
               <button id="issued-dismiss" type="button" class="btn btn-ghost btn-xs">Clear</button>
             </div>
             <p class="issued-warning">
-              Copy each item separately. Execute the command on the target host first, then paste the single-use invitation when the TTY prompts for it.
+              This invitation is shown only once. Copy each item separately. Execute the command on the target host first, then paste the single-use invitation when the TTY prompts for it.
             </p>
             <div class="secret-block">
               <div class="secret-block-header">
@@ -148,10 +136,7 @@
 
         <section class="panel pending-panel" aria-labelledby="pending-heading">
           <div class="panel-header">
-            <div>
-              <p class="eyebrow">Out-of-Band Key Verification</p>
-              <h2 id="pending-heading">Pending Approvals</h2>
-            </div>
+            <h2 id="pending-heading">Pending Approvals</h2>
             <span id="pending-badge" class="badge badge-neutral">0 pending</span>
           </div>
 
@@ -167,10 +152,7 @@
 
       <section class="panel roster-panel" aria-labelledby="roster-heading">
         <div class="panel-header">
-          <div>
-            <p class="eyebrow">Membership &amp; Directed Visibility</p>
-            <h2 id="roster-heading">Enrolled Members &amp; Mutual Grants</h2>
-          </div>
+          <h2 id="roster-heading">Enrolled Members &amp; Mutual Grants</h2>
           <div class="roster-controls">
             <label class="sr-only" for="roster-search">Filter members</label>
             <input id="roster-search" type="search" class="search-input" placeholder="Filter by slot, IP, key, endpoint…">
