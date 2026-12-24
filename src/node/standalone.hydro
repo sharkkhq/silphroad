@@ -92,7 +92,7 @@ function approve(a: *Authority, name: *const u8, addr: *const u8, key: *const u8
 	if not udp.addr_parse(addr, strings.len(addr), &endpoint) then return false end
 	if endpoint.ip[0] == 10 and endpoint.ip[1] == 10 and endpoint.ip[2] == 0 then return false end
 	local pub: [32]u8
-	if strings.len(key) ~= 44 or not cli.decode(key, &pub[0]) then return false end
+	if strings.len(key) ~= 44 or not cli.decode(key, &pub[0]) or pub[31] >= 128 then return false end
 	local shared: [32]u8
 	defer mem.secure_zero(&shared[0], 32)
 	local probe: [32]u8
@@ -101,6 +101,7 @@ function approve(a: *Authority, name: *const u8, addr: *const u8, key: *const u8
 	if not x.shared_secret(&shared[0], &probe[0], &pub[0]) then return false end
 	local i: usize = 0
 	while i < state.SLOTS do
+		if a.retired[i] ~= 0 and mem.eq(&s.slots[i].public_key[0], &pub[0], 32) then return false end
 		if s.slots[i].approved and udp.addr_eq(&s.slots[i].endpoint, &endpoint) then return false end
 		i += 1
 	end
@@ -118,7 +119,11 @@ function admin(dir: i64, argc: u64, argv: **const u8): i64
 	local pub: [32]u8
 	local n = load("authority.db", &a as *u8, sizeof(Authority))
 	local creating = argc == 3 and strings.eq(cmd, "create")
-	if not creating and not ((argc == 3 and (strings.eq(cmd, "owner") or strings.eq(cmd, "devices"))) or (argc == 4 and (strings.eq(cmd, "export") or strings.eq(cmd, "remove"))) or (argc == 5 and (strings.eq(cmd, "allow") or strings.eq(cmd, "deny"))) or (argc == 6 and strings.eq(cmd, "approve"))) then return usage() end
+	local listing = argc == 3 and (strings.eq(cmd, "owner") or strings.eq(cmd, "devices"))
+	local single = argc == 4 and (strings.eq(cmd, "export") or strings.eq(cmd, "remove"))
+	local pair = argc == 5 and (strings.eq(cmd, "allow") or strings.eq(cmd, "deny"))
+	local adding = argc == 6 and strings.eq(cmd, "approve")
+	if not creating and not listing and not single and not pair and not adding then return usage() end
 	if creating then
 		if n ~= -2 then return cli.fail("authority already exists or cannot be inspected\n") end
 		mem.zero(&a as *u8, sizeof(Authority))
@@ -145,7 +150,7 @@ function admin(dir: i64, argc: u64, argv: **const u8): i64
 			end
 			return 0
 		end
-		if argc == 6 and strings.eq(cmd, "approve") then
+		if adding then
 			if not approve(&a, argv[3], argv[4], argv[5]) then return cli.fail("invalid or duplicate name, endpoint or device key, or Road full\n") end
 		elseif argc == 4 and strings.eq(cmd, "export") then
 			local view: views.Manifest
@@ -156,10 +161,15 @@ function admin(dir: i64, argc: u64, argv: **const u8): i64
 			return 0
 		elseif argc == 4 and strings.eq(cmd, "remove") then
 			local slot = lookup(s, argv[3])
-			if state.remove(s, slot) ~= 0 then return cli.fail("unknown device\n") end
-			// Reserve the address so a new identity cannot inherit IP-based access.
+			if slot >= state.SLOTS then return cli.fail("unknown device\n") end
+			// Keep the public key as a tombstone: a removed client pins its old
+			// slot, and must enroll a fresh identity to use a new address.
+			local removed: [32]u8
+			mem.copy(&removed[0], &s.slots[slot].public_key[0], 32)
+			if state.remove(s, slot) ~= 0 then return cli.fail("cannot remove device\n") end
+			mem.copy(&s.slots[slot].public_key[0], &removed[0], 32)
 			a.retired[slot] = 1
-		elseif argc == 5 and (strings.eq(cmd, "allow") or strings.eq(cmd, "deny")) then
+		elseif pair then
 			if not permit(s, lookup(s, argv[3]), lookup(s, argv[4]), strings.eq(cmd, "allow")) then return cli.fail("invalid pair or permission unchanged\n") end
 		else
 			return usage()

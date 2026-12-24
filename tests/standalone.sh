@@ -109,5 +109,13 @@ connected 2 3
 sr owner remove n3
 reject sr owner export n3
 stop n2; stop n3
+reject sr owner approve n3 192.0.2.3:51820 "$key"
+mkdir replacement
+replacement=$(sr replacement request "$owner")
+sr owner approve n3 192.0.2.3:51820 "$replacement"
+sr owner devices | grep '10.10.0.4  n3 '
+sr owner export n3 > replacement/view
+reject sr n3 import ../replacement/view
+sr replacement import view
 echo 'PASS: signed standalone mesh, offline restart, selective access and rollback rejection'
 ISOLATED
