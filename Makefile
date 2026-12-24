@@ -117,6 +117,7 @@ test: build/tests node
 	./build/tests
 	sh tests/road.sh
 	sh tests/discover.sh
+	bash tests/overview.sh
 
 integration: node
 	sh tests/tunnel.sh

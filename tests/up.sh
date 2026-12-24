@@ -126,6 +126,8 @@ if [ -n "${OPERATOR-}" ]; then
     chmod 600 "$sock"
     client_cmd() { setpriv --reuid="$operator" /usr/local/bin/silphroad "$@"; }
     client_cmd status | grep -q 'Not registered'
+    client_cmd > overview.log
+    grep -q 'Not registered' overview.log
     tty_cmd() { TERM=xterm NO_COLOR=${plain-} script -qec "setpriv --reuid=$operator /usr/local/bin/silphroad $1" /dev/null </dev/null; }
     tty_cmd status > tty.log
     grep -Fq $'\033[1;33m' tty.log
@@ -201,7 +203,7 @@ done
 "$bin" road map 0 30 1 >/dev/null
 "$bin" road map 1 30 0 >/dev/null
 systemd-analyze verify "$unit"
-mkdir -m700 /run/silphroad-client
+mkdir -m "$(sed -n 's/^RuntimeDirectoryMode=//p' "$unit")" /run/silphroad-client
 start=$(sed -n 's/^ExecStart=//p' "$unit")
 if [ -n "${FIREWALL-}" ]; then
     if [ -z "${OPERATOR-}" ]; then echo 'SocketUser=0' > /etc/systemd/system/silphroad-control.socket; fi
@@ -228,6 +230,9 @@ for attempt in 1 2; do
     wait_for seen
     wait_for ping -c1 -W1 -q 10.10.0.2 >/dev/null
     wait_for peer_ready
+    client_cmd > overview.log
+    grep -Fq 'Hub: Connected' overview.log
+    grep -Fq 10.10.0.2 overview.log
     if [ "$attempt" = 1 ]; then
         # Count only 16-byte encrypted control requests, not relay traffic.
         nft add table ip silph_test

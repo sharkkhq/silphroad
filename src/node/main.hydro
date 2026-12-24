@@ -4,6 +4,7 @@ import "std/mem.asm" as mem
 import "std/str.asm" as strings
 import "std/fmt.asm" as fmt
 import "std/os/fs.asm" as osfs
+import "std/os/linux_proc.asm" as proc
 import "control.asm" as control
 import "std/os/poll.asm" as poll
 import "std/os/time.asm" as clock
@@ -131,7 +132,122 @@ function run(node: *Node): i64
 	return 0
 end
 
+function usage(): *const u8
+	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch] | logs [--follow] [--since TIME] | logout | register NAME | services | firewall status|apply|cleanup | update [--check [SOURCE] | --force [SOURCE] | --set-url URL | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
+end
+
+function snapshot(envp: **const u8): i64
+	// Only root replaces the process with the client script.
+	if proc.geteuid() ~= 0 then return control.dispatch("status", nil, envp) end
+	local pid = proc.fork()
+	if pid < 0 then return cli.fail("cannot start status\n") end
+	if pid == 0 then return control.dispatch("status", nil, envp) end
+	local status: i32 = 0
+	local result = proc.wait4(pid as i32, &status, 0, nil)
+	while result == -4 do result = proc.wait4(pid as i32, &status, 0, nil) end
+	if result ~= pid then return cli.fail("cannot wait for status\n") end
+	if status ~= 0 then return 1 end
+	return 0
+end
+
+function overview(watch: bool, envp: **const u8): i64
+	local redraw = watch and cli.terminal(envp, 1)
+	while true do
+		if redraw then
+			local clear: [7]u8
+			clear[0] = 27
+			mem.copy(&clear[1], "[2J", 3)
+			clear[4] = 27
+			mem.copy(&clear[5], "[H", 2)
+			if osfs.write(1, &clear[0], 7) ~= 7 then return cli.fail("cannot redraw status\n") end
+		end
+		if snapshot(envp) ~= 0 then return 1 end
+		if not watch then break end
+		if clock.sleep_ns(2000000000) < 0 then return cli.fail("cannot wait for refresh\n") end
+		if not redraw then cli.print("\n") end
+	end
+	local fd = osfs.open_ro("/run/silphroad-client/services")
+	if fd == -2 then
+		cli.print("Services: unavailable\n")
+		return 0
+	end
+	if fd < 0 then return cli.fail("cannot open service directory\n") end
+	defer osfs.close(fd)
+	local buf: [4096]u8
+	local n = osfs.read(fd, &buf[0], 4096)
+	if n == 0 then
+		cli.print("Services: none advertised\n")
+		return 0
+	end
+	if n > 0 then cli.print("Services:\n") end
+	while n > 0 do
+		if osfs.write(1, &buf[0], n as usize) ~= n then return cli.fail("cannot display services\n") end
+		n = osfs.read(fd, &buf[0], 4096)
+	end
+	if n < 0 then return cli.fail("cannot read services\n") end
+	return 0
+end
+
+function logs(argc: u64, argv: **const u8, envp: **const u8): i64
+	local usage = "usage: silphroad logs [--follow] [--since TIME]\n"
+	local follow = false
+	local since: *const u8 = nil
+	local i: u64 = 2
+	while i < argc do
+		if strings.eq(argv[i], "--follow") and not follow then
+			follow = true
+		elseif strings.eq(argv[i], "--since") and since == nil and i + 1 < argc then
+			i += 1
+			since = argv[i]
+			if since[0] == 0 or (since[0] == 45 and (since[1] < 48 or since[1] > 57)) then return cli.fail(usage) end
+		else
+			return cli.fail(usage)
+		end
+		i += 1
+	end
+	local exe: [4096]u8
+	if proc.find_on_path("journalctl", envp, &exe[0], 4096) == 0 then return cli.fail("journalctl not found\n") end
+	local args: [10]*const u8
+	args[0] = "journalctl"
+	args[1] = "--no-pager"
+	args[2] = "-u"
+	args[3] = "silphroad-client.service"
+	args[4] = "-u"
+	args[5] = "silphroad-mesh.service"
+	local n: usize = 6
+	if follow then
+		args[n] = "--follow"
+		n += 1
+	end
+	if since ~= nil then
+		args[n] = "--since"
+		args[n + 1] = since
+		n += 2
+	end
+	args[n] = nil
+	proc.execve(&exe[0], &args[0], envp)
+	return cli.fail("cannot start journalctl\n")
+end
+
 export function main(argc: u64, argv: **const u8, envp: **const u8): i64
+	if argc == 1 then return overview(false, envp) end
+	if argc == 2 and (strings.eq(argv[1], "help") or strings.eq(argv[1], "--help") or strings.eq(argv[1], "-h")) then
+		cli.print("usage: silphroad [command]\n\nWith no arguments, show status and services.\n\n")
+		cli.print("  install [USER]                  Set up the local operator (requires root)\n")
+		cli.print("  up [HOST[:PORT]]                Join or reconnect to a Road\n")
+		cli.print("  down | reup | logout            Disconnect, restart locally or forget this Road\n")
+		cli.print("  status [--watch]                Show status once or every two seconds\n")
+		cli.print("  logs [--follow] [--since TIME]  Read the client journal as your user\n")
+		cli.print("  services | register NAME        List peer services or register a local service\n")
+		cli.print("  ssh [user@]HOST                 Connect to a Road device\n")
+		cli.print("  ssh enable | disable | status   Manage incoming Road SSH\n")
+		cli.print("  version | update [--check]      Show the version, update or check for updates\n")
+		cli.print("  devices | approve NAME | remove NAME   Manage devices on the hub\n")
+		cli.print("\nFull guide: https://github.com/sharkkhq/silphroad/blob/main/GUIDE.md\n")
+		return 0
+	end
+	if argc == 3 and strings.eq(argv[1], "status") and strings.eq(argv[2], "--watch") then return overview(true, envp) end
+	if argc >= 2 and strings.eq(argv[1], "logs") then return logs(argc, argv, envp) end
 	if argc == 2 and (strings.eq(argv[1], "version") or strings.eq(argv[1], "--version") or strings.eq(argv[1], "-V")) then
 		cli.print("silphroad ")
 		cli.print(ver.full())
@@ -233,7 +349,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		if not address(argv[5], &node.ours) or not address(argv[6], &node.theirs) or udp.addr_eq(&node.ours, &node.theirs) then return cli.fail("expected distinct tunnel IPv4 addresses\n") end
 		if strings.len(argv[7]) ~= 44 or not cli.decode(argv[7], &node.link.public_peer[0]) or not cli.read_key(key) then return cli.fail("invalid key\n") end
 	else
-		return cli.fail("usage: silphroad version [--short] | install [USER] | up [HOST[:PORT]] | reup | down | status | logout | register NAME | services | firewall status|apply|cleanup | update [--check [SOURCE] | --force [SOURCE] | --set-url URL | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n")
+		return cli.fail(usage())
 	end
 	local bind: udp.UdpAddr
 	if automatic then
