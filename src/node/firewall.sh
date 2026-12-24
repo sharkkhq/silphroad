@@ -1,0 +1,233 @@
+# Embedded in the Linux executable. Only the service supplies interface details.
+set -efu
+umask 077
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+LC_ALL=C
+export PATH LC_ALL
+
+die() { echo "silphroad: $*" >&2; exit 1; }
+action=${1-}
+run=/run/silphroad-client
+link=$run/firewall.link
+conf=/etc/silphroad/firewall.conf
+sshd_conf=/etc/ssh/sshd_config.d/50-silphroad.conf
+if [ "$action" = services ]; then
+    [ -r "$run/services" ] || die 'service directory unavailable; start the interactive client'
+    cat "$run/services"
+    exit 0
+fi
+[ "$(id -u)" = 0 ] || die 'run this command with sudo'
+
+# Binding the exact Road IP as the configured UID registers a service. Neither
+# wildcard listeners nor a different user taking the same port qualify.
+listeners() {
+    awk -v host="$1" -v policy="$2" '
+        BEGIN {
+            count = split(policy, lines, "\n")
+            for (i = 1; i <= count; i++) {
+                split(lines[i], f, " ")
+                key = f[2] ":" sprintf("%02X000A0A:%04X", host, f[3]) ":" f[4]
+                offers[key] = offers[key] f[1] " " f[2] " " f[3] " " f[5] "\n"
+            }
+        }
+        $4 == "0A" || $4 == "07" {
+            proto = FILENAME == "/proc/net/tcp" ? "tcp" : "udp"
+            key = proto ":" $2 ":" $8
+            if (key in offers && ((proto == "tcp") == ($4 == "0A"))) {
+                printf "%s", offers[key]; delete offers[key]
+            }
+        }' /proc/net/tcp /proc/net/udp | sort -u
+}
+if [ "$action" = watch ]; then
+    # Run outside the packet loop and in the client service cgroup.
+    parent=$PPID
+    while kill -0 "$parent" 2>/dev/null; do
+        sleep 2
+        [ -s "$run/profiles" ] && [ -s "$link" ] || continue
+        read -r iface addr < "$link" || continue
+        active=$(listeners "${addr##*.}" "$(cat "$run/profiles")")
+        if [ "$active" != "$(cat "$run/offers")" ]; then
+            "$2" firewall apply || echo 'silphroad: service firewall reconciliation failed' >&2
+        fi
+    done
+    exit 0
+fi
+case $action in apply|cleanup|status) ;; *) die 'usage: silphroad firewall apply|cleanup|status';; esac
+
+# Serialize service startup/stop, SSH toggles and manual refreshes.
+exec 8>>/run/silphroad-firewall.lock
+flock -w 10 8 || die 'firewall busy'
+if [ "$action" = apply ]; then
+    if [ "$#" = 3 ]; then
+        iface=$2 addr=$3
+    else
+        [ -f "$link" ] && read -r iface addr < "$link" || die 'no managed tunnel; start the client first'
+    fi
+    case $iface in sr[0-9]*) ;; *) die 'invalid Road interface';; esac
+    case ${iface#sr} in *[!0-9]*) die 'invalid Road interface';; esac
+    octet=${addr#10.10.0.}
+    case $octet in ''|0*|*[!0-9]*|????*) die 'invalid Road address';; esac
+    [ "$addr" = "10.10.0.$octet" ] && [ "$octet" -le 254 ] || die 'invalid Road address'
+elif [ "$action" = cleanup ]; then
+    rm -f "$run/profiles" "$run/offers" "$run/services"
+fi
+
+cfg_mode=default
+cfg_ports=
+profiles=
+active=
+load_config() {
+    if [ ! -e "$conf" ] && [ ! -L "$conf" ]; then
+        socket=/etc/systemd/system/silphroad-control.socket
+        if [ -f "$socket" ]; then
+            uid=$(sed -n 's/^SocketUser=\([0-9][0-9]*\)$/\1/p' "$socket")
+            case $uid in ''|*[!0-9]*) die 'invalid Silph Road operator UID';; esac
+            profiles="abra tcp 7742 $uid 0"
+        fi
+        return
+    fi
+    [ ! -L "$conf" ] && [ -f "$conf" ] && [ "$(stat -c '%u' "$conf")" = 0 ] || die 'expected a root-owned regular firewall configuration'
+    mode=$(stat -c '%a' "$conf") || die 'cannot inspect firewall configuration'
+    [ $((0$mode & 022)) = 0 ] || die 'firewall configuration must not be group or world writable'
+    cfg_mode=custom
+    seen='|'
+    names='|'
+    wire_size=4
+    while IFS= read -r line || [ -n "$line" ]; do
+        set -- $line
+        [ "$#" != 0 ] || continue
+        [ "$cfg_mode" != off ] || die 'off must be the only directive'
+        if [ "$line" = off ] && [ "$seen" = '|' ]; then cfg_mode=off; continue; fi
+        name=
+        if [ "$1" = service ]; then
+            [ "$#" = 6 ] || die 'expected service NAME PROTO PORT UID PEER_IP|all'
+            name=$2 uid=$5 peers=$6
+            case $name in ''|*[!a-z0-9-]*) die 'invalid service name';; esac
+            [ "${#name}" -le 32 ] || die 'service name exceeds 32 bytes'
+            case $names in *"|$name|"*) die "duplicate service name $name";; esac
+            names="$names$name|"
+            wire_size=$((wire_size + 4 + ${#name}))
+            [ "$wire_size" -le 1200 ] || die 'service directory exceeds one Road packet'
+            case $uid in ''|*[!0-9]*|0?*) die 'invalid service UID';; esac
+            [ "${#uid}" -le 10 ] && [ "$uid" -lt 4294967295 ] || die 'invalid service UID'
+            case $peers in ,*|*,|*,,*) die 'invalid peer list';; esac
+            shift 2
+        else
+            [ "$#" = 2 ] || die 'expected PROTO PORT'
+        fi
+        proto=$1 port=$2
+        case $proto in tcp|udp) ;; *) die 'invalid firewall protocol';; esac
+        case $port in ''|0*|*[!0-9]*) die 'invalid port';; esac
+        [ "${#port}" -le 5 ] && [ "$port" -le 65535 ] || die 'invalid port'
+        case $seen in *"|$proto:$port|"*) die "duplicate firewall port $proto:$port";; esac
+        seen="$seen$proto:$port|"
+        if [ -n "$name" ]; then
+            saved_ifs=$IFS
+            IFS=,
+            for peer in $peers; do
+                oct=0
+                if [ "$peers" != all ]; then
+                    oct=${peer#10.10.0.}
+                    case $oct in ''|0*|*[!0-9]*|????*) die 'invalid peer address';; esac
+                    [ "$peer" = "10.10.0.$oct" ] && [ "$oct" -le 254 ] || die 'invalid peer address'
+                fi
+                profiles="${profiles}${profiles:+
+}$name $proto $port $uid $oct"
+            done
+            IFS=$saved_ifs
+        else
+            cfg_ports="$cfg_ports$proto $port
+"
+        fi
+    done < "$conf"
+    [ "$seen" != '|' ] || [ "$cfg_mode" = off ] || die 'empty firewall configuration; use off to opt out'
+}
+if [ "$action" = apply ]; then
+    load_config
+    if [ -n "$profiles" ]; then active=$(listeners "$octet" "$profiles"); fi
+fi
+if ! command -v iptables >/dev/null || ! command -v iptables-restore >/dev/null; then
+    echo 'Firewall: unmanaged (iptables or iptables-restore unavailable)' >&2
+    exit 0
+fi
+
+# The chain marker distinguishes our rules from a pre-existing chain of the same name.
+rules=$(iptables -w 5 -S) || die 'cannot read INPUT firewall rules'
+owned=no
+if printf '%s\n' "$rules" | grep -Fx -- '-N SILPHROAD' >/dev/null; then
+    printf '%s\n' "$rules" | grep -Fx -- '-A SILPHROAD -m comment --comment silphroad-managed -j RETURN' >/dev/null ||
+        die 'refusing to change an unmanaged SILPHROAD chain'
+    if printf '%s\n' "$rules" | awk '/^-A SILPHROAD / && !/ -m comment --comment silphroad-managed -j (RETURN|ACCEPT|DROP)$/ {foreign=1} END {exit !foreign}'; then
+        die 'refusing to replace foreign rules in SILPHROAD'
+    fi
+    owned=yes
+fi
+jumps=$(printf '%s\n' "$rules" | sed -n '/^-A INPUT -s 10\.10\.0\.0\/24 -d 10\.10\.0\.[0-9]*\/32 -i sr[0-9][0-9]* -m comment --comment silphroad-managed -j SILPHROAD$/p')
+references=$(printf '%s\n' "$rules" | grep -E -- ' -(j|g) SILPHROAD$' || :)
+[ "$references" = "$jumps" ] || die 'refusing to modify SILPHROAD with foreign references'
+if [ "$action" = status ]; then
+    if [ -n "$jumps" ]; then
+        ports=$(printf '%s\n' "$rules" | sed -n 's/^-A SILPHROAD -p \([a-z]*\) .* --dport \([0-9]*\) -m comment --comment silphroad-managed -j ACCEPT$/\1:\2/p' | tr '\n' ' ')
+        printf 'Firewall: active (ping, replies)%s\n' "${ports:+ ${ports% }}"
+        if [ -s "$run/offers" ]; then
+            awk '{print "Serving:", $1, $2 ":" $3, ($4 == 0 ? "all Road peers" : "10.10.0." $4)}' "$run/offers"
+        fi
+    elif [ "$owned" = yes ]; then
+        echo 'Firewall: inactive (INPUT rule missing; run sudo silphroad firewall apply)'
+    else
+        echo 'Firewall: off (unmanaged)'
+    fi
+    exit 0
+fi
+
+# Commit the jump and all exceptions together, without flushing the host ruleset.
+if [ "$action" = cleanup ] || [ "$cfg_mode" = off ]; then
+    rm -f "$run/profiles" "$run/offers"
+    if [ "$action" = apply ]; then printf '%s %s\n' "$iface" "$addr" > "$link"; fi
+    [ "$owned" = yes ] || exit 0
+    action=cleanup
+fi
+{
+    echo '*filter'
+    if [ "$owned" = yes ]; then
+        printf '%s\n' "$jumps" | sed -n 's/^-A INPUT /-D INPUT /p'
+        echo '-F SILPHROAD'
+    else
+        echo '-N SILPHROAD'
+    fi
+    if [ "$action" = cleanup ]; then
+        echo '-X SILPHROAD'
+    else
+        printf '%s\n' "$active" | while read -r name proto port peer; do
+            [ -n "$name" ] || continue
+            if [ "$peer" = 0 ]; then
+                echo "-A SILPHROAD -p $proto --dport $port -j ACCEPT"
+            else
+                echo "-A SILPHROAD -s 10.10.0.$peer/32 -p $proto --dport $port -j ACCEPT"
+            fi
+        done
+        # Enforce peer restrictions even before the listener is observed on permissive hosts.
+        printf '%s\n' "$profiles" | awk '$5 > 0 && !seen[$2,$3]++ {print "-A SILPHROAD -p",$2,"--dport",$3,"-j DROP"}'
+        echo '-A SILPHROAD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT'
+        echo '-A SILPHROAD -p icmp --icmp-type echo-request -j ACCEPT'
+        if [ "$cfg_mode" = custom ]; then
+            printf '%s\n' "$cfg_ports" | while read -r proto port; do
+                [ -n "$proto" ] || continue
+                echo "-A SILPHROAD -p $proto --dport $port -j ACCEPT"
+            done
+        else
+            if [ -f "$sshd_conf" ]; then echo '-A SILPHROAD -p tcp --dport 22 -j ACCEPT'; fi
+        fi
+        echo '-A SILPHROAD -m comment --comment silphroad-managed -j RETURN'
+        echo "-I INPUT 1 -i $iface -s 10.10.0.0/24 -d $addr/32 -m comment --comment silphroad-managed -j SILPHROAD"
+    fi
+    echo COMMIT
+} | sed '/^-A SILPHROAD .* -j \(ACCEPT\|DROP\)$/s/ -j / -m comment --comment silphroad-managed -j /' | iptables-restore -w 5 --noflush || die 'cannot commit Road firewall rules'
+if [ "$action" = apply ]; then
+    printf '%s %s\n' "$iface" "$addr" > "$link"
+    printf '%s' "$profiles" > "$run/profiles.new"
+    : > "$run/offers.new"
+    if [ -n "$active" ]; then printf '%s\n' "$active" > "$run/offers.new"; fi
+    mv -f "$run/offers.new" "$run/offers"
+    mv -f "$run/profiles.new" "$run/profiles"
+fi

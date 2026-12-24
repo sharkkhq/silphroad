@@ -8,6 +8,7 @@ import "transport_tests.asm" as checks
 import "peer_tests.asm" as sessions
 import "directory_tests.asm" as dir_tests
 import "dns_tests.asm" as dns_tests
+import "services_tests.asm" as services_tests
 
 region text
 
@@ -54,6 +55,8 @@ export function main(): i64
 	if dir_result ~= 0 then return 300 + dir_result end
 	local dns_result = dns_tests.run()
 	if dns_result ~= 0 then return 500 + dns_result end
+	local service_result = services_tests.run()
+	if service_result ~= 0 then return 600 + service_result end
 	return 0
 end
 

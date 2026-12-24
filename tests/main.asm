@@ -29,6 +29,8 @@ import "directory.asm" as directory
 import "dns.asm" as road_dns
 import "directory_tests.asm" as dir_tests
 import "dns_tests.asm" as dns_tests
+import "services.asm" as services
+import "services_tests.asm" as services_tests
 import "tests.asm" as suite
 
 org host.ORG_BASE
@@ -71,6 +73,10 @@ emit dir_tests.text
 emit dir_tests.rodata
 emit dns_tests.text
 emit dns_tests.rodata
+emit services.text
+emit services.rodata
+emit services_tests.text
+emit services_tests.rodata
 emit suite.text
 align host.PAGE_SIZE
 text_end:

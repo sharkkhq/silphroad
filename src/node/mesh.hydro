@@ -17,6 +17,7 @@ import "map.asm" as maps
 import "peer.asm" as peer
 import "transport.asm" as transport
 import "directory.asm" as directory
+import "services.asm" as services
 import "dns.asm" as road_dns
 import "version.asm" as ver
 
@@ -92,6 +93,7 @@ export struct Mesh
 	hub_ver_deadline: u64
 	dns_rx: [512]u8
 	dns_tx: [512]u8
+	svc: services.State
 end
 
 region text
@@ -169,13 +171,15 @@ function transmit(m: *Mesh, slot: usize, now: u64, n: i64, probe: bool): bool
 	return control(m, &m.inner[0], (n as usize) + 4)
 end
 
-function withdraw(r: *Route)
+function withdraw(m: *Mesh, slot: usize)
+	local r = &m.routes[slot]
 	mem.secure_zero(&r.link as *u8, sizeof(peer.Peer))
 	r.expires = 0
 	r.direct_until = 0
 	r.next_probe = 0
 	r.request[0] = 0
 	r.probe[0] = 0
+	services.forget(&m.svc, slot)
 end
 
 function update(m: *Mesh, slot: usize, size: usize, now: u64)
@@ -188,12 +192,12 @@ function update(m: *Mesh, slot: usize, size: usize, now: u64)
 	mem.copy(&lease as *u8, &m.plain[16], sizeof(maps.Map))
 	if lease.version ~= 0 and lease.version < m.floor then return end
 	if not maps.valid(&lease, m.road, &m.public_key[0], m.checked, m.floor) or lease.expires > m.checked + 35 or lease.dial ~= (m.slot > slot) or not udp.addr_eq(&lease.ours, &m.ours) or not udp.addr_eq(&lease.theirs, &r.tunnel) or lease.endpoint.family ~= udp.AF_IPV4 or mem.eq(&lease.peer_key[0], &m.control.public_peer[0], 32) then
-		withdraw(r)
+		withdraw(m, slot)
 		return
 	end
 	m.floor = lease.version
 	if r.expires == 0 or not mem.eq(&r.link.public_peer[0], &lease.peer_key[0], 32) then
-		withdraw(r)
+		withdraw(m, slot)
 		r.link.dial = lease.dial
 		mem.copy(&r.link.private_key[0], &m.control.private_key[0], 32)
 		mem.copy(&r.link.public_peer[0], &lease.peer_key[0], 32)
@@ -483,7 +487,8 @@ function tick(m: *Mesh, now: u64): bool
 	while i < state.SLOTS do
 		local r = &m.routes[i]
 		if r.wanted then
-			if r.expires ~= 0 and (m.checked >= r.expires or now >= r.deadline) then withdraw(r) end
+			if r.expires ~= 0 and (m.checked >= r.expires or now >= r.deadline) then withdraw(m, i) end
+			if m.service and now >= r.link.expires and m.svc.remote[i].size > 0 then services.forget(&m.svc, i) end
 			if refresh then
 				r.request[0] = 1
 				r.request[1] = i as u8
@@ -510,6 +515,30 @@ function tick(m: *Mesh, now: u64): bool
 		end
 		i += 1
 	end
+	if not m.service then return true end
+	if now >= m.svc.next_send then
+		m.svc.next_send = now + services.REFRESH_MS
+		if not services.load_offers(&m.svc) then cli.fail("invalid local service offers\n") end
+		local snap: [services.SNAPSHOT_MAX]u8
+		local j: usize = 0
+		while j < state.SLOTS do
+			local r = &m.routes[j]
+			if r.expires ~= 0 and now < r.link.expires and (now < r.direct_until or now < m.control.expires) then
+				local len = services.encode(&m.svc, j, &snap[0], services.SNAPSHOT_MAX)
+				if len > services.HEADER_SIZE or (len == services.HEADER_SIZE and m.svc.sent_nonempty[j]) then
+					local sealed = transport.seal(&r.link.current, &snap[0], len, &m.inner[4], INNER)
+					if sealed > 0 and transmit(m, j, now, sealed, false) then
+						m.svc.sent_nonempty[j] = len > services.HEADER_SIZE
+					end
+				end
+			end
+			j += 1
+		end
+	end
+	if services.pending(&m.svc, now) and not services.flush(&m.svc, now) then
+		cli.fail("cannot publish peer services\n")
+		return false
+	end
 	return true
 end
 
@@ -531,6 +560,12 @@ function receive(m: *Mesh, slot: usize, now: u64, wire: *const u8, n: usize, dir
 		if data[0] == 4 and r.probe[0] == 3 and mem.eq(&data[1], &r.probe[1], 15) then
 			r.probe[0] = 0
 			r.direct_until = now + 6000
+		end
+		return true
+	end
+	if m.service and data[0] == services.MSG_SERVICES then
+		if (len as usize) <= services.SNAPSHOT_MAX then
+			services.receive(&m.svc, slot, now, &r.link.public_peer[0], &data[0], len as usize)
 		end
 		return true
 	end
@@ -579,7 +614,7 @@ function incoming(m: *Mesh, now: u64, buf: *u8): bool
 		while i < state.SLOTS do
 			if (m.plain[16 + (i >> 3)] & ((1 << (i & 7)) as u8)) == 0 then
 				m.routes[i].request[0] = 0
-				if m.routes[i].expires ~= 0 then withdraw(&m.routes[i]) end
+				if m.routes[i].expires ~= 0 then withdraw(m, i) end
 			end
 			i += 1
 		end
@@ -653,6 +688,7 @@ end
 export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	m.socket = socket
 	m.device = device
+	if m.service then m.svc.dirty = true end
 	local loop: poll.Poller
 	if poll.open(&loop) < 0 then return cli.fail("cannot open poller\n") end
 	defer poll.close(&loop)

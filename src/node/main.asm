@@ -32,6 +32,7 @@ import "directory.asm" as directory
 import "dns.asm" as road_dns
 import "ssh.asm" as ssh
 import "hub.asm" as hub
+import "services.asm" as services
 import "mesh.asm" as mesh
 import "rtnetlink.asm" as rtnetlink
 import "interface.asm" as iface
@@ -87,6 +88,8 @@ emit ssh.text
 emit ssh.rodata
 emit hub.text
 emit hub.rodata
+emit services.text
+emit services.rodata
 emit mesh.text
 emit mesh.rodata
 emit rtnetlink.text

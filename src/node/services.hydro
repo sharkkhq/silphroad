@@ -1,0 +1,305 @@
+// Each encrypted snapshot is scoped to one authenticated route, not the hub.
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "directory.asm" as directory
+import "std/abi/linux.asm" as sys
+import "std/os/fs.asm" as osfs
+import "state.asm" as state
+
+export const MSG_SERVICES: u8 = 5
+export const SNAPSHOT_MAX: usize = 1200
+export const HEADER_SIZE: usize = 4
+const MAX_ENTRIES: usize = (SNAPSHOT_MAX - HEADER_SIZE) / 5
+export const REFRESH_MS: u64 = 3000
+export const EXPIRE_MS: u64 = 9000
+
+const PROTO_TCP: u8 = 1
+const PROTO_UDP: u8 = 2
+const PADDING_SIZE: usize = 16
+const NAME_CAP: usize = 32
+const KEY_SIZE: usize = 32
+const EINTR: isize = -4
+
+const assert(SNAPSHOT_MAX <= 1200)
+const assert(SNAPSHOT_MAX % PADDING_SIZE == 0)
+const assert(HEADER_SIZE == 4)
+
+export struct Offer
+	name: [NAME_CAP]u8
+	name_len: u8
+	proto: u8
+	port: u16
+	peers: [32]u8
+end
+
+export struct Remote
+	data: [SNAPSHOT_MAX]u8
+	size: usize
+	expires: u64
+	key: [KEY_SIZE]u8
+end
+
+export struct State
+	offers: [MAX_ENTRIES]Offer
+	offer_count: usize
+	remote: [state.SLOTS]Remote
+	sent_nonempty: [state.SLOTS]bool
+	next_send: u64
+	dirty: bool
+end
+
+region text
+
+function _valid_name(buf: *const u8, len: usize): bool
+	if len == 0 or len > NAME_CAP then return false end
+	local i: usize = 0
+	while i < len do
+		local c = buf[i]
+		if c ~= 45 and (c < 97 or c > 122) and (c < 48 or c > 57) then return false end
+		i += 1
+	end
+	return true
+end
+
+// Strict unsigned decimal: no sign, no leading zero, bounded to max.
+function _parse_dec(s: *const u8, len: usize, max: u64, out: *u64): bool
+	if len == 0 or len > 6 then return false end
+	if len > 1 and s[0] == 48 then return false end
+	local v: u64 = 0
+	local i: usize = 0
+	while i < len do
+		local c = s[i]
+		if c < 48 or c > 57 then return false end
+		local d = (c - 48) as u64
+		if d > max or v > (max - d) / 10 then return false end
+		v = v * 10 + d
+		i += 1
+	end
+	out.* = v
+	return true
+end
+
+function _parse_offer(line: *const u8, len: usize, out: *Offer): bool
+	local sp: usize = 0
+	while sp < len and line[sp] ~= 32 do
+		sp += 1
+	end
+	if sp == 0 or sp >= len then return false end
+	local name_len = sp
+	if not _valid_name(line, name_len) then return false end
+	local p1 = sp + 1
+	sp = p1
+	while sp < len and line[sp] ~= 32 do
+		sp += 1
+	end
+	if sp == p1 or sp >= len then return false end
+	local proto_len = sp - p1
+	local proto: u8 = 0
+	if proto_len == 3 and mem.eq(&line[p1], "tcp", 3) then
+		proto = PROTO_TCP
+	elseif proto_len == 3 and mem.eq(&line[p1], "udp", 3) then
+		proto = PROTO_UDP
+	else
+		return false
+	end
+	local p2 = sp + 1
+	sp = p2
+	while sp < len and line[sp] ~= 32 do
+		sp += 1
+	end
+	if sp == p2 or sp >= len then return false end
+	local port_val: u64 = 0
+	if not _parse_dec(&line[p2], sp - p2, 65535, &port_val) or port_val == 0 then return false end
+	local p3 = sp + 1
+	if p3 >= len then return false end
+	local octet_val: u64 = 0
+	if not _parse_dec(&line[p3], len - p3, 254, &octet_val) then return false end
+	mem.zero(out as *u8, sizeof(Offer))
+	mem.copy(&out.name[0], line, name_len)
+	out.name_len = name_len as u8
+	out.proto = proto
+	out.port = port_val as u16
+	out.peers[octet_val >> 3] = (1 << (octet_val & 7)) as u8
+	return true
+end
+
+// The watcher sorts rows by name. Merge the recipients of each listener so
+// a single service can be shared with all 254 slots without duplicating it.
+export function load_offers(s: *State): bool
+	s.offer_count = 0
+	local flags: i32 = (sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC) as i32
+	local fd = osfs.openat(sys.AT_FDCWD as i32, "/run/silphroad-client/offers", flags, 0) as i64
+	if fd < 0 then return fd == -2 end
+	defer osfs.close(fd)
+	local buf: [4096]u8
+	local line: [NAME_CAP + 14]u8
+	local used: usize = 0
+	local count: usize = 0
+	local total: usize = HEADER_SIZE
+	while true do
+		local n = osfs.read(fd, &buf[0], 4096)
+		if n == EINTR then continue end
+		if n < 0 then return false end
+		if n == 0 then break end
+		local i: usize = 0
+		while i < (n as usize) do
+			if buf[i] == 10 then
+				local o: Offer
+				if not _parse_offer(&line[0], used, &o) then return false end
+				if count > 0 and mem.eq(&s.offers[count - 1].name[0], &o.name[0], NAME_CAP) then
+					local prev = &s.offers[count - 1]
+					if prev.port ~= o.port or prev.proto ~= o.proto then return false end
+					local k: usize = 0
+					while k < 32 do
+						prev.peers[k] |= o.peers[k]
+						k += 1
+					end
+				else
+					total += 4 + (o.name_len as usize)
+					if count >= MAX_ENTRIES or total > SNAPSHOT_MAX then return false end
+					mem.copy(&s.offers[count] as *u8, &o as *const u8, sizeof(Offer))
+					count += 1
+				end
+				used = 0
+			else
+				if used >= NAME_CAP + 14 then return false end
+				line[used] = buf[i]
+				used += 1
+			end
+			i += 1
+		end
+	end
+	if used ~= 0 then return false end
+	s.offer_count = count
+	return true
+end
+
+export function encode(s: *const State, slot: usize, out: *u8, cap: usize): usize
+	if out == nil or slot >= state.SLOTS or cap < HEADER_SIZE then return 0 end
+	local limit = cap
+	if limit > SNAPSHOT_MAX then limit = SNAPSHOT_MAX end
+	local octet = slot + 1
+	local pos: usize = HEADER_SIZE
+	local count: usize = 0
+	local i: usize = 0
+	while i < s.offer_count do
+		local o = &s.offers[i]
+		if (o.peers[0] & 1) ~= 0 or (o.peers[octet >> 3] & ((1 << (octet & 7)) as u8)) ~= 0 then
+			if count >= MAX_ENTRIES then return 0 end
+			local nlen = o.name_len as usize
+			if pos + 4 + nlen > limit then return 0 end
+			local port = o.port as usize
+			out[pos] = o.name_len
+			out[pos + 1] = o.proto
+			out[pos + 2] = ((port >> 8) & 0xFF) as u8
+			out[pos + 3] = (port & 0xFF) as u8
+			mem.copy(&out[pos + 4], &o.name[0], nlen)
+			pos += 4 + nlen
+			count += 1
+		end
+		i += 1
+	end
+	out[0] = MSG_SERVICES
+	out[1] = 0
+	out[2] = count as u8
+	out[3] = 0
+	return pos
+end
+
+export function receive(s: *State, slot: usize, now: u64, key: *const u8, buf: *const u8, n: usize): bool
+	if s == nil or key == nil or buf == nil or slot >= state.SLOTS then return false end
+	if n < HEADER_SIZE or n > SNAPSHOT_MAX then return false end
+	if buf[0] ~= MSG_SERVICES or buf[1] ~= 0 or buf[3] ~= 0 then return false end
+	local count = buf[2] as usize
+	if count > MAX_ENTRIES then return false end
+	local pos: usize = HEADER_SIZE
+	local i: usize = 0
+	while i < count do
+		if pos + 4 > n then return false end
+		local nlen = buf[pos] as usize
+		local proto = buf[pos + 1]
+		local port = ((buf[pos + 2] as usize) << 8) | (buf[pos + 3] as usize)
+		pos += 4
+		if nlen == 0 or nlen > NAME_CAP then return false end
+		if proto ~= PROTO_TCP and proto ~= PROTO_UDP then return false end
+		if port == 0 or port > 65535 then return false end
+		if pos + nlen > n then return false end
+		if not _valid_name(&buf[pos], nlen) then return false end
+		pos += nlen
+		i += 1
+	end
+	local expected = ((pos + PADDING_SIZE - 1) / PADDING_SIZE) * PADDING_SIZE
+	if n ~= expected then return false end
+	local z = pos
+	while z < n do
+		if buf[z] ~= 0 then return false end
+		z += 1
+	end
+	local r = &s.remote[slot]
+	if count == 0 then
+		if r.size > 0 then s.dirty = true end
+		r.size = 0
+		return true
+	end
+	if r.size ~= pos or not mem.eq(&r.key[0], key, KEY_SIZE) or not mem.eq(&r.data[0], buf, pos) then
+		mem.copy(&r.key[0], key, KEY_SIZE)
+		mem.copy(&r.data[0], buf, pos)
+		r.size = pos
+		s.dirty = true
+	end
+	r.expires = now + EXPIRE_MS
+	return true
+end
+
+export function forget(s: *State, slot: usize)
+	if s.remote[slot].size > 0 then s.dirty = true end
+	s.remote[slot].size = 0
+	s.sent_nonempty[slot] = false
+end
+
+export function pending(s: *const State, now: u64): bool
+	if s.dirty then return true end
+	local i: usize = 0
+	while i < state.SLOTS do
+		local r = &s.remote[i]
+		if r.size > 0 and now >= r.expires then return true end
+		i += 1
+	end
+	return false
+end
+
+export function flush(s: *State, now: u64): bool
+	local path = "/run/silphroad-client/services"
+	local tmp: [64]u8
+	local fd = directory._open_temp(path, &tmp[0])
+	if fd < 0 then return false end
+	local w: directory.Writer
+	directory._writer_init(&w, fd)
+	local slot: usize = 0
+	while slot < state.SLOTS do
+		local r = &s.remote[slot]
+		if now >= r.expires then r.size = 0 end
+		local p: usize = HEADER_SIZE
+		while p < r.size do
+			local n = r.data[p] as usize
+			directory._writer_ip(&w, slot)
+			directory._writer_byte(&w, 32)
+			directory._writer_bytes(&w, &r.data[p + 4], n)
+			if r.data[p + 1] == PROTO_TCP then
+				directory._writer_bytes(&w, " tcp ", 5)
+			else
+				directory._writer_bytes(&w, " udp ", 5)
+			end
+			directory._writer_u64(&w, ((r.data[p + 2] as u64) << 8) | (r.data[p + 3] as u64))
+			directory._writer_byte(&w, 10)
+			p += 4 + n
+		end
+		slot += 1
+	end
+	if directory._finish_atomic(fd, &tmp[0], path, directory._writer_flush(&w)) ~= 0 then return false end
+	s.dirty = false
+	return true
+end
+
+end

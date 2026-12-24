@@ -67,7 +67,7 @@ export struct VersionTable
 	peers: [state.SLOTS]VersionEntry
 end
 
-struct Writer
+export struct Writer
 	fd: i64
 	used: usize
 	err: bool
@@ -422,13 +422,13 @@ function _write_all(fd: i64, src: *const u8, len: usize): bool
 	return true
 end
 
-function _writer_init(w: *Writer, fd: i64)
+export function _writer_init(w: *Writer, fd: i64)
 	w.fd = fd
 	w.used = 0
 	w.err = false
 end
 
-function _writer_flush(w: *Writer): bool
+export function _writer_flush(w: *Writer): bool
 	if w.err then return false end
 	if w.used > 0 then
 		if not _write_all(w.fd, &w.buf[0], w.used) then
@@ -440,7 +440,7 @@ function _writer_flush(w: *Writer): bool
 	return true
 end
 
-function _writer_bytes(w: *Writer, src: *const u8, len: usize)
+export function _writer_bytes(w: *Writer, src: *const u8, len: usize)
 	if w.err or len == 0 then return end
 	if w.used + len > 4096 then
 		if not _writer_flush(w) then return end
@@ -453,7 +453,7 @@ function _writer_bytes(w: *Writer, src: *const u8, len: usize)
 	w.used += len
 end
 
-function _writer_byte(w: *Writer, b: u8)
+export function _writer_byte(w: *Writer, b: u8)
 	if w.err then return end
 	if w.used == 4096 then
 		if not _writer_flush(w) then return end
@@ -466,7 +466,7 @@ function _writer_str(w: *Writer, s: *const u8)
 	_writer_bytes(w, s, strings.len(s))
 end
 
-function _writer_u64(w: *Writer, v: u64)
+export function _writer_u64(w: *Writer, v: u64)
 	if w.err then return end
 	local tmp: [20]u8
 	local n, ok = fmt.u64_dec(&tmp[0], 20, v)
@@ -477,12 +477,12 @@ function _writer_u64(w: *Writer, v: u64)
 	_writer_bytes(w, &tmp[0], n)
 end
 
-function _writer_ip(w: *Writer, slot: usize)
+export function _writer_ip(w: *Writer, slot: usize)
 	_writer_str(w, "10.10.0.")
 	_writer_u64(w, (slot + 1) as u64)
 end
 
-function _open_temp(path: *const u8, tmp_out: *u8): i64
+export function _open_temp(path: *const u8, tmp_out: *u8): i64
 	local plen = strings.len(path)
 	if plen == 0 or plen + 14 > PATH_BUF_CAP then return -1 end
 	local rnd: [4]u8
@@ -501,7 +501,7 @@ function _open_temp(path: *const u8, tmp_out: *u8): i64
 	return osfs.openat(sys.AT_FDCWD as i32, tmp_out, flags, 0x1a4) as i64
 end
 
-function _finish_atomic(fd: i64, tmp_path: *const u8, path: *const u8, ok: bool): i64
+export function _finish_atomic(fd: i64, tmp_path: *const u8, path: *const u8, ok: bool): i64
 	if ok and osfs.flush(fd) ~= 0 then ok = false end
 	if osfs.close(fd) ~= 0 then ok = false end
 	if not ok then

@@ -33,7 +33,7 @@ $(error Unsupported architecture: $(ARCH))
 endif
 
 .PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration _force_version
-.PHONY: dashboard preview up-integration operator-integration dns-ssh-integration update-integration release-artifacts
+.PHONY: dashboard preview firewall-integration up-integration operator-integration dns-ssh-integration update-integration release-artifacts
 .PHONY: check release-artifacts-all ci-test
 all: road link node
 ifeq ($(ARCH),x86_64)
@@ -73,7 +73,8 @@ build/dns.asm: src/node/dns.hydro build/directory.asm
 build/admin.asm: src/node/admin.hydro build/store.asm build/cli.asm build/directory.asm build/version.asm
 build/join.asm: src/node/join.hydro build/peer.asm build/cli.asm build/state.asm
 build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm build/directory.asm build/version.asm
-build/mesh.asm: src/node/mesh.hydro build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm build/version.asm
+build/services.asm: src/node/services.hydro build/directory.asm build/state.asm
+build/mesh.asm: src/node/mesh.hydro build/services.asm build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm build/version.asm
 build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.asm
 build/control.asm: src/node/control.hydro src/node/lifecycle.asm build/cli.asm
 build/ssh.asm: src/node/ssh.hydro build/control.asm build/directory.asm build/cli.asm
@@ -90,14 +91,15 @@ build/peer_tests.asm: tests/peer.hydro build/peer.asm
 build/map_tests.asm: tests/map.hydro build/map.asm
 build/state_tests.asm: tests/state.hydro build/state.asm
 build/directory_tests.asm: tests/directory.hydro build/directory.asm build/state.asm build/transport.asm
+build/services_tests.asm: tests/services.hydro build/services.asm
 build/dns_tests.asm: tests/dns.hydro build/dns.asm build/directory.asm
-build/tests.asm: tests/main.hydro build/map_tests.asm build/state_tests.asm build/link.asm build/transport_tests.asm build/peer_tests.asm build/directory_tests.asm build/dns_tests.asm
+build/tests.asm: tests/main.hydro build/services_tests.asm build/map_tests.asm build/state_tests.asm build/link.asm build/transport_tests.asm build/peer_tests.asm build/directory_tests.asm build/dns_tests.asm
 
 build/%.asm: $(HYDRO) | build
 	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard --reproducible -o $@.tmp
 	mv $@.tmp $@
 
-build/silphroad: src/node/main.asm build/node.asm build/version.asm src/node/client.sh src/node/install.sh
+build/silphroad: src/node/main.asm build/node.asm build/version.asm src/node/client.sh src/node/install.sh src/node/firewall.sh
 build/tests: tests/main.asm build/tests.asm
 build/.target-$(TARGET): | build
 	rm -f build/.target-sysv_x64 build/.target-aapcs64
@@ -125,6 +127,9 @@ dashboard-test: dashboard
 
 up-integration: dashboard
 	bash tests/up.sh
+
+firewall-integration: dashboard
+	FIREWALL=1 bash tests/up.sh
 
 operator-integration: dashboard
 	bash tests/operator.sh

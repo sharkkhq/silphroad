@@ -1,0 +1,40 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "services.asm" as services
+
+region text
+
+export function run(): i64
+	local s: services.State
+	mem.zero(&s as *u8, sizeof(services.State))
+	local key: [32]u8
+	mem.zero(&key[0], 32)
+	key[0] = 42
+	local msg: [32]u8
+	mem.zero(&msg[0], 32)
+	msg[0] = 5
+	msg[2] = 1
+	msg[4] = 4
+	msg[5] = 1
+	msg[6] = 30
+	msg[7] = 62
+	mem.copy(&msg[8], "abra", 4)
+	if not services.receive(&s, 3, 1000, &key[0], &msg[0], 16) or not s.dirty then return 1 end
+	s.dirty = false
+	if not services.receive(&s, 3, 2000, &key[0], &msg[0], 16) or s.dirty then return 2 end
+	msg[8] = 10
+	if services.receive(&s, 3, 3000, &key[0], &msg[0], 16) then return 3 end
+	msg[8] = 97
+	msg[15] = 1
+	if services.receive(&s, 3, 3000, &key[0], &msg[0], 16) then return 4 end
+	msg[15] = 0
+	msg[2] = 2
+	if services.receive(&s, 3, 3000, &key[0], &msg[0], 16) then return 5 end
+	if services.pending(&s, 10999) or not services.pending(&s, 11000) then return 6 end
+	mem.zero(&msg[1], 15)
+	if not services.receive(&s, 3, 4000, &key[0], &msg[0], 16) or not s.dirty then return 7 end
+	return 0
+end
+
+end
