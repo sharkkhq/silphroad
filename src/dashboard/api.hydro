@@ -13,7 +13,9 @@ import "state.asm" as state
 import "store.asm" as store
 import "map.asm" as maps
 import "cli.asm" as cli
+import "directory.asm" as directory
 import "request.asm" as request
+import "version.asm" as ver
 
 enum Op: u8
 	UNKNOWN = 0
@@ -37,6 +39,15 @@ export struct Config
 end
 
 const MAP_B64_SIZE: usize = ((store.MAP_RECORD_SIZE + 2) / 3) * 4
+
+struct SnapshotMeta
+	hub_online: bool
+	presence_fresh: bool
+	have_versions: bool
+	_pad: u8
+	presence: *const cli.Presence
+	versions: *const directory.VersionTable
+end
 
 region text
 
@@ -95,33 +106,66 @@ function _write_empty(dst: *u8, cap: usize): isize
 	return w.len as isize
 end
 
-function _compute_etag(cfg: *const Config, s: *const state.State, hub_online: bool, presence_fresh: bool, p: *const cli.Presence, out_hex16: *u8)
+function _hash_version_entry(ctx: *sha.Sha256Ctx, e: *const directory.VersionEntry)
+	sha.update(ctx, &e.len, 1)
+	sha.update(ctx, &e.proto as *const u8, 2)
+	if e.len > 0 and e.len <= directory.VERSION_MAX_LEN then
+		sha.update(ctx, &e.text[0], e.len as usize)
+	end
+end
+
+function _compute_etag(cfg: *const Config, s: *const state.State, meta: *const SnapshotMeta, out_hex16: *u8)
 	local ctx: sha.Sha256Ctx
 	sha.init(&ctx)
 	sha.update(&ctx, &s.road_id as *const u8, 8)
 	sha.update(&ctx, &s.version as *const u8, 8)
-	local flags: [3]u8
+	local flags: [4]u8
 	flags[0] = 0
 	if s.connect_all then flags[0] = 1 end
 	flags[1] = 0
-	if hub_online then flags[1] = 1 end
+	if meta.hub_online then flags[1] = 1 end
 	flags[2] = 0
-	if presence_fresh then flags[2] = 1 end
-	sha.update(&ctx, &flags[0], 3)
+	if meta.presence_fresh then flags[2] = 1 end
+	flags[3] = 0
+	if meta.have_versions then flags[3] = 1 end
+	sha.update(&ctx, &flags[0], 4)
 	sha.update(&ctx, cfg.hub, strings.len(cfg.hub))
 	sha.update(&ctx, cfg.hub_key, strings.len(cfg.hub_key))
+	local full = ver.full()
+	local flen = strings.len(full)
+	local proto: u64 = ver.protocol()
+	sha.update(&ctx, &proto as *const u8, 8)
+	sha.update(&ctx, &flen as *const u8, 8)
+	sha.update(&ctx, full, flen)
+	local clen = strings.len(cfg.client_hash)
+	sha.update(&ctx, &clen as *const u8, 8)
+	sha.update(&ctx, cfg.client_hash, clen)
+	if meta.have_versions then
+		_hash_version_entry(&ctx, &meta.versions.hub)
+	end
 	local slot_bits: [state.SLOTS]u8
 	local i: usize = 0
 	while i < state.SLOTS do
 		local b: u8 = 0
 		if s.slots[i].enrolled then b |= 1 end
 		if s.slots[i].approved then b |= 2 end
-		if presence_fresh and s.slots[i].approved and p.peers[i] ~= 0 then b |= 4 end
+		if meta.presence_fresh and s.slots[i].approved and meta.presence.peers[i] ~= 0 then b |= 4 end
 		if s.slots[i].invite_valid then b |= 8 end
 		slot_bits[i] = b
 		i += 1
 	end
 	sha.update(&ctx, &slot_bits[0], state.SLOTS)
+	if meta.have_versions and meta.presence_fresh then
+		i = 0
+		while i < state.SLOTS do
+			if s.slots[i].enrolled and s.slots[i].approved and meta.presence.peers[i] ~= 0 then
+				local slot_b: u8 = i as u8
+				sha.update(&ctx, &slot_b, 1)
+				_hash_version_entry(&ctx, &meta.versions.peers[i])
+			end
+			i += 1
+		end
+	end
 	local hash: [32]u8
 	sha.finish(&ctx, &hash[0])
 	local en, eok = codec.hex_encode(&hash[0], 8, out_hex16, 16)
@@ -137,8 +181,18 @@ function _write_snapshot(cfg: *const Config, s: *const state.State, dst: *u8, ca
 	local presence_ok = osfs.read_file_buf(".presence", &p as *u8, sizeof(cli.Presence)) == (sizeof(cli.Presence) as isize) and now < p.until_sec and p.until_sec <= now + 12
 	local hub_online = presence_ok
 	local presence_fresh = presence_ok and p.version == s.version
+	local vt: directory.VersionTable
+	mem.zero(&vt as *u8, sizeof(directory.VersionTable))
+	local have_versions = hub_online and directory.read_versions_file(".versions", &vt)
 	if etag_out ~= nil then
-		_compute_etag(cfg, s, hub_online, presence_fresh, &p, etag_out)
+		local meta: SnapshotMeta
+		meta.hub_online = hub_online
+		meta.presence_fresh = presence_fresh
+		meta.have_versions = have_versions
+		meta._pad = 0
+		meta.presence = &p
+		meta.versions = &vt
+		_compute_etag(cfg, s, &meta, etag_out)
 	end
 
 	local w: json.JsonWriter
@@ -149,6 +203,12 @@ function _write_snapshot(cfg: *const Config, s: *const state.State, dst: *u8, ca
 	if not json.writer_key(&w, "now", 3) or not json.writer_u64(&w, now) then return -500 end
 	if not _write_cstr_field(&w, "hub", cfg.hub) then return -500 end
 	if not _write_cstr_field(&w, "hub_key", cfg.hub_key) then return -500 end
+	if not _write_cstr_field(&w, "software_version", ver.full()) then return -500 end
+	if not json.writer_key(&w, "protocol", 8) or not json.writer_u64(&w, ver.protocol()) then return -500 end
+	if not _write_cstr_field(&w, "client_sha256", cfg.client_hash) then return -500 end
+	if have_versions and vt.hub.len > 0 then
+		if not json.writer_key(&w, "hub_version", 11) or not json.writer_string(&w, &vt.hub.text[0], vt.hub.len as usize) then return -500 end
+	end
 	if not json.writer_key(&w, "hub_online", 10) or not json.writer_bool(&w, hub_online) then return -500 end
 	if not json.writer_key(&w, "presence_fresh", 14) or not json.writer_bool(&w, presence_fresh) then return -500 end
 	if s.connect_all then
@@ -167,6 +227,9 @@ function _write_snapshot(cfg: *const Config, s: *const state.State, dst: *u8, ca
 			if not json.writer_key(&w, "approved", 8) or not json.writer_bool(&w, member.approved) then return -500 end
 			local connected = presence_fresh and member.approved and p.peers[i] ~= 0
 			if not json.writer_key(&w, "connected", 9) or not json.writer_bool(&w, connected) then return -500 end
+			if connected and have_versions and vt.peers[i].len > 0 then
+				if not json.writer_key(&w, "version", 7) or not json.writer_string(&w, &vt.peers[i].text[0], vt.peers[i].len as usize) then return -500 end
+			end
 
 			local name = &s.registrations[i].name[0]
 			if name[0] ~= 0 and not _write_cstr_field(&w, "name", name) then return -500 end

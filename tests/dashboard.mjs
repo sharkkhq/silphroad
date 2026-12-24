@@ -58,6 +58,34 @@ function writePresence(directory, currentVersion, connectedSlots) {
   writeFileSync(join(directory, '.presence'), buf);
 }
 
+function writeVersions(directory, hubEntry, peerEntries = []) {
+  const lines = [];
+  if (hubEntry) lines.push(`hub ${hubEntry.version} ${hubEntry.protocol ?? 1}`);
+  for (const peer of peerEntries) {
+    lines.push(`${peer.slot} ${peer.version} ${peer.protocol ?? 1}`);
+  }
+  writeFileSync(join(directory, '.versions'), lines.join('\n') + (lines.length ? '\n' : ''));
+}
+
+function readExpectedVersion() {
+  const asm = readFileSync(resolve('build/version.asm'), 'utf8');
+  const str = label => {
+    const m = asm.match(new RegExp(`^${label}:\\s+byte\\s+"([^"]*)"`, 'm'));
+    assert(m, `missing ${label} in build/version.asm`);
+    return m[1];
+  };
+  const pm = asm.match(/movi @val,\s*(\d+)/);
+  assert(pm, 'missing protocol in build/version.asm');
+  return {
+    version: str('full_str'),
+    semver: str('semver_str'),
+    commit: str('commit_str'),
+    protocol: Number(pm[1])
+  };
+}
+
+const expectedVersion = readExpectedVersion();
+
 async function stopServer(child) {
   if (child.exitCode !== null || child.signalCode !== null) return;
   child.kill('SIGTERM');
@@ -66,6 +94,22 @@ async function stopServer(child) {
 }
 
 cli('road', 'init', id);
+
+// --version / -V / version print version and exit 0 without password or road.db.
+{
+  const empty = mkdtempSync(join(tmpdir(), 'road-ver-'));
+  try {
+    for (const flag of ['--version', '-V', 'version']) {
+      const res = spawnSync(dashboard, [flag], { cwd: empty, encoding: 'utf8', timeout: 5000 });
+      assert.equal(res.error, undefined, flag);
+      assert.equal(res.status, 0, flag);
+      assert.equal(res.stderr, '', flag);
+      assert.equal(res.stdout, `silphroad-dashboard ${expectedVersion.version} (protocol ${expectedVersion.protocol})\n`, flag);
+    }
+  } finally {
+    rmSync(empty, { recursive: true });
+  }
+}
 
 // Startup validates arguments, password and existing Road state before listening.
 expectStartupFailure([], password);
@@ -208,6 +252,27 @@ try {
   const installHash = createHash('sha256').update(install.buffer).digest('hex');
   const clientHash = createHash('sha256').update(client.buffer).digest('hex');
   assert.notEqual(installHash, clientHash);
+
+  // Public unauthenticated /version.json endpoint matches build/version.asm and client binary hash.
+  {
+    const verRes = await raw('/version.json', { sendAuth: false });
+    assert.equal(verRes.status, 200);
+    assert.equal(verRes.headers.get('content-type'), 'application/json');
+    checkSecurityHeaders(verRes);
+    assert.deepEqual(verRes.json, {
+      version: expectedVersion.version,
+      semver: expectedVersion.semver,
+      commit: expectedVersion.commit,
+      protocol: expectedVersion.protocol,
+      linux_x86_64: {
+        url: '/silphroad-linux-x86_64',
+        sha256: clientHash
+      }
+    });
+    assert.equal((await raw('/version.json', { method: 'POST', sendAuth: false, headers: { 'Content-Type': 'application/json' }, body: '{}' })).status, 404);
+    assert.equal((await raw('/version.json?v=1', { sendAuth: false })).status, 404);
+    assert.equal((await raw('/version.json', { sendAuth: false, originHeader: 'https://evil.example' })).status, 403);
+  }
 
   // Unauthenticated session check and rejection of HTTP Basic Auth / bad cookies / evil origins.
   {
@@ -370,6 +435,9 @@ try {
   const { now: _initialNow, ...initialCore } = initial;
   assert.deepEqual(initialCore, {
     id, version: '1', hub, hub_key: hubKey,
+    software_version: expectedVersion.version,
+    protocol: expectedVersion.protocol,
+    client_sha256: clientHash,
     hub_online: false, presence_fresh: false, policy: 'manual',
     members: [], invited: [0, 1]
   });
@@ -507,13 +575,45 @@ try {
 
   // Live .presence integration reflects hub_online, presence_fresh and per-member connected.
   writePresence(cwd, version, [0, 200]);
-  const liveSnap = await checkVersion();
+  writeVersions(cwd, { version: '0.1.0-hub', protocol: 1 }, [
+    { slot: 0, version: '0.1.0-peer0', protocol: 1 },
+    { slot: 1, version: '0.1.0-peer1', protocol: 1 },
+    { slot: 200, version: '0.1.0-pending', protocol: 1 }
+  ]);
+  const liveRes = await raw('/api/road');
+  assert.equal(liveRes.status, 200);
+  const liveEtag1 = liveRes.headers.get('etag');
+  assert.match(liveEtag1 || '', /^"[0-9a-f]{16}"$/);
+  const liveSnap = liveRes.json;
+  assert.equal(liveSnap.version, String(version));
   assert.equal(liveSnap.hub_online, true);
   assert.equal(liveSnap.presence_fresh, true);
+  assert.equal(liveSnap.hub_version, '0.1.0-hub');
   assert.equal(liveSnap.members.find(m => m.slot === 0).connected, true);
+  assert.equal(liveSnap.members.find(m => m.slot === 0).version, '0.1.0-peer0');
   assert.equal(liveSnap.members.find(m => m.slot === 1).connected, false);
-  // Unapproved slots never report connected even if marked in .presence.
+  assert.equal(liveSnap.members.find(m => m.slot === 1).version, undefined);
+  // Unapproved slots never report connected or version even if marked in .presence / .versions.
   assert.equal(liveSnap.members.find(m => m.slot === 200).connected, false);
+  assert.equal(liveSnap.members.find(m => m.slot === 200).version, undefined);
+
+  // Updating a peer's version in .versions invalidates ETag.
+  assert.equal((await raw('/api/road', { headers: { 'If-None-Match': liveEtag1 } })).status, 304);
+  writeVersions(cwd, { version: '0.1.0-hub', protocol: 1 }, [
+    { slot: 0, version: '0.2.0-peer0', protocol: 1 }
+  ]);
+  const updatedVerRes = await raw('/api/road', { headers: { 'If-None-Match': liveEtag1 } });
+  assert.equal(updatedVerRes.status, 200);
+  assert.notEqual(updatedVerRes.headers.get('etag'), liveEtag1);
+  assert.equal(updatedVerRes.json.members.find(m => m.slot === 0).version, '0.2.0-peer0');
+
+  // When hub is offline, stale .versions entries are omitted.
+  rmSync(join(cwd, '.presence'));
+  const offlineSnap = await checkVersion();
+  assert.equal(offlineSnap.hub_online, false);
+  assert.equal(offlineSnap.hub_version, undefined);
+  assert.equal(offlineSnap.members.find(m => m.slot === 0).version, undefined);
+  writePresence(cwd, version, [0, 200]);
 
   const mapsVersion = version;
   const { map: map01 } = await api('map', { slot: 0, peer: 1, ttl: 60 });
@@ -630,7 +730,7 @@ try {
   checkSecurityHeaders(locked);
 
   assert.equal(stdout, `${listening}\n`, 'dashboard must only print the listening line to stdout');
-  console.log('PASS: session auth, CSRF, ETag, live presence, downloads, validation, enrollment, permissions, removal, policy and lockout');
+  console.log('PASS: session auth, CSRF, ETag, version.json, --version, live presence/.versions, downloads, validation, enrollment, permissions, removal, policy and lockout');
 } finally {
   await stopServer(server);
   rmSync(cwd, { recursive: true });

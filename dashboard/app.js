@@ -143,6 +143,10 @@
     copyHubBtn: document.getElementById("copy-hub-btn"),
     hubKey: document.getElementById("hub-key"),
     copyHubKeyBtn: document.getElementById("copy-hub-key-btn"),
+    softwareVersion: document.getElementById("software-version"),
+    hubVersion: document.getElementById("hub-version"),
+    clientSha256: document.getElementById("client-sha256"),
+    copyClientShaBtn: document.getElementById("copy-client-sha-btn"),
     netPolicy: document.getElementById("net-policy"),
     netInvited: document.getElementById("net-invited"),
     netInviteBtn: document.getElementById("net-invite-btn")
@@ -486,6 +490,7 @@
         slot,
         approved: item.approved === true,
         connected: item.connected === true,
+        version: typeof item.version === "string" ? item.version : "",
         name: typeof item.name === "string" ? item.name : "",
         expires: Number.isFinite(expires) && expires > 0 ? Math.floor(expires) : 0,
         public_key: typeof item.public_key === "string" ? item.public_key : "",
@@ -509,6 +514,7 @@
     invited.sort((a, b) => a - b);
 
     const now = Number(src.now);
+    const protocol = Number(src.protocol);
 
     return {
       id: src.id === undefined || src.id === null ? "—" : String(src.id),
@@ -516,6 +522,10 @@
       now: Number.isFinite(now) && now > 0 ? Math.floor(now) : Math.floor(Date.now() / 1000),
       hub: typeof src.hub === "string" ? src.hub : "",
       hub_key: typeof src.hub_key === "string" ? src.hub_key : "",
+      software_version: typeof src.software_version === "string" ? src.software_version : "",
+      protocol: Number.isFinite(protocol) && protocol > 0 ? Math.floor(protocol) : 0,
+      client_sha256: typeof src.client_sha256 === "string" ? src.client_sha256 : "",
+      hub_version: typeof src.hub_version === "string" ? src.hub_version : "",
       hub_online: src.hub_online === true,
       presence_fresh: src.presence_fresh === true,
       policy: src.policy === "all" ? "all" : "manual",
@@ -633,6 +643,18 @@
     }
   }
 
+  function isOutdated(member, road) {
+    return Boolean(
+      member &&
+      member.approved &&
+      member.connected &&
+      member.version &&
+      road &&
+      road.software_version &&
+      member.version !== road.software_version
+    );
+  }
+
   function renderSummary() {
     const road = state.road;
     if (!road) {
@@ -643,8 +665,9 @@
     }
     const approved = road.members.filter((m) => m.approved);
     const online = approved.filter((m) => m.connected).length;
+    const outdated = approved.filter((m) => isOutdated(m, road)).length;
     const pending = road.members.length - approved.length;
-    const signature = JSON.stringify([online, approved.length, pending, road.policy]);
+    const signature = JSON.stringify([online, approved.length, pending, outdated, road.policy]);
     if (!changed("summary", signature)) {
       return;
     }
@@ -654,6 +677,9 @@
     addMetric(els.summaryStrip, String(approved.length), "approved", true);
     if (pending > 0) {
       addMetric(els.summaryStrip, String(pending), "waiting for approval", true);
+    }
+    if (outdated > 0) {
+      addMetric(els.summaryStrip, String(outdated), "outdated", true);
     }
     addMetric(
       els.summaryStrip,
@@ -965,7 +991,8 @@
       "slot " + String(member.slot),
       tunnelIp(member.slot),
       member.endpoint,
-      member.public_key
+      member.public_key,
+      member.version
     ]
       .join(" ")
       .toLowerCase();
@@ -1013,6 +1040,7 @@
     const signature = JSON.stringify([
       Boolean(road),
       road ? road.members.length : -1,
+      road ? road.software_version : "",
       state.filterText,
       state.statusFilter,
       state.savingAccess,
@@ -1022,6 +1050,7 @@
         m.slot,
         m.name,
         m.connected,
+        m.version,
         m.endpoint,
         m.public_key,
         m.grants,
@@ -1070,6 +1099,9 @@
       const ident = el("div", "device-ident");
       ident.appendChild(el("span", "device-name", displayName(member)));
       ident.appendChild(el("span", "device-ip mono", tunnelIp(member.slot)));
+      if (isOutdated(member, road)) {
+        ident.appendChild(el("span", "update-pill", "Update available"));
+      }
       header.appendChild(ident);
 
       header.appendChild(
@@ -1176,6 +1208,37 @@
     endpointItem.appendChild(el("span", "meta-label", "Endpoint"));
     endpointItem.appendChild(el("code", "meta-value mono", member.endpoint || "None recorded"));
     meta.appendChild(endpointItem);
+
+    const road = state.road;
+    const outdated = isOutdated(member, road);
+    const versionItem = el("div", "meta-item" + (outdated ? " is-grow" : ""));
+    versionItem.appendChild(el("span", "meta-label", "Version"));
+    if (member.version) {
+      versionItem.appendChild(el("code", "meta-value mono", member.version));
+      if (outdated) {
+        versionItem.appendChild(
+          el("span", "meta-note is-warn", "Update available — server has " + road.software_version)
+        );
+      } else if (road && road.software_version) {
+        versionItem.appendChild(el("span", "meta-note is-ok", "Up to date"));
+      }
+    } else {
+      versionItem.appendChild(el("span", "meta-value", member.connected ? "Unknown" : "Offline"));
+    }
+    meta.appendChild(versionItem);
+
+    if (outdated) {
+      const updateCmd = "sudo silphroad update " + window.location.origin;
+      const updateItem = el("div", "device-update");
+      updateItem.appendChild(el("code", "meta-value mono", updateCmd));
+      const copyUpdateBtn = el("button", "btn btn-quiet ph ph-copy", "Copy");
+      copyUpdateBtn.type = "button";
+      copyUpdateBtn.setAttribute("aria-label", "Copy update command");
+      copyUpdateBtn.dataset.key = "copy-update:" + String(member.slot);
+      copyUpdateBtn.addEventListener("click", () => copyText(updateCmd, copyUpdateBtn));
+      updateItem.appendChild(copyUpdateBtn);
+      meta.appendChild(updateItem);
+    }
 
     const actions = el("div", "meta-actions");
     const busyRemove = state.busyKeys.has("remove:" + String(member.slot));
@@ -1394,6 +1457,11 @@
       els.copyHubBtn.hidden = true;
       setText(els.hubKey, "—");
       els.copyHubKeyBtn.hidden = true;
+      setText(els.softwareVersion, "—");
+      setText(els.hubVersion, "—");
+      els.hubVersion.removeAttribute("data-state");
+      setText(els.clientSha256, "—");
+      els.copyClientShaBtn.hidden = true;
       setText(els.netPolicy, "—");
       setText(els.netInvited, "—");
       return;
@@ -1414,6 +1482,28 @@
 
     setText(els.hubKey, road.hub_key || "Not configured");
     els.copyHubKeyBtn.hidden = !road.hub_key;
+
+    setText(els.softwareVersion, road.software_version || "—");
+
+    if (!road.hub_online) {
+      setAttr(els.hubVersion, "data-state", "offline");
+      setText(els.hubVersion, "Offline");
+    } else if (!road.hub_version) {
+      els.hubVersion.removeAttribute("data-state");
+      setText(els.hubVersion, "Unknown");
+    } else if (road.software_version && road.hub_version === road.software_version) {
+      setAttr(els.hubVersion, "data-state", "online");
+      setText(els.hubVersion, road.hub_version + " · Up to date");
+    } else if (road.software_version) {
+      setAttr(els.hubVersion, "data-state", "offline");
+      setText(els.hubVersion, road.hub_version + " · Differs from dashboard");
+    } else {
+      setAttr(els.hubVersion, "data-state", "online");
+      setText(els.hubVersion, road.hub_version);
+    }
+
+    setText(els.clientSha256, road.client_sha256 || "—");
+    els.copyClientShaBtn.hidden = !road.client_sha256;
 
     setText(
       els.netPolicy,
@@ -1673,6 +1763,11 @@
     els.copyHubBtn.hidden = true;
     setText(els.hubKey, "—");
     els.copyHubKeyBtn.hidden = true;
+    setText(els.softwareVersion, "—");
+    setText(els.hubVersion, "—");
+    els.hubVersion.removeAttribute("data-state");
+    setText(els.clientSha256, "—");
+    els.copyClientShaBtn.hidden = true;
     setText(els.netPolicy, "—");
     setText(els.netInvited, "—");
 
@@ -2331,6 +2426,11 @@
     els.copyHubKeyBtn.addEventListener("click", () => {
       if (state.road && state.road.hub_key) {
         copyText(state.road.hub_key, els.copyHubKeyBtn);
+      }
+    });
+    els.copyClientShaBtn.addEventListener("click", () => {
+      if (state.road && state.road.client_sha256) {
+        copyText(state.road.client_sha256, els.copyClientShaBtn);
       }
     });
 

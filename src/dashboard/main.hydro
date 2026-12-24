@@ -20,6 +20,7 @@ import "api.asm" as api
 import "request.asm" as request
 import "cli.asm" as cli
 import "state.asm" as state
+import "version.asm" as ver
 
 struct Asset
 	path: *const u8
@@ -201,6 +202,24 @@ function format_set_cookie(dst: *u8, cap: usize, name: *const u8, tok_hex: *cons
 	return true
 end
 
+function write_version_json(dst: *u8, cap: usize, client_hash: *const u8): isize
+	local w: json.JsonWriter
+	json.writer_init(&w, dst, cap)
+	if not json.writer_object_begin(&w) then return -1 end
+	local full = ver.full()
+	if not json.writer_key(&w, "version", 7) or not json.writer_string(&w, full, strings.len(full)) then return -1 end
+	local sv = ver.semver()
+	if not json.writer_key(&w, "semver", 6) or not json.writer_string(&w, sv, strings.len(sv)) then return -1 end
+	local cm = ver.commit()
+	if not json.writer_key(&w, "commit", 6) or not json.writer_string(&w, cm, strings.len(cm)) then return -1 end
+	if not json.writer_key(&w, "protocol", 8) or not json.writer_u64(&w, ver.protocol()) then return -1 end
+	if not json.writer_key(&w, "linux_x86_64", 12) or not json.writer_object_begin(&w) then return -1 end
+	if not json.writer_key(&w, "url", 3) or not json.writer_string(&w, "/silphroad-linux-x86_64", 23) then return -1 end
+	if not json.writer_key(&w, "sha256", 6) or not json.writer_string(&w, client_hash, strings.len(client_hash)) then return -1 end
+	if not json.writer_object_end(&w) or not json.writer_object_end(&w) or w.err ~= 0 then return -1 end
+	return w.len as isize
+end
+
 function write_session_json(dst: *u8, cap: usize, csrf_hex: *const u8): isize
 	local w: json.JsonWriter
 	json.writer_init(&w, dst, cap)
@@ -254,6 +273,12 @@ function route(c: *Client, cfg: *api.Config, store: *auth.AuthStore, r: *http.Ht
 			return reply(c, "200 OK", files[i].mime, files[i].data, files[i].size)
 		end
 		i += 1
+	end
+	if strings.span_eq(path, n, "/version.json", 13) then
+		if r.method_id ~= http.HTTP_METHOD_GET or r.query_off ~= 0 then return missing(c) end
+		local vlen = write_version_json(&c.output[0], OUTPUT, cfg.client_hash)
+		if vlen < 0 then return failure(c, "500 Internal Server Error", "{\"error\":\"Version serialization failed\"}") end
+		return reply(c, "200 OK", "application/json", &c.output[0], vlen as usize)
 	end
 	if r.query_off ~= 0 or n <= 5 or not mem.eq(path, "/api/", 5) then return missing(c) end
 	local j: usize = 5
@@ -517,6 +542,29 @@ function serve(listener: i64, cfg: *api.Config, store: *auth.AuthStore): i64
 end
 
 export function main(argc: u64, argv: **const u8, envp: **const u8): i64
+	if argc == 2 and (strings.eq(argv[1], "--version") or strings.eq(argv[1], "-V") or strings.eq(argv[1], "version")) then
+		local out: [128]u8
+		local pos: usize = 0
+		mem.copy(&out[pos], "silphroad-dashboard ", 20)
+		pos += 20
+		local full = ver.full()
+		local flen = strings.len(full)
+		if flen > 40 then flen = 40 end
+		mem.copy(&out[pos], full, flen)
+		pos += flen
+		mem.copy(&out[pos], " (protocol ", 11)
+		pos += 11
+		local pbuf: [20]u8
+		local plen, pok = fmt.u64_dec(&pbuf[0], 20, ver.protocol())
+		if not pok then return 1 end
+		mem.copy(&out[pos], &pbuf[0], plen)
+		pos += plen
+		out[pos] = 41
+		out[pos + 1] = 10
+		pos += 2
+		if osfs.write(1, &out[0], pos) ~= (pos as isize) then return 1 end
+		return 0
+	end
 	if argc < 4 or argc > 5 then return cli.fail("usage: dashboard https://road.example.com HUB_IP:PORT HUB_PUBLIC_KEY [PORT] < admin.password\n") end
 	local cfg: api.Config
 	cfg.origin = argv[1]

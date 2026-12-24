@@ -29,11 +29,13 @@ keep=no
 cleanup() {
     rm -f invitation
     if [ "$keep" = no ]; then
-        rm -f silphroad node.key mesh.service
+        rm -f silphroad node.key mesh.service update-url
         rmdir "$home"
     fi
 }
 trap cleanup EXIT
+printf '%s\n' "$origin" > update-url
+chmod 600 update-url
 curl -qfsS --proto '=https' --connect-timeout 15 --max-time 300 "$origin/silphroad-linux-x86_64" -o silphroad
 echo "$hash  silphroad" | sha256sum -c -
 chmod 700 silphroad

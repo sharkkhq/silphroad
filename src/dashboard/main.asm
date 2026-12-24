@@ -21,6 +21,8 @@ import "state.asm" as state
 import "map.asm" as maps
 import "store.asm" as store
 import "cli.asm" as cli
+import "directory.asm" as directory
+import "version.asm" as ver
 import "assets.asm" as assets
 import "auth.asm" as auth
 import "request.asm" as request
@@ -57,6 +59,9 @@ emit store.text
 emit store.rodata
 emit cli.text
 emit cli.rodata
+emit directory.text
+emit directory.rodata
+emit ver.text
 emit auth.text
 emit auth.rodata
 emit request.text

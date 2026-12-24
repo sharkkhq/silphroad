@@ -1424,6 +1424,20 @@ summary:hover {
   color: var(--ink-muted);
 }
 
+.update-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.14rem 0.55rem;
+  border-radius: var(--r-pill);
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--ochre);
+  background-color: rgb(146 108 26 / 22%);
+  background-image: var(--grain-light), linear-gradient(180deg, rgb(255 214 110 / 14%), rgb(140 98 20 / 8%));
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 8%), inset 0 0 0 1px rgb(255 214 110 / 20%);
+  white-space: nowrap;
+}
+
 .device-state {
   font-size: 0.78rem;
   color: var(--ink-muted);
@@ -1524,6 +1538,35 @@ summary:hover {
   font-size: 0.78rem;
   color: var(--ink-soft);
   overflow-wrap: anywhere;
+}
+
+.meta-note {
+  font-size: 0.74rem;
+  color: var(--ink-muted);
+}
+
+.meta-note.is-ok {
+  color: var(--sage);
+}
+
+.meta-note.is-warn {
+  color: var(--ochre);
+}
+
+.device-update {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.65rem;
+  flex: 1 1 100%;
+  padding: 0.45rem 0.75rem;
+  border-radius: var(--r-small);
+  background-color: var(--recessed);
+  box-shadow: var(--well);
+}
+
+.device-update .btn {
+  margin-left: auto;
 }
 
 .meta-actions {
