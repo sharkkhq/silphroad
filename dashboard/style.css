@@ -20,6 +20,38 @@
   font-display: swap;
 }
 
+/* @phosphor-icons/web 2.1.2, Regular. MIT: /fonts/phosphor-LICENSE.txt */
+@font-face {
+  font-family: Phosphor;
+  src: url("/fonts/phosphor.woff2") format("woff2");
+  font-display: block;
+}
+
+.ph::before {
+  content: var(--icon) / "";
+  font: normal 1.2em/1 Phosphor;
+  vertical-align: -0.15em;
+}
+
+.ph-refresh { --icon: "\e094"; }
+.ph-plus { --icon: "\e3d4"; }
+.ph-close, .ph[aria-expanded="true"] { --icon: "\e4f6"; }
+.ph-invite { --icon: "\e218"; }
+.ph-copy { --icon: "\e1ca"; }
+.ph-copied { --icon: "\e182"; }
+.ph-select { --icon: "\e7c8"; }
+.ph-approve { --icon: "\e40c"; }
+.ph-manage { --icon: "\e434"; }
+.ph-link { --icon: "\e2e2"; }
+.ph-unlink { --icon: "\e2e4"; }
+.ph-mutual { --icon: "\e0a0"; }
+.ph-directed { --icon: "\e06c"; }
+.ph-none { --icon: "\e32a"; }
+.matrix-cell-btn:disabled { --icon: "\e1fe"; }
+
+.btn.ph { gap: 0.5rem; }
+.slot-chip-btn::before, .legend-chip::before { margin-right: 0.3em; }
+
 :root {
   color-scheme: dark;
   --canvas: #1c1d1f;

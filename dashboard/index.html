@@ -32,7 +32,7 @@
           <span class="meta-label">Last updated</span>
           <span id="last-refreshed" class="meta-value" aria-live="polite">Not yet loaded</span>
         </div>
-        <button id="refresh-btn" type="button" class="btn btn-outline">Refresh</button>
+        <button id="refresh-btn" type="button" class="btn btn-outline ph ph-refresh">Refresh</button>
       </div>
     </header>
 
@@ -41,7 +41,7 @@
         <strong id="alert-title" class="alert-title">Notice</strong>
         <span id="alert-message" class="alert-message"></span>
       </div>
-      <button id="alert-dismiss" type="button" class="btn btn-ghost" aria-label="Dismiss notice">Dismiss</button>
+      <button id="alert-dismiss" type="button" class="btn btn-ghost ph ph-close" aria-label="Dismiss notice">Dismiss</button>
     </div>
 
     <main class="ledger-main">
@@ -51,7 +51,7 @@
             <h2 id="devices-heading">Your devices</h2>
             <p id="road-counts" class="field-hint" aria-live="polite">Loading devices…</p>
           </div>
-          <button id="add-device" class="btn btn-primary" type="button" aria-controls="setup" aria-expanded="false" disabled>Add device</button>
+          <button id="add-device" class="btn btn-primary ph ph-plus" type="button" aria-controls="setup" aria-expanded="false" disabled>Add device</button>
         </div>
 
         <div id="setup" hidden>
@@ -73,7 +73,7 @@
               </details>
               <p id="invite-slot-hint" class="field-hint" aria-live="polite"></p>
             </div>
-            <button id="invite-submit" type="submit" class="btn btn-primary">Create invitation</button>
+            <button id="invite-submit" type="submit" class="btn btn-primary ph ph-invite">Create invitation</button>
           </form>
           <details id="unused">
             <summary>Replace an unused invitation</summary>
@@ -82,25 +82,25 @@
           <div id="issued-card" class="issued-card" hidden>
             <div class="issued-card-header">
               <h3 id="issued-card-title"></h3>
-              <button id="issued-dismiss" type="button" class="btn btn-ghost">Clear invitation</button>
+              <button id="issued-dismiss" type="button" class="btn btn-ghost ph ph-close">Clear invitation</button>
             </div>
             <p class="issued-warning">Keep this code private. Once you clear it or leave this page, you can't see it again.</p>
             <div class="secret-block">
               <div class="secret-block-header">
                 <span>1. Open Terminal on the new computer. Paste this command and press Enter.</span>
-                <button id="copy-command-btn" type="button" class="btn btn-primary">Copy command</button>
+                <button id="copy-command-btn" type="button" class="btn btn-primary ph ph-copy">Copy command</button>
               </div>
               <details><summary>Review command</summary><pre id="issued-command" class="code-box"></pre></details>
             </div>
             <div class="secret-block">
               <div class="secret-block-header">
                 <span>2. When asked for the invitation, paste this code and press Enter. It won't appear as you type.</span>
-                <button id="copy-invitation-btn" type="button" class="btn btn-primary">Copy code</button>
+                <button id="copy-invitation-btn" type="button" class="btn btn-primary ph ph-copy">Copy code</button>
               </div>
               <details><summary>Show code</summary><pre id="issued-invitation" class="code-box code-box-secret"></pre></details>
             </div>
             <p>3. Keep Terminal open to check the public key. Refresh this page's device list to approve the new device.</p>
-            <button id="check-device" type="button" class="btn btn-outline">Refresh devices</button>
+            <button id="check-device" type="button" class="btn btn-outline ph ph-refresh">Refresh devices</button>
           </div>
         </div>
 
@@ -133,14 +133,14 @@
             <dt>Server address</dt>
             <dd class="copyable-row">
               <code id="hub-endpoint" class="mono-value">—</code>
-              <button id="copy-hub-btn" type="button" class="btn btn-ghost" hidden>Copy</button>
+              <button id="copy-hub-btn" type="button" class="btn btn-ghost ph ph-copy" hidden>Copy</button>
             </dd>
           </div>
           <div class="stat-card stat-card-full">
             <dt>Server public key</dt>
             <dd class="copyable-row">
               <code id="hub-key" class="mono-value key-value">—</code>
-              <button id="copy-hub-key-btn" type="button" class="btn btn-ghost" hidden>Copy</button>
+              <button id="copy-hub-key-btn" type="button" class="btn btn-ghost ph ph-copy" hidden>Copy</button>
             </dd>
           </div>
         </dl>
@@ -148,9 +148,9 @@
           <summary class="matrix-summary">
             <span>Individual permissions</span>
             <span id="matrix-legend" class="matrix-legend">
-              <span class="legend-chip legend-mutual">↔ Mutual</span>
-              <span class="legend-chip legend-oneway">→ Directed</span>
-              <span class="legend-chip legend-none">· None</span>
+              <span class="legend-chip legend-mutual ph ph-mutual">Mutual</span>
+              <span class="legend-chip legend-oneway ph ph-directed">Directed</span>
+              <span class="legend-chip legend-none ph ph-none">None</span>
             </span>
           </summary>
           <p class="field-hint matrix-hint">

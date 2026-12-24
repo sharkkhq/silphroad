@@ -118,8 +118,10 @@
     if (button._flashTimer) {
       window.clearTimeout(button._flashTimer);
     }
+    button.classList.add("ph-copied");
     button.textContent = tempLabel;
     button._flashTimer = window.setTimeout(() => {
+      button.classList.remove("ph-copied");
       button.textContent = button.dataset.origLabel;
       button._flashTimer = null;
     }, 1800);
@@ -394,7 +396,7 @@
     for (const slot of road.invited) {
       const chip = el("span", "slot-chip");
       chip.appendChild(el("span", "mono", device(slot) + " · " + tunnelIp(slot)));
-      const reissueBtn = el("button", "slot-chip-btn", "Select");
+      const reissueBtn = el("button", "slot-chip-btn ph ph-select", "Select");
       reissueBtn.type = "button";
       reissueBtn.addEventListener("click", () => {
         state.slotEditedByUser = true;
@@ -429,7 +431,7 @@
       const keyBox = el("div", "key-box");
       const keyLabelRow = el("div", "key-box-label");
       keyLabelRow.appendChild(el("span", null, "Public key"));
-      const copyBtn = el("button", "btn btn-ghost", "Copy key");
+      const copyBtn = el("button", "btn btn-ghost ph ph-copy", "Copy key");
       copyBtn.type = "button";
       copyBtn.addEventListener("click", () => copyText(member.public_key, copyBtn));
       keyLabelRow.appendChild(copyBtn);
@@ -446,7 +448,7 @@
       const approveKey = "approve:" + member.slot;
       const isBusy = state.busyKeys.has(approveKey);
 
-      const approveBtn = el("button", "btn btn-primary", isBusy ? "Approving…" : "Approve device");
+      const approveBtn = el("button", "btn btn-primary ph ph-approve", isBusy ? "Approving…" : "Approve device");
       approveBtn.type = "button";
       approveBtn.disabled = isBusy || !checkbox.checked || !member.public_key;
 
@@ -516,18 +518,16 @@
           btn.type = "button";
           btn.disabled = isBusy;
           if (forward && reverse) {
-            btn.className = "matrix-cell-btn is-mutual";
-            btn.textContent = isBusy ? "…" : "↔";
+            btn.className = "matrix-cell-btn is-mutual ph ph-mutual";
             btn.title = "Mutual grant between Slot " + viewer.slot + " and Slot " + peer.slot + ". Click to revoke " + viewer.slot + " → " + peer.slot + ".";
           } else if (forward) {
-            btn.className = "matrix-cell-btn is-oneway";
-            btn.textContent = isBusy ? "…" : "→";
+            btn.className = "matrix-cell-btn is-oneway ph ph-directed";
             btn.title = "One-way grant: Slot " + viewer.slot + " → Slot " + peer.slot + " only. Click to revoke.";
           } else {
-            btn.className = "matrix-cell-btn is-none";
-            btn.textContent = isBusy ? "…" : "·";
+            btn.className = "matrix-cell-btn is-none ph ph-none";
             btn.title = "No grant from Slot " + viewer.slot + " to Slot " + peer.slot + ". Click to grant.";
           }
+          btn.setAttribute("aria-label", btn.title);
           btn.addEventListener("click", () => changeAccess([[viewer, peer]], !forward));
           td.appendChild(btn);
         }
@@ -595,7 +595,7 @@
       }).length;
       ident.appendChild(el("span", "badge badge-neutral", count + (count === 1 ? " allowed connection" : " allowed connections")));
       const expanded = state.expanded.has(member.slot);
-      const toggle = el("button", "btn btn-outline", expanded ? "Close" : "Manage");
+      const toggle = el("button", "btn btn-outline ph ph-manage", expanded ? "Close" : "Manage");
       toggle.setAttribute("aria-expanded", String(expanded));
       toggle.setAttribute("aria-label", toggle.textContent + " " + device(member.slot));
       toggle.addEventListener("click", () => {
@@ -624,7 +624,7 @@
         const actions = el("div", "peer-actions");
         if (forward !== reverse) actions.appendChild(el("span", "badge badge-pending", "Incomplete permission"));
         const action = enable => {
-          const button = el("button", enable ? "btn btn-outline" : "btn btn-danger-outline",
+          const button = el("button", enable ? "btn btn-outline ph ph-link" : "btn btn-danger-outline ph ph-unlink",
             enable ? "Allow connection" : "Remove access");
           button.disabled = state.savingAccess;
           button.addEventListener("click", () => changeAccess([[member, peer], [peer, member]], enable));
@@ -651,7 +651,7 @@
       const keyLabel = el("div", "meta-box-label");
       keyLabel.appendChild(el("span", null, "Public Key"));
       if (member.public_key) {
-        const copyKeyBtn = el("button", "btn btn-ghost", "Copy");
+        const copyKeyBtn = el("button", "btn btn-ghost ph ph-copy", "Copy");
         copyKeyBtn.type = "button";
         copyKeyBtn.addEventListener("click", () => copyText(member.public_key, copyKeyBtn));
         keyLabel.appendChild(copyKeyBtn);

@@ -33,7 +33,7 @@ try {
   }
   const css = await (await fetch(base + '/style.css', { headers: auth })).text();
   const fonts = [...css.matchAll(/url\("([^"]+\.woff2)"\)/g)];
-  assert.equal(fonts.length, 3);
+  assert.equal(fonts.length, 4);
   for (const [, path] of fonts) {
     assert.equal((await fetch(base + path)).status, 401);
     const res = await fetch(base + path, { headers: { ...auth, Origin: origin } });
