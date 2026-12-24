@@ -71,6 +71,7 @@ cli('road', 'init', id);
 expectStartupFailure([], password);
 expectStartupFailure([origin, hub, hubKey, '0'], 'short');
 expectStartupFailure([origin, hub, hubKey, '0'], 'x'.repeat(31));
+expectStartupFailure([origin, hub, hubKey, '0'], 'x'.repeat(1025));
 expectStartupFailure([origin, hub, hubKey, '0'], 'x'.repeat(16) + ' ' + 'x'.repeat(16));
 expectStartupFailure(['http://road.example.com', hub, hubKey, '0'], password);
 expectStartupFailure(['https://road.example.com/', hub, hubKey, '0'], password);
@@ -373,8 +374,9 @@ try {
     members: [], invited: [0, 1]
   });
 
-  // Strong and weak ETag both yield 304 Not Modified with empty body.
-  for (const inm of [initialEtag, 'W/' + initialEtag]) {
+  // Strong, weak and wildcard If-None-Match all yield 304 Not Modified even across second boundaries.
+  await new Promise(r => setTimeout(r, 1100));
+  for (const inm of [initialEtag, 'W/' + initialEtag, '*']) {
     const notMod = await raw('/api/road', { headers: { 'If-None-Match': inm } });
     assert.equal(notMod.status, 304, inm);
     assert.equal(notMod.headers.get('etag'), initialEtag);

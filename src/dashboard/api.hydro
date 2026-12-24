@@ -4,6 +4,7 @@ import "std/mem.asm" as mem
 import "std/str.asm" as strings
 import "std/fmt.asm" as fmt
 import "std/enc/codec.asm" as codec
+import "std/crypto/sha256.asm" as sha
 import "std/json.asm" as json
 import "std/net/udp.asm" as udp
 import "std/os/fs.asm" as osfs
@@ -94,13 +95,51 @@ function _write_empty(dst: *u8, cap: usize): isize
 	return w.len as isize
 end
 
-function _write_snapshot(cfg: *const Config, s: *const state.State, dst: *u8, cap: usize): isize
+function _compute_etag(cfg: *const Config, s: *const state.State, hub_online: bool, presence_fresh: bool, p: *const cli.Presence, out_hex16: *u8)
+	local ctx: sha.Sha256Ctx
+	sha.init(&ctx)
+	sha.update(&ctx, &s.road_id as *const u8, 8)
+	sha.update(&ctx, &s.version as *const u8, 8)
+	local flags: [3]u8
+	flags[0] = 0
+	if s.connect_all then flags[0] = 1 end
+	flags[1] = 0
+	if hub_online then flags[1] = 1 end
+	flags[2] = 0
+	if presence_fresh then flags[2] = 1 end
+	sha.update(&ctx, &flags[0], 3)
+	sha.update(&ctx, cfg.hub, strings.len(cfg.hub))
+	sha.update(&ctx, cfg.hub_key, strings.len(cfg.hub_key))
+	local slot_bits: [state.SLOTS]u8
+	local i: usize = 0
+	while i < state.SLOTS do
+		local b: u8 = 0
+		if s.slots[i].enrolled then b |= 1 end
+		if s.slots[i].approved then b |= 2 end
+		if presence_fresh and s.slots[i].approved and p.peers[i] ~= 0 then b |= 4 end
+		if s.slots[i].invite_valid then b |= 8 end
+		slot_bits[i] = b
+		i += 1
+	end
+	sha.update(&ctx, &slot_bits[0], state.SLOTS)
+	local hash: [32]u8
+	sha.finish(&ctx, &hash[0])
+	local en, eok = codec.hex_encode(&hash[0], 8, out_hex16, 16)
+	if not eok or en ~= 16 then
+		mem.zero(out_hex16, 16)
+	end
+end
+
+function _write_snapshot(cfg: *const Config, s: *const state.State, dst: *u8, cap: usize, etag_out: *u8): isize
 	local now = clock.clock_realtime_ns() / 1000000000
 	local p: cli.Presence
 	mem.zero(&p as *u8, sizeof(cli.Presence))
 	local presence_ok = osfs.read_file_buf(".presence", &p as *u8, sizeof(cli.Presence)) == (sizeof(cli.Presence) as isize) and now < p.until_sec and p.until_sec <= now + 12
 	local hub_online = presence_ok
 	local presence_fresh = presence_ok and p.version == s.version
+	if etag_out ~= nil then
+		_compute_etag(cfg, s, hub_online, presence_fresh, &p, etag_out)
+	end
 
 	local w: json.JsonWriter
 	json.writer_init(&w, dst, cap)
@@ -225,7 +264,7 @@ function _write_map(m: *const maps.Map, dst: *u8, cap: usize): isize
 	return w.len as isize
 end
 
-export function run(cfg: *Config, op: *const u8, fields: *request.Fields, dst: *u8, cap: usize): isize
+export function run(cfg: *Config, op: *const u8, fields: *request.Fields, dst: *u8, cap: usize, etag_out: *u8): isize
 	if cfg == nil or op == nil or dst == nil or cap == 0 then return -500 end
 	if cfg.origin == nil or cfg.hub == nil or cfg.hub_key == nil or cfg.script_hash == nil or cfg.client_hash == nil then
 		return -500
@@ -247,7 +286,7 @@ export function run(cfg: *Config, op: *const u8, fields: *request.Fields, dst: *
 	if not store.load(&s, false) then return -500 end
 
 	if kind == Op.ROAD then
-		return _write_snapshot(cfg, &s, dst, cap)
+		return _write_snapshot(cfg, &s, dst, cap, etag_out)
 	end
 
 	if kind == Op.MAP then

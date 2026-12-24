@@ -26,6 +26,7 @@
     // Session
     authenticated: false,
     csrf: "",
+    sessionGen: 0,
     // Road snapshot
     road: null,
     etag: "",
@@ -441,7 +442,10 @@
     if (!res.ok) {
       throw new ApiError(errorMessage(res), res.status);
     }
-    return res.data && typeof res.data === "object" ? res.data : {};
+    if (!res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
+      throw new ApiError("Unexpected response from server.", res.status);
+    }
+    return res.data;
   }
 
   /* ------------------------------------------------------------------ */
@@ -876,8 +880,8 @@
       road ? road.hub_key : "",
       next,
       road ? road.invited : [],
-      road ? road.members.length : 0,
-      issued ? [issued.slot, issued.command.length, issued.invitation.length] : null
+      road ? road.members.map((m) => m.slot) : [],
+      issued ? [issued.slot, issued.command, issued.invitation] : null
     ]);
     if (!changed("add", signature)) {
       return;
@@ -1007,6 +1011,8 @@
     els.devicesToolbar.hidden = approved.length === 0;
 
     const signature = JSON.stringify([
+      Boolean(road),
+      road ? road.members.length : -1,
       state.filterText,
       state.statusFilter,
       state.savingAccess,
@@ -1522,6 +1528,7 @@
     if (!state.authenticated) {
       return false;
     }
+    const gen = state.sessionGen;
     const request = ++state.request;
     state.inFlight = true;
 
@@ -1532,7 +1539,7 @@
 
     try {
       const res = await apiFetch("/api/road", { headers });
-      if (request !== state.request) {
+      if (gen !== state.sessionGen || request !== state.request) {
         return false;
       }
       if (res.status === 401) {
@@ -1548,13 +1555,16 @@
       if (!res.ok) {
         throw new ApiError(errorMessage(res), res.status);
       }
+      if (!res.data || typeof res.data !== "object" || Array.isArray(res.data)) {
+        throw new ApiError("Unexpected response from server.", res.status);
+      }
       if (res.etag) {
         state.etag = res.etag;
       }
       applyRoad(res.data, opts);
       return true;
     } catch (err) {
-      if (request !== state.request) {
+      if (gen !== state.sessionGen || request !== state.request) {
         return false;
       }
       if (err && err.status === 401) {
@@ -1568,7 +1578,7 @@
       }
       return false;
     } finally {
-      if (request === state.request) {
+      if (gen === state.sessionGen && request === state.request) {
         state.inFlight = false;
         state.lastPollAt = Date.now();
       }
@@ -1627,6 +1637,7 @@
 
   function enterApp(csrf) {
     state.csrf = csrf;
+    state.sessionGen += 1;
     state.authenticated = true;
     state.paused = false;
     state.inFlight = false;
@@ -1672,6 +1683,7 @@
 
   function resetToSignIn(message) {
     stopTimers();
+    state.sessionGen += 1;
     state.authenticated = false;
     state.csrf = "";
     state.road = null;
@@ -1729,8 +1741,8 @@
   /* Actions                                                             */
   /* ------------------------------------------------------------------ */
 
-  function failAction(err) {
-    if (!state.authenticated) {
+  function failAction(err, gen) {
+    if (!state.authenticated || (gen !== undefined && gen !== state.sessionGen)) {
       return;
     }
     if (err && err.status === 401) {
@@ -1745,15 +1757,19 @@
     if (state.busyKeys.has(busyKey)) {
       return;
     }
+    const gen = state.sessionGen;
     state.busyKeys.add(busyKey);
     state.confirmRemove.delete(confirmKey("reject", member));
     renderPending();
 
     try {
       await postJson("/api/approve", { slot: member.slot, public_key: member.public_key });
+      if (gen !== state.sessionGen) {
+        return;
+      }
       state.verifiedKeys.delete(member.slot);
-      await refreshRoad({ silent: true });
-      if (!state.authenticated) {
+      const refreshed = await refreshRoad({ silent: true });
+      if (gen !== state.sessionGen) {
         return;
       }
       const road = state.road;
@@ -1761,15 +1777,17 @@
         "success",
         displayName(member) +
           " approved." +
-          (road && road.policy === "all"
-            ? " It can now reach every approved device."
-            : " Open Manage to allow connections.")
+          (!refreshed
+            ? " Refresh to view updated status."
+            : road && road.policy === "all"
+              ? " It can now reach every approved device."
+              : " Open Manage to allow connections.")
       );
     } catch (err) {
-      failAction(err);
+      failAction(err, gen);
     } finally {
-      state.busyKeys.delete(busyKey);
-      if (state.authenticated) {
+      if (gen === state.sessionGen) {
+        state.busyKeys.delete(busyKey);
         renderAll();
       }
     }
@@ -1780,23 +1798,30 @@
     if (state.busyKeys.has(busyKey)) {
       return;
     }
+    const gen = state.sessionGen;
     state.busyKeys.add(busyKey);
     renderPending();
 
     try {
       await postJson("/api/remove", { slot: member.slot, public_key: member.public_key });
-      state.verifiedKeys.delete(member.slot);
-      state.confirmRemove.delete(confirmKey("reject", member));
-      await refreshRoad({ silent: true });
-      if (!state.authenticated) {
+      if (gen !== state.sessionGen) {
         return;
       }
-      showNotice("success", displayName(member) + " was rejected and removed.");
+      state.verifiedKeys.delete(member.slot);
+      state.confirmRemove.delete(confirmKey("reject", member));
+      const refreshed = await refreshRoad({ silent: true });
+      if (gen !== state.sessionGen) {
+        return;
+      }
+      showNotice(
+        "success",
+        displayName(member) + " was rejected and removed." + (refreshed ? "" : " Refresh to update the list.")
+      );
     } catch (err) {
-      failAction(err);
+      failAction(err, gen);
     } finally {
-      state.busyKeys.delete(busyKey);
-      if (state.authenticated) {
+      if (gen === state.sessionGen) {
+        state.busyKeys.delete(busyKey);
         renderAll();
       }
     }
@@ -1807,23 +1832,30 @@
     if (state.busyKeys.has(busyKey)) {
       return;
     }
+    const gen = state.sessionGen;
     state.busyKeys.add(busyKey);
     renderRoster();
 
     try {
       await postJson("/api/remove", { slot: member.slot, public_key: member.public_key });
-      state.confirmRemove.delete(confirmKey("remove", member));
-      state.expanded.delete(member.slot);
-      await refreshRoad({ silent: true });
-      if (!state.authenticated) {
+      if (gen !== state.sessionGen) {
         return;
       }
-      showNotice("success", displayName(member) + " was removed from the network.");
+      state.confirmRemove.delete(confirmKey("remove", member));
+      state.expanded.delete(member.slot);
+      const refreshed = await refreshRoad({ silent: true });
+      if (gen !== state.sessionGen) {
+        return;
+      }
+      showNotice(
+        "success",
+        displayName(member) + " was removed from the network." + (refreshed ? "" : " Refresh to update the list.")
+      );
     } catch (err) {
-      failAction(err);
+      failAction(err, gen);
     } finally {
-      state.busyKeys.delete(busyKey);
-      if (state.authenticated) {
+      if (gen === state.sessionGen) {
+        state.busyKeys.delete(busyKey);
         renderAll();
       }
     }
@@ -1833,6 +1865,7 @@
     if (state.savingAccess) {
       return;
     }
+    const gen = state.sessionGen;
     const from = directions[0][0];
     const to = directions[0][1];
     const mutual = directions.length > 1;
@@ -1859,8 +1892,14 @@
     let completed = 0;
     let failure = null;
     for (const [slot, peer] of targets) {
+      if (gen !== state.sessionGen) {
+        return;
+      }
       try {
         await postJson(enable ? "/api/grant" : "/api/revoke", { slot, peer });
+        if (gen !== state.sessionGen) {
+          return;
+        }
         completed += 1;
       } catch (err) {
         failure = err;
@@ -1868,16 +1907,20 @@
       }
     }
 
+    if (gen !== state.sessionGen) {
+      return;
+    }
+
     if (failure && failure.status === 401) {
       expireSession();
       return;
     }
 
-    await refreshRoad({ silent: true });
-    state.savingAccess = false;
-    if (!state.authenticated) {
+    const refreshed = await refreshRoad({ silent: true });
+    if (gen !== state.sessionGen) {
       return;
     }
+    state.savingAccess = false;
     renderAll();
     if (focusKey) {
       restoreFocus(focusKey.startsWith("m:") ? els.matrixContainer : els.rosterList, focusKey);
@@ -1895,19 +1938,20 @@
     if (!targets.length) {
       return;
     }
+    const suffix = refreshed ? "" : " Refresh to confirm the updated view.";
     if (enable) {
       showNotice(
         "success",
-        mutual
+        (mutual
           ? displayName(from) + " and " + displayName(to) + " can now reach each other."
-          : displayName(from) + " can now reach " + displayName(to) + "."
+          : displayName(from) + " can now reach " + displayName(to) + ".") + suffix
       );
     } else {
       showNotice(
         "success",
-        mutual
+        (mutual
           ? "Connection removed between " + displayName(from) + " and " + displayName(to) + "."
-          : "Removed " + displayName(from) + " → " + displayName(to) + "."
+          : "Removed " + displayName(from) + " → " + displayName(to) + ".") + suffix
       );
     }
   }
@@ -1916,27 +1960,32 @@
     if (state.savingPolicy || !state.road) {
       return;
     }
+    const gen = state.sessionGen;
     const next = state.road.policy === "all" ? "manual" : "all";
     state.savingPolicy = true;
     renderPermissions();
 
     try {
       await postJson("/api/policy", { policy: next });
-      await refreshRoad({ silent: true });
-      if (!state.authenticated) {
+      if (gen !== state.sessionGen) {
+        return;
+      }
+      const refreshed = await refreshRoad({ silent: true });
+      if (gen !== state.sessionGen) {
         return;
       }
       showNotice(
         "success",
-        next === "all"
+        (next === "all"
           ? "Newly approved devices now reach every approved device."
-          : "New devices now wait for you to allow each connection."
+          : "New devices now wait for you to allow each connection.") +
+          (refreshed ? "" : " Refresh to confirm the updated view.")
       );
     } catch (err) {
-      failAction(err);
+      failAction(err, gen);
     } finally {
-      state.savingPolicy = false;
-      if (state.authenticated) {
+      if (gen === state.sessionGen) {
+        state.savingPolicy = false;
         renderAll();
       }
     }
@@ -1960,30 +2009,34 @@
       return;
     }
 
+    const gen = state.sessionGen;
     state.busyKeys.add(busyKey);
     updateInviteHint();
 
     try {
       const data = await postJson("/api/invite", { slot });
-      if (!state.authenticated) {
+      if (gen !== state.sessionGen) {
         return;
+      }
+      if (typeof data.command !== "string" || !data.command || typeof data.invitation !== "string" || !data.invitation) {
+        throw new ApiError("Server returned an incomplete invitation.", 500);
       }
       state.issuedInvite = {
         slot,
-        command: typeof data.command === "string" ? data.command : "",
-        invitation: typeof data.invitation === "string" ? data.invitation : ""
+        command: data.command,
+        invitation: data.invitation
       };
       resetAddressState();
       await refreshRoad({ silent: true });
-      if (!state.authenticated) {
+      if (gen !== state.sessionGen) {
         return;
       }
       showNotice("success", "Invitation ready for " + nameForSlot(slot) + ". It works once.");
     } catch (err) {
-      failAction(err);
+      failAction(err, gen);
     } finally {
-      state.busyKeys.delete(busyKey);
-      if (state.authenticated) {
+      if (gen === state.sessionGen) {
+        state.busyKeys.delete(busyKey);
         renderAll();
       }
     }
@@ -2071,6 +2124,9 @@
     // Sign in
     els.signinForm.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (els.signinSubmit.disabled) {
+        return;
+      }
       const username = els.signinUsername.value.trim();
       const password = els.signinPassword.value;
       if (!username || !password) {
@@ -2132,15 +2188,28 @@
 
     // Sign out
     els.signoutBtn.addEventListener("click", async () => {
+      if (els.signoutBtn.disabled) {
+        return;
+      }
+      const gen = state.sessionGen;
       els.signoutBtn.disabled = true;
       try {
-        await apiFetch("/api/logout", { method: "POST", body: {} });
-      } catch (_err) {
-        // The local session is cleared regardless of the server response.
+        const res = await apiFetch("/api/logout", { method: "POST", body: {} });
+        if (gen !== state.sessionGen) {
+          return;
+        }
+        if (res.status === 200 || res.status === 401) {
+          resetToSignIn("");
+          return;
+        }
+        showNotice("error", "Could not sign out: " + errorMessage(res));
+      } catch (err) {
+        if (gen === state.sessionGen) {
+          showNotice("error", err && err.message ? "Could not sign out. " + err.message : "Could not sign out. Try again.");
+        }
       } finally {
         els.signoutBtn.disabled = false;
       }
-      resetToSignIn("");
     });
 
     // Live pill + refresh

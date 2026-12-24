@@ -75,7 +75,7 @@ Interactive setup uses Linux x86-64, root for installation, TUN, systemd, `/bin/
 
 ## Dashboard and one-command installation
 
-For design work, run `make preview` and open the printed `127.0.0.1` URL with the temporary admin login. Preview starts an isolated local loopback hub with sample devices (`jumpgate`, `workstation`, `macbook-pro`, and pending `field-laptop`) so live presence, approvals, permissions, policy toggling and invitations can be exercised end-to-end. Ctrl-C stops both processes and removes the temporary Road. Restart `make preview` after editing `dashboard/` to rebuild the embedded assets.
+For design work, run `make preview` and open the printed `127.0.0.1` URL with the temporary admin login. Preview starts an isolated local loopback hub with sample devices (`jumpgate`, `workstation`, `macbook-pro`, and pending `field-laptop`) so live presence, approvals, permissions, policy toggling and invitations can be exercised (the preview invitation command is illustrative since preview serves loopback HTTP rather than HTTPS). Ctrl-C stops both processes and removes the temporary Road. Restart `make preview` after editing `dashboard/` to rebuild the embedded assets.
 
 The dashboard manages **one existing Road**. Initialize it and start the UDP hub as below; skip manually creating invitations if using the dashboard. Run the dashboard as the Road owner (not root) in that same private directory. Run `make dashboard` in the source checkout. The static Linux x86-64 executable uses the same Road storage, lock and policy as the CLI and needs only the hub **public** key. It runs without Node.js, a separate client binary or a web asset directory. The UDP hub remains a separate process. Use a dedicated HTTPS hostname, not a URL subdirectory.
 
@@ -124,7 +124,7 @@ Sign in via `POST /api/login` (`{"username":"admin","password":"..."}`) over HTT
 | `POST /api/grant`, `POST /api/revoke` | `slot`, `peer` (directed) |
 | `POST /api/map` | `slot`, `peer`, `ttl` (positive integer seconds) → `map` (base64 binary map for `managed`) |
 
-`curl -u admin https://road.example.com/api/road` prompts for the password. Road creation and key management remain local CLI operations.
+Road creation and key management remain local CLI operations.
 
 ## Run a managed mesh with manual invitations
 

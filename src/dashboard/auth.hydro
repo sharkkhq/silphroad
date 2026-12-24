@@ -12,6 +12,7 @@ import "std/crypto/sha256.asm" as sha
 import "std/os/fs.asm" as osfs
 
 export const MAX_SESSIONS: usize = 16
+export const MAX_PASSWORD_LEN: usize = 1024
 export const SESSION_ABS_TTL_MS: u64 = 43200000
 export const SESSION_IDLE_TTL_MS: u64 = 7200000
 export const LOCKOUT_THRESHOLD: u32 = 8
@@ -73,7 +74,7 @@ export function init_credentials(store: *AuthStore): bool
 	end
 	if n == 8192 then return false end
 	while n > 0 and (plain[n - 1] == 10 or plain[n - 1] == 13) do n -= 1 end
-	if n < 32 then return false end
+	if n < 32 or n > MAX_PASSWORD_LEN then return false end
 	local i: usize = 0
 	while i < n do
 		if plain[i] < 33 or plain[i] > 126 then return false end
@@ -95,8 +96,8 @@ export function verify_credentials(store: *const AuthStore, user: *const u8, use
 	return mem.ct_eq(&store.verifier[0], &digest[0], 32)
 end
 
-export function create(store: *AuthStore, now_ms: u64, out_token_hex64: *u8, out_csrf_hex64: *u8): bool
-	if store == nil or out_token_hex64 == nil or out_csrf_hex64 == nil then return false end
+export function create(store: *AuthStore, now_ms: u64, out_token_hex64: *u8, out_csrf_hex64: *u8): isize
+	if store == nil or out_token_hex64 == nil or out_csrf_hex64 == nil then return -1 end
 	local raw_tok: [32]u8
 	local raw_csrf: [32]u8
 	local tok_hex: [64]u8
@@ -106,12 +107,12 @@ export function create(store: *AuthStore, now_ms: u64, out_token_hex64: *u8, out
 	defer mem.secure_zero(&tok_hex[0], 64)
 	defer mem.secure_zero(&csrf_hex[0], 64)
 	if random.fill_bytes(&raw_tok[0], 32) ~= 0 or random.fill_bytes(&raw_csrf[0], 32) ~= 0 then
-		return false
+		return -1
 	end
 	local tn, tok_ok = codec.hex_encode(&raw_tok[0], 32, &tok_hex[0], 64)
 	local cn, csrf_ok = codec.hex_encode(&raw_csrf[0], 32, &csrf_hex[0], 64)
 	if not tok_ok or tn ~= 64 or not csrf_ok or cn ~= 64 then
-		return false
+		return -1
 	end
 
 	local chosen: usize = MAX_SESSIONS
@@ -143,7 +144,7 @@ export function create(store: *AuthStore, now_ms: u64, out_token_hex64: *u8, out
 	dst.active = true
 	mem.copy(out_token_hex64, &tok_hex[0], 64)
 	mem.copy(out_csrf_hex64, &csrf_hex[0], 64)
-	return true
+	return chosen as isize
 end
 
 function _match_token(store: *AuthStore, val: *const u8, now_ms: u64, out_index: *usize): bool
@@ -258,9 +259,9 @@ export function parse_login(data: *const u8, n: usize, user_out: *u8, user_cap: 
 	end
 
 	local tmp_user: [64]u8
-	local tmp_pass: [4096]u8
+	local tmp_pass: [MAX_PASSWORD_LEN]u8
 	defer mem.secure_zero(&tmp_user[0], 64)
-	defer mem.secure_zero(&tmp_pass[0], 4096)
+	defer mem.secure_zero(&tmp_pass[0], MAX_PASSWORD_LEN)
 
 	local ulen: usize = 0
 	local plen: usize = 0
@@ -280,8 +281,8 @@ export function parse_login(data: *const u8, n: usize, user_out: *u8, user_cap: 
 			seen |= 1
 		elseif json.token_equals(&doc, ku, "password") then
 			if (seen & 2) ~= 0 then return false end
-			local slen = json.unescape(&doc, vidx, &tmp_pass[0], 4096)
-			if slen < 1 or slen > 4096 or (slen as usize) > pass_cap then return false end
+			local slen = json.unescape(&doc, vidx, &tmp_pass[0], MAX_PASSWORD_LEN)
+			if slen < 1 or (slen as usize) > MAX_PASSWORD_LEN or (slen as usize) > pass_cap then return false end
 			plen = slen as usize
 			seen |= 2
 		else
