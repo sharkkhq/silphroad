@@ -3,9 +3,11 @@ HYDRO := $(SAPPHIRE_ROOT)/hydro
 SAPPHIRE := $(SAPPHIRE_ROOT)/sapphire
 
 .PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration
-.PHONY: dashboard
+.PHONY: dashboard preview
 all: road link node dashboard
 dashboard: build/dashboard
+preview: dashboard
+	sh preview.sh
 node: build/silphroad
 road: build/store.asm
 link: build/link.asm build/peer.asm build/discover.asm

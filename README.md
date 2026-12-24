@@ -13,6 +13,7 @@ make road    # Road policy, maps and local storage
 make link    # DERP, transport and peer modules
 make node    # build/silphroad
 make dashboard # build/dashboard, including the client and web assets
+make preview # local dashboard with disposable sample devices
 make test    # offline suite, no privileges needed
 make dashboard-test       # HTTP API with real Road state (test tools: Node.js 22+, flock)
 make install-integration  # isolated installer, hub and TUN; requires Node.js, systemd-analyze, systemd-ask-password, curl, script
@@ -27,6 +28,8 @@ KERNEL_PEER=1 KERNEL_DIAL=1 make integration # Linux WireGuard initiator
 Integration uses isolated user, mount and network namespaces, `/dev/net/tun`, `ip` and `ping`. Mesh tests also need `nft`, `ss`, bridge and NAT support. Kernel peer runs need `wg` and kernel WireGuard support. The executable needs no Go or C runtime.
 
 ## Dashboard and one-command installation
+
+For design work, run `make preview` and open the printed loopback URL with the temporary admin login. Try changing permissions, approving Device 3 or creating invitations. No hub runs, so don't run the sample install command. Ctrl-C removes the temporary Road. Restart `make preview` after editing `dashboard/` to rebuild the embedded assets.
 
 The dashboard manages **one existing Road**. Initialize it and start the UDP hub as below; skip manually creating invitations if using the dashboard. Run the dashboard as the Road owner (not root) in that same private directory. Run `make dashboard` in the source checkout. The static Linux x86-64 executable uses the same Road storage, lock and policy as the CLI and needs only the hub **public** key. It runs without Node.js, a separate client binary or a web asset directory. The UDP hub remains a separate process. Use a dedicated HTTPS hostname, not a URL subdirectory.
 

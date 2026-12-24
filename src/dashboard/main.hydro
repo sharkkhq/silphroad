@@ -259,14 +259,18 @@ function serve(listener: i64, cfg: *api.Config, auth: *const u8): i64
 	local pool = vm.alloc_rw(CLIENTS * sizeof(Client)) as *Client
 	if pool == nil then return cli.fail("cannot allocate connections\n") end
 	defer vm.free(pool as *u8, CLIENTS * sizeof(Client))
-	if api.run(cfg, "road", nil, &pool[0].output[0], OUTPUT) < 0 then return cli.fail("cannot read Road state\n") end
 	local port = net.local_port(listener)
 	local line: [32]u8
 	local prefix = strings.copy_z(&line[0], "Listening on 127.0.0.1:", 32)
+	if strings.eq(cfg.origin, "--preview") then
+		prefix = strings.copy_z(&line[0], "http://127.0.0.1:", 32)
+		cfg.origin = &line[0]
+	end
 	local digits, ok = fmt.u64_dec(&line[prefix], 5, port as u64)
 	if port <= 0 or not ok then return cli.fail("cannot determine listening port\n") end
-	line[prefix + digits] = 10
-	if osfs.write(1, &line[0], prefix + digits + 1) < 0 then return 1 end
+	line[prefix + digits] = 0
+	if api.run(cfg, "road", nil, &pool[0].output[0], OUTPUT) < 0 then return cli.fail("cannot read Road state\n") end
+	if osfs.write(1, &line[0], prefix + digits) < 0 or osfs.write(1, "\n", 1) < 0 then return 1 end
 	while true do
 		local ev: poll.PollEvent
 		local ready = poll.wait(&p, &ev, 1, 1000)
@@ -316,7 +320,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	cfg.hub_key = argv[3]
 	local addr: udp.UdpAddr
 	local key: [32]u8
-	if not origin_ok(cfg.origin) or not request.endpoint(cfg.hub, strings.len(cfg.hub), &addr) or not request.key(cfg.hub_key, strings.len(cfg.hub_key), &key[0]) then return cli.fail("invalid HTTPS origin, hub or public key\n") end
+	if (not strings.eq(cfg.origin, "--preview") and not origin_ok(cfg.origin)) or not request.endpoint(cfg.hub, strings.len(cfg.hub), &addr) or not request.key(cfg.hub_key, strings.len(cfg.hub_key), &key[0]) then return cli.fail("invalid HTTPS origin, hub or public key\n") end
 	local port: u16 = 8080
 	if argc == 5 then
 		local value, ok = fmt.parse_u64(argv[4], strings.len(argv[4]))
