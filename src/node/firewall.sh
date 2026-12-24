@@ -168,7 +168,9 @@ references=$(printf '%s\n' "$rules" | grep -E -- ' -(j|g) SILPHROAD$' || :)
 if [ "$action" = status ]; then
     if [ -n "$jumps" ]; then
         ports=$(printf '%s\n' "$rules" | sed -n 's/^-A SILPHROAD -p \([a-z]*\) .* --dport \([0-9]*\) -m comment --comment silphroad-managed -j ACCEPT$/\1:\2/p' | tr '\n' ' ')
-        printf 'Firewall: active (ping, replies)%s\n' "${ports:+ ${ports% }}"
+        replies='replies follow host policy'
+        if printf '%s\n' "$rules" | grep -q '^-A SILPHROAD -m conntrack '; then replies=replies; fi
+        printf 'Firewall: active (ping, %s)%s\n' "$replies" "${ports:+ ${ports% }}"
         if [ -s "$run/offers" ]; then
             awk '{print "Serving:", $1, $2 ":" $3, ($4 == 0 ? "all Road peers" : "10.10.0." $4)}' "$run/offers"
         fi
@@ -187,7 +189,7 @@ if [ "$action" = cleanup ] || [ "$cfg_mode" = off ]; then
     [ "$owned" = yes ] || exit 0
     action=cleanup
 fi
-{
+transaction=$({
     echo '*filter'
     if [ "$owned" = yes ]; then
         printf '%s\n' "$jumps" | sed -n 's/^-A INPUT /-D INPUT /p'
@@ -222,7 +224,14 @@ fi
         echo "-I INPUT 1 -i $iface -s 10.10.0.0/24 -d $addr/32 -m comment --comment silphroad-managed -j SILPHROAD"
     fi
     echo COMMIT
-} | sed '/^-A SILPHROAD .* -j \(ACCEPT\|DROP\)$/s/ -j / -m comment --comment silphroad-managed -j /' | iptables-restore -w 5 --noflush || die 'cannot commit Road firewall rules'
+} | sed '/^-A SILPHROAD .* -j \(ACCEPT\|DROP\)$/s/ -j / -m comment --comment silphroad-managed -j /')
+if ! printf '%s\n' "$transaction" | iptables-restore -w 5 --noflush; then
+    # Some kernels omit xt_conntrack. Retry the atomic transaction with only
+    # the optional reply exception removed, never a stateless TCP/UDP allow.
+    [ "$action" = apply ] || die 'cannot remove Road firewall rules'
+    printf '%s\n' "$transaction" | sed '/^-A SILPHROAD -m conntrack /d' | iptables-restore -w 5 --noflush || die 'cannot commit Road firewall rules'
+    echo 'Firewall: conntrack rule unavailable; replies follow host policy' >&2
+fi
 if [ "$action" = apply ]; then
     printf '%s %s\n' "$iface" "$addr" > "$link"
     printf '%s' "$profiles" > "$run/profiles.new"

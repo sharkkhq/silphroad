@@ -22,7 +22,8 @@ ip -n laptop link set lo up
 if [ -n "${FIREWALL-}" ]; then
     iptables -P INPUT DROP
     iptables -A INPUT -i lo -j ACCEPT
-    iptables -A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    # Allow the test's outbound ping response without requiring xt_conntrack.
+    iptables -A INPUT -p icmp --icmp-type echo-reply -j ACCEPT
     iptables -A INPUT -i host0 -j ACCEPT
     iptables -A INPUT -s 198.51.100.1/32 -j DROP
     iptables -N UNRELATED_CHAIN
