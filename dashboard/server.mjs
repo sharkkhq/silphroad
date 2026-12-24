@@ -100,7 +100,7 @@ async function post(req, op) {
     try {
       const invitation = await road('invite', [data.slot]);
       const { id, version } = await snapshot();
-      const command = `sudo bash -c 'set -eu; f=$(mktemp); trap "rm -f -- \\"$f\\"" EXIT; curl -qfsS --proto =https ${origin}/install.sh -o "$f"; echo "${scriptHash}  $f" | sha256sum -c -; bash "$f" ${origin} ${clientHash} ${hub} ${hub_key} ${id} ${version} ${data.slot}'`;
+      const command = `sudo sh -c 'set -eu; f=$(mktemp); trap "rm -f -- \\"$f\\"" EXIT; curl -qfsS --proto =https ${origin}/install.sh -o "$f"; echo "${scriptHash}  $f" | sha256sum -c -; sh "$f" ${origin} ${clientHash} ${hub} ${hub_key} ${id} ${version} ${data.slot}'`;
       return { invitation, command };
     } finally {
       issuing.delete(data.slot);

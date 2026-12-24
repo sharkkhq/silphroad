@@ -46,9 +46,19 @@ for i in {1..100}; do grep -q Listening listen && break; sleep .05; done
 "$CURL" -qfsS http://127.0.0.1:8080/install.sh -o installer
 installer=$PWD/installer
 args="127.0.0.1:51800 $pub 42 1 253"
-if bash "$installer" https://example.com "$(printf '%064d' 0)" $args; then exit 1; fi
+if sh "$installer" https://example.com "$(printf '%064d' 0)" $args; then exit 1; fi
 test ! -e /opt/silphroad
 hash=$(sha256sum "$BIN" | cut -d' ' -f1)
+for prefix in 10.10.0.128/25 10.0.0.0/8 10.10.0.4/32; do
+    ip route add blackhole "$prefix"
+    if sh "$installer" https://example.com "$hash" $args 2>err; then exit 1; fi
+    grep -q 'overlaps an existing route' err
+    test ! -e /opt/silphroad
+    ip route del blackhole "$prefix"
+done
+ip route add blackhole 10.10.1.0/24
+ip link add tun0 type dummy
+ip link add sr0 type dummy
 printf 'user = "admin:%s"\n' "$(cat password)" | "$CURL" -qfsS -K - --json '{"slot":253}' http://127.0.0.1:8080/api/invite > invite.json
 command=$(node -p 'require("./invite.json").command')
 node -p 'require("./invite.json").invitation' | script --echo never -qefc "$command" /dev/null >/dev/null
@@ -58,15 +68,19 @@ systemd-analyze verify "$unit"
 test ! -e /opt/silphroad/invitation
 test "$(stat -c %a "$key")" = 600
 "$BIN" road approve 253 "$("$BIN" pubkey < "$key")"
-if bash "$installer" https://example.com "$hash" $args; then exit 1; fi
+if sh "$installer" https://example.com "$hash" $args; then exit 1; fi
 for attempt in 1 2; do
-    $(sed -n 's/^ExecStart=//p' "$unit") < "$key" &
+    start=$(sed -n 's/^ExecStart=//p' "$unit")
+    PATH=/nonexistent $start < "$key" &
     pid=$!
-    timeout 5 sh -ec "$(sed -n "s/^ExecStartPost=\/bin\/sh -ec '\(.*\)'$/\1/p" "$unit")"
-    ip -4 addr show sr0 | grep -q '10.10.0.254/24'
+    timeout 5 sh -ec 'until ip -4 route show 10.10.0.0/24 | grep -q "dev tun1 .*src 10.10.0.254"; do sleep .05; done'
+    ip link show tun1 | grep -q 'mtu 1200'
     kill "$pid"
     wait "$pid" || test $? = 143
 done
-echo 'PASS: installer digest, enrollment, identity, restart and address'
+ip route add blackhole 10.10.0.0/24
+if timeout 5 $start < "$key" 2>err; then exit 1; fi
+grep -q 'overlaps an existing route' err
+echo 'PASS: installer digest, enrollment, identity, native setup, restart and route conflicts'
 ISOLATED
 )"

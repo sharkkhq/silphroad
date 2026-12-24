@@ -14,7 +14,7 @@ make link    # DERP, transport and peer modules
 make node    # build/silphroad
 make test    # offline suite, no privileges needed
 make dashboard-test       # HTTP API with real Road state (Node.js 22+)
-make install-integration  # isolated installer, hub and TUN; requires systemd-analyze, curl, script, ss
+make install-integration  # isolated installer, hub and TUN; requires systemd-analyze, systemd-ask-password, curl, script
 make mesh-integration                       # hub, three nodes, NAT, relay, expiry and recovery
 make windows-test                           # Windows x64 Link tests; see tests/windows/README.md
 make integration                            # two static Silph Road nodes
@@ -49,7 +49,7 @@ road.example.com {
 Do not expose the Road directory, enable CORS or log request/response bodies or Authorization headers. Restrict admin access at the proxy where possible. Only `GET /install.sh` and `GET /silphroad-linux-x86_64` are public. Restart the dashboard after rebuilding; downloads are pinned at startup. Login with HTTP Basic (`admin` and the generated password); use a private browser window and close it to clear cached credentials. A dashboard administrator controls the whole Road.
 
 1. Choose **Add device** → **Create invitation**. The dashboard picks a free address. Device numbers match the last part of the address (Device 1 is `10.10.0.1`, slot 0). Fresh Roads reserve invitations for slots 0 and 1. Replacing an unused invitation invalidates its old code. Give the recipient the command and separate secret privately. Verify the command's hub public key independently.
-2. On a Linux x86-64 host with systemd, TUN, Bash, sudo, curl, coreutils and iproute2, reserve UDP 51820, `sr0` and `10.10.0.0/24`. Apply firewall policy first. Review the command before running it as root. It verifies both SHA-256 digests, generates the private key locally, prompts without echo and installs `silphroad-mesh.service`. The hashes protect against changed downloads, not a compromised dashboard.
+2. Use Linux x86-64 with TUN and systemd (including `systemd-ask-password`). The bootstrap uses `sh`, curl and standard utilities including `sha256sum`; omit `sudo` if already root. Apply firewall policy first. The client checks for conflicting non-default IPv4 routes to `10.10.0.0/24` before enrollment and on each start. Linux allocates a free `tunN` interface and UDP port; neither needs to be reserved. Review the command before running it as root. It verifies both SHA-256 digests, generates the private key locally, prompts without echo and installs `silphroad-mesh.service`. The hashes protect against changed downloads, not a compromised dashboard.
 3. Choose **Refresh devices** and compare the **entire** public key printed by the client before approving. Choose **Manage** → **Allow connection** for each intended pair. **Remove access** reverses this. Each direction is saved separately; if interrupted, refresh and finish or remove the incomplete permission. Individual directions are under **Advanced network settings**. The service requests maps for every other slot every five seconds; the hub still enforces approval and directed grants. This costs more traffic than a manual short peer list. The roster reports stored state, not live reachability. The startup version floor is pinned at invitation time; newer floors are memory-only. Raise the version in the unit before restarting if required.
 
 Inspect `systemctl status silphroad-mesh` and `journalctl -u silphroad-mesh`. A lost join reply may mean the hub already committed. Never delete `/opt/silphroad/node.key` or reissue blindly. Compare `/opt/silphroad/silphroad pubkey < /opt/silphroad/node.key` with the dashboard. If enrolled, review and install `/opt/silphroad/mesh.service` as `/etc/systemd/system/silphroad-mesh.service` if missing, then `systemctl daemon-reload && systemctl enable --now silphroad-mesh`. If not enrolled, retry the manual `join` below using that same key and a valid invitation. To stop the client, `systemctl disable --now silphroad-mesh`; revoke both grants independently on the Road.
@@ -107,7 +107,13 @@ done
 road version
 ```
 
-Distribute that version as `VERSION`. Start one foreground node on each host, listing the other slots explicitly (example for slot 0; use `1 0 2` or `2 0 1` on the others):
+Distribute that version as `VERSION`. For a standalone foreground client, run the following on each host with `CAP_NET_ADMIN` and access to `/dev/net/tun`. No systemd, shell helpers or iproute2 are needed at runtime. The client assigns the slot address, sets MTU 1200 and brings up the tunnel. Closing it removes the interface and its route.
+
+```sh
+sudo "$bin" client "$HUB" "$HUB_PUB" 42 "$VERSION" "$SLOT" < node.key
+```
+
+Append peer slots to restrict the local allowlist; otherwise `client` requests all other slots, subject to Road grants. To instead choose a fixed interface and UDP port, use `mesh` and configure the interface manually, listing the other slots explicitly (example for slot 0; use `1 0 2` or `2 0 1` on the others):
 
 ```sh
 sudo "$bin" mesh sr0 0.0.0.0:51820 "$HUB" "$HUB_PUB" 42 "$VERSION" 0 1 2 < node.key

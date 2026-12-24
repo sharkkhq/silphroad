@@ -54,7 +54,7 @@ try {
     const { invitation, command } = await api('invite', { slot });
     assert(!command.includes(invitation));
     for (const hash of hashes) assert(command.includes(hash));
-    execFileSync('bash', ['-n', '-c', command]);
+    execFileSync('sh', ['-n', '-c', command]);
     assert(!JSON.stringify(await api('road')).includes(invitation));
     const public_key = key();
     const enrollment = { slot, public_key, invitation, endpoint: '192.0.2.2:51820' };
