@@ -139,6 +139,7 @@ firewall-integration: dashboard
 	FIREWALL=1 bash tests/up.sh
 
 operator-integration: dashboard
+	bash tests/bootstrap.sh
 	bash tests/operator.sh
 	OPERATOR=1 bash tests/up.sh
 
