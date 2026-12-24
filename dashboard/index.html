@@ -3,170 +3,284 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Devices | Silph Road</title>
+  <meta name="color-scheme" content="dark">
+  <title>Silph Road</title>
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
 </head>
 <body>
-  <div class="page-shell">
-    <header class="masthead">
-      <div class="masthead-brand">
-        <svg class="insignia" viewBox="0 0 64 64" width="52" height="52" aria-hidden="true">
-          <circle class="insignia-ring-outer" cx="32" cy="32" r="30" />
-          <circle class="insignia-ring-inner" cx="32" cy="32" r="24" />
-          <path class="insignia-ticks" d="M32 3v5M32 56v5M3 32h5M56 32h5M11.5 11.5l3.5 3.5M49 49l3.5 3.5M52.5 11.5L49 15M15 49l-3.5 3.5" />
-          <path class="insignia-road" d="M16 42C22 33 26 30 32 32C38 34 42 31 48 22" />
-          <polygon class="insignia-needle-n" points="32,12 36.5,32 32,28.5 27.5,32" />
-          <polygon class="insignia-needle-s" points="32,52 36.5,32 32,35.5 27.5,32" />
-          <circle class="insignia-node" cx="16" cy="42" r="3" />
-          <circle class="insignia-node" cx="48" cy="22" r="3" />
-          <circle class="insignia-center" cx="32" cy="32" r="3.2" />
-        </svg>
-        <div class="masthead-titles">
-          <h1>Silph Road</h1>
-        </div>
-      </div>
-
-      <div class="masthead-controls">
-        <div class="refresh-meta">
-          <span class="meta-label">Last updated</span>
-          <span id="last-refreshed" class="meta-value" aria-live="polite">Not yet loaded</span>
-        </div>
-        <button id="refresh-btn" type="button" class="btn btn-ghost ph ph-refresh">Refresh</button>
-      </div>
-    </header>
-
-    <div id="alert-banner" class="alert-banner" role="alert" hidden>
-      <div class="alert-body">
-        <strong id="alert-title" class="alert-title">Notice</strong>
-        <span id="alert-message" class="alert-message"></span>
-      </div>
-      <button id="alert-dismiss" type="button" class="btn btn-ghost ph ph-close" aria-label="Dismiss notice">Dismiss</button>
+  <div class="shell">
+    <div id="view-loading" class="view-loading" role="status" aria-live="polite">
+      <svg class="insignia" viewBox="0 0 64 64" width="52" height="52" aria-hidden="true">
+        <circle class="insignia-ring-outer" cx="32" cy="32" r="30" />
+        <circle class="insignia-ring-inner" cx="32" cy="32" r="24" />
+        <path class="insignia-ticks" d="M32 3v5M32 56v5M3 32h5M56 32h5M11.5 11.5l3.5 3.5M49 49l3.5 3.5M52.5 11.5L49 15M15 49l-3.5 3.5" />
+        <path class="insignia-road" d="M16 42C22 33 26 30 32 32C38 34 42 31 48 22" />
+        <polygon class="insignia-needle-n" points="32,12 36.5,32 32,28.5 27.5,32" />
+        <polygon class="insignia-needle-s" points="32,52 36.5,32 32,35.5 27.5,32" />
+        <circle class="insignia-node" cx="16" cy="42" r="3" />
+        <circle class="insignia-node" cx="48" cy="22" r="3" />
+        <circle class="insignia-center" cx="32" cy="32" r="3.2" />
+      </svg>
+      <p class="loading-text">Checking your session…</p>
     </div>
 
-    <main class="ledger-main">
-      <section class="panel" aria-labelledby="devices-heading">
-        <div class="panel-header">
-          <div>
-            <h2 id="devices-heading">Your devices</h2>
-            <p id="road-counts" class="field-hint" aria-live="polite">Loading devices…</p>
-          </div>
-          <button id="add-device" class="btn btn-primary ph ph-plus" type="button" aria-controls="setup" aria-expanded="false" disabled>Add device</button>
+    <section id="view-signin" class="view-signin" hidden>
+      <form id="signin-form" class="signin" novalidate>
+        <div class="signin-brand">
+          <svg class="insignia" viewBox="0 0 64 64" width="56" height="56" aria-hidden="true">
+            <circle class="insignia-ring-outer" cx="32" cy="32" r="30" />
+            <circle class="insignia-ring-inner" cx="32" cy="32" r="24" />
+            <path class="insignia-ticks" d="M32 3v5M32 56v5M3 32h5M56 32h5M11.5 11.5l3.5 3.5M49 49l3.5 3.5M52.5 11.5L49 15M15 49l-3.5 3.5" />
+            <path class="insignia-road" d="M16 42C22 33 26 30 32 32C38 34 42 31 48 22" />
+            <polygon class="insignia-needle-n" points="32,12 36.5,32 32,28.5 27.5,32" />
+            <polygon class="insignia-needle-s" points="32,52 36.5,32 32,35.5 27.5,32" />
+            <circle class="insignia-node" cx="16" cy="42" r="3" />
+            <circle class="insignia-node" cx="48" cy="22" r="3" />
+            <circle class="insignia-center" cx="32" cy="32" r="3.2" />
+          </svg>
+          <h1 class="wordmark">Silph Road</h1>
+          <p class="signin-sub">Sign in to manage your network</p>
         </div>
 
-        <div id="setup" hidden>
-          <h3>Add a Linux device</h3>
-          <p><a href="/silphroad-linux-x86_64" download="silphroad">Download Silph Road</a> on the new computer. Open a terminal in the download folder and run:</p>
-          <pre class="code-box">chmod +x silphroad
-sudo ./silphroad install
-<code id="up-command"></code></pre>
-          <p>Only say yes if the hub key matches this one:</p>
-          <code id="setup-key" class="mono-value key-value"></code>
-          <p>Refresh this page and compare the device key before approving. Silph Road starts automatically after that.</p>
-          <h3>Use an invitation instead</h3>
-          <details>
-            <summary>System requirements</summary>
-            <p>Use 64-bit Intel or AMD Linux with systemd and TUN support. The setup command uses sudo, curl and standard shell tools. Silph Road chooses a free port and checks that your network isn’t already using 10.10.0.0/24.</p>
-          </details>
-          <form id="invite-form" class="invite-form" novalidate>
-            <div class="field-group">
-              <details id="address-options">
-                <summary>Choose a different address</summary>
-                <label for="invite-slot">Address number (slot 0–253)</label>
-                <div class="input-inline">
-                  <input id="invite-slot" name="slot" type="number" min="0" max="253" step="1" required inputmode="numeric">
-                  <span id="invite-slot-preview" class="slot-preview mono"></span>
-                </div>
-              </details>
-              <p id="invite-slot-hint" class="field-hint" aria-live="polite"></p>
-            </div>
-            <button id="invite-submit" type="submit" class="btn btn-primary ph ph-invite">Create invitation</button>
-          </form>
-          <details id="unused">
-            <summary>Replace an unused invitation</summary>
-            <div id="invited-slots-list" class="chip-list"></div>
-          </details>
-          <div id="issued-card" class="issued-card" hidden>
-            <div class="issued-card-header">
-              <h3 id="issued-card-title"></h3>
-              <button id="issued-dismiss" type="button" class="btn btn-ghost ph ph-close">Clear invitation</button>
-            </div>
-            <p class="issued-warning">Keep this code private. Once you clear it or leave this page, you can't see it again.</p>
-            <div class="secret-block">
-              <div class="secret-block-header">
-                <span>1. Open Terminal on the new computer. Paste this command and press Enter.</span>
-                <button id="copy-command-btn" type="button" class="btn btn-primary ph ph-copy">Copy command</button>
-              </div>
-              <details><summary>Review command</summary><pre id="issued-command" class="code-box"></pre></details>
-            </div>
-            <div class="secret-block">
-              <div class="secret-block-header">
-                <span>2. When asked for the invitation, paste this code and press Enter. It won't appear as you type.</span>
-                <button id="copy-invitation-btn" type="button" class="btn btn-primary ph ph-copy">Copy code</button>
-              </div>
-              <details><summary>Show code</summary><pre id="issued-invitation" class="code-box code-box-secret"></pre></details>
-            </div>
-            <p>3. Keep Terminal open to check the public key. Refresh this page's device list to approve the new device.</p>
-            <button id="check-device" type="button" class="btn btn-outline ph ph-refresh">Refresh devices</button>
+        <div class="field">
+          <label for="signin-username">Username</label>
+          <input id="signin-username" class="input" name="username" type="text" value="admin" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+        </div>
+
+        <div class="field">
+          <label for="signin-password">Password</label>
+          <div class="pw-field">
+            <input id="signin-password" class="input" name="password" type="password" autocomplete="current-password" required>
+            <button id="pw-toggle" class="pw-toggle" type="button" aria-pressed="false" aria-label="Show password">Show</button>
           </div>
         </div>
 
-        <section id="pending" hidden>
-          <h3>Waiting for approval</h3>
-          <p>Compare the entire public key below with the one in Terminal on the new device. If they differ, don't approve it.</p>
+        <p id="signin-error" class="signin-error" role="alert" hidden></p>
+
+        <button id="signin-submit" class="btn btn-gold btn-block btn-lg" type="submit">Sign in</button>
+      </form>
+    </section>
+
+    <div id="view-app" hidden>
+      <header class="topbar">
+        <div class="brand">
+          <svg class="insignia" viewBox="0 0 64 64" width="40" height="40" aria-hidden="true">
+            <circle class="insignia-ring-outer" cx="32" cy="32" r="30" />
+            <circle class="insignia-ring-inner" cx="32" cy="32" r="24" />
+            <path class="insignia-ticks" d="M32 3v5M32 56v5M3 32h5M56 32h5M11.5 11.5l3.5 3.5M49 49l3.5 3.5M52.5 11.5L49 15M15 49l-3.5 3.5" />
+            <path class="insignia-road" d="M16 42C22 33 26 30 32 32C38 34 42 31 48 22" />
+            <polygon class="insignia-needle-n" points="32,12 36.5,32 32,28.5 27.5,32" />
+            <polygon class="insignia-needle-s" points="32,52 36.5,32 32,35.5 27.5,32" />
+            <circle class="insignia-node" cx="16" cy="42" r="3" />
+            <circle class="insignia-node" cx="48" cy="22" r="3" />
+            <circle class="insignia-center" cx="32" cy="32" r="3.2" />
+          </svg>
+          <h1 class="wordmark">Silph Road</h1>
+        </div>
+
+        <div class="topbar-actions">
+          <button id="live-pill" class="live-pill" type="button" data-state="sync" aria-label="Pause live updates">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="live-label" class="live-label">Syncing</span>
+            <span class="live-sep" aria-hidden="true">·</span>
+            <span id="live-time" class="live-time">—</span>
+          </button>
+          <button id="refresh-btn" class="icon-btn ph ph-refresh" type="button" aria-label="Refresh now" title="Refresh now"></button>
+          <button id="add-device-btn" class="btn btn-gold ph ph-plus" type="button" aria-expanded="false" aria-controls="add-panel">Add device</button>
+          <button id="signout-btn" class="btn btn-quiet" type="button">Sign out</button>
+        </div>
+      </header>
+
+      <div id="notice" class="notice" role="status" hidden>
+        <span id="notice-text" class="notice-text"></span>
+        <button id="notice-dismiss" class="btn btn-quiet" type="button">Dismiss</button>
+      </div>
+
+      <main class="main">
+        <section class="summary-strip" id="summary-strip" aria-label="Network at a glance"></section>
+
+        <section id="pending-section" class="pending-section" aria-labelledby="pending-heading" hidden>
+          <h2 id="pending-heading" class="section-title">Waiting for approval</h2>
+          <p class="section-note">Compare the entire key with the one printed on the device. If they differ, reject it.</p>
           <div id="pending-list" class="pending-list"></div>
         </section>
 
-        <div class="panel-header">
-          <h3>Approved devices</h3>
-          <input id="roster-search" type="search" class="search-input" aria-label="Search approved devices" placeholder="Search devices" hidden>
-        </div>
-        <div id="roster-list" class="roster-list"></div>
-        <p class="field-hint">Permissions show which devices can connect, not which ones are online.</p>
-      </section>
+        <section id="add-panel" class="add-panel" aria-label="Add a device" hidden>
+          <div class="add-head">
+            <div class="seg" role="tablist" aria-label="Setup method">
+              <button id="mode-quick" class="seg-btn" type="button" role="tab" aria-selected="true" aria-controls="quick-panel">Quick setup</button>
+              <button id="mode-invite" class="seg-btn" type="button" role="tab" aria-selected="false" aria-controls="invite-panel">One-time invitation</button>
+            </div>
+            <button id="add-close" class="btn btn-quiet ph ph-close" type="button">Close</button>
+          </div>
 
-      <details class="panel">
-        <summary>Advanced network settings</summary>
-        <dl class="overview-grid">
-          <div class="stat-card">
-            <dt>Network ID</dt>
-            <dd id="road-id" class="mono">—</dd>
+          <div id="quick-panel" class="add-body" role="tabpanel" aria-labelledby="mode-quick">
+            <ol class="steps">
+              <li class="step">
+                <p class="step-text">Download Silph Road on the new computer. <a class="link" href="/silphroad-linux-x86_64" download="silphroad">Download silphroad</a></p>
+              </li>
+              <li class="step">
+                <div class="step-row">
+                  <p class="step-text">Open a terminal in the download folder and run:</p>
+                  <button id="copy-setup-btn" class="btn btn-textured ph ph-copy" type="button">Copy command</button>
+                </div>
+                <pre id="setup-command" class="code"></pre>
+              </li>
+              <li class="step">
+                <div class="step-row">
+                  <p class="step-text">Only say yes if the hub key matches this one:</p>
+                  <button id="copy-setup-key-btn" class="btn btn-textured ph ph-copy" type="button">Copy key</button>
+                </div>
+                <code id="setup-key" class="mono pubkey setup-key"></code>
+              </li>
+              <li class="step">
+                <p class="step-text">The new device appears above automatically as soon as it connects.</p>
+              </li>
+            </ol>
           </div>
-          <div class="stat-card">
-            <dt>Version</dt>
-            <dd id="road-version" class="mono">—</dd>
+
+          <div id="invite-panel" class="add-body" role="tabpanel" aria-labelledby="mode-invite" hidden>
+            <p class="step-text">Create a one-time invitation for a computer that can't reach this dashboard directly.</p>
+
+            <form id="invite-form" class="invite-form" novalidate>
+              <p id="invite-slot-hint" class="step-text invite-hint" aria-live="polite"></p>
+
+              <details id="address-options" class="disclosure">
+                <summary>Use a different address</summary>
+                <div class="slot-override">
+                  <label for="invite-slot">Address slot (0–253)</label>
+                  <input id="invite-slot" class="input mono-input" name="slot" type="number" min="0" max="253" step="1" inputmode="numeric" required>
+                  <span id="invite-slot-preview" class="mono slot-preview"></span>
+                </div>
+              </details>
+
+              <div id="unused" class="unused" hidden>
+                <p class="step-text">Unused invitations</p>
+                <div id="invited-slots-list" class="chip-list"></div>
+              </div>
+
+              <div class="invite-actions">
+                <button id="invite-submit" class="btn btn-gold ph ph-invite" type="submit">Generate invitation</button>
+              </div>
+            </form>
+
+            <div id="issued-card" class="issued" hidden>
+              <div class="issued-head">
+                <h3 id="issued-title" class="issued-title"></h3>
+                <button id="issued-dismiss" class="btn btn-quiet ph ph-close" type="button">Clear</button>
+              </div>
+              <p class="issued-warning">Keep this private. Once you clear it or leave this page, you can't see it again.</p>
+              <div class="issued-block">
+                <div class="step-row">
+                  <p class="step-text">1. On the new computer, paste this command in Terminal and press Enter.</p>
+                  <button id="copy-command-btn" class="btn btn-gold ph ph-copy" type="button">Copy command</button>
+                </div>
+                <pre id="issued-command" class="code"></pre>
+              </div>
+              <div class="issued-block">
+                <div class="step-row">
+                  <p class="step-text">2. When Terminal asks for the invitation, paste this code. It won't show as you type.</p>
+                  <button id="copy-invitation-btn" class="btn btn-gold ph ph-copy" type="button">Copy code</button>
+                </div>
+                <pre id="issued-invitation" class="code code-secret"></pre>
+              </div>
+              <p class="step-text">3. Keep Terminal open to compare the public key, then approve the request above.</p>
+            </div>
           </div>
-          <div class="stat-card stat-card-wide">
-            <dt>Server address</dt>
-            <dd class="copyable-row">
-              <code id="hub-endpoint" class="mono-value">—</code>
-              <button id="copy-hub-btn" type="button" class="btn btn-ghost ph ph-copy" hidden>Copy</button>
-            </dd>
+        </section>
+
+        <section class="workspace" aria-label="Network views">
+          <div class="tabs" role="tablist" aria-label="Views">
+            <button id="tab-devices" class="tab-btn" type="button" role="tab" aria-selected="true" aria-controls="panel-devices">Devices</button>
+            <button id="tab-permissions" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-permissions" tabindex="-1">Permissions</button>
+            <button id="tab-network" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-network" tabindex="-1">Network</button>
           </div>
-          <div class="stat-card stat-card-full">
-            <dt>Server public key</dt>
-            <dd class="copyable-row">
-              <code id="hub-key" class="mono-value key-value">—</code>
-              <button id="copy-hub-key-btn" type="button" class="btn btn-ghost ph ph-copy" hidden>Copy</button>
-            </dd>
-          </div>
-        </dl>
-        <details id="matrix-details" class="matrix-details" hidden>
-          <summary class="matrix-summary">
-            <span>Individual permissions</span>
-            <span id="matrix-legend" class="matrix-legend">
-              <span class="legend-chip legend-mutual ph ph-mutual">Mutual</span>
-              <span class="legend-chip legend-oneway ph ph-directed">Directed</span>
-              <span class="legend-chip legend-none ph ph-none">None</span>
-            </span>
-          </summary>
-          <p class="field-hint matrix-hint">
-            Numbers here are slot IDs, starting at 0. Select a cell to change whether the row can see the column. Both directions and both approvals are needed to connect. * means awaiting approval.
-          </p>
-          <div id="matrix-container" class="matrix-container"></div>
-        </details>
-      </details>
-    </main>
+
+          <section id="panel-devices" class="tab-panel" role="tabpanel" aria-labelledby="tab-devices">
+            <div id="devices-toolbar" class="devices-toolbar">
+              <input id="roster-search" class="input search-input" type="search" placeholder="Search devices" aria-label="Search devices" autocomplete="off" spellcheck="false">
+              <div class="pills" role="group" aria-label="Filter devices by status">
+                <button class="pill-btn" type="button" data-filter="all" aria-pressed="true">All</button>
+                <button class="pill-btn" type="button" data-filter="online" aria-pressed="false">Online</button>
+                <button class="pill-btn" type="button" data-filter="offline" aria-pressed="false">Offline</button>
+              </div>
+            </div>
+            <div id="roster-list" class="roster-list"></div>
+            <p class="foot-hint">Permissions decide which devices may connect. They don't depend on whether a device is online.</p>
+          </section>
+
+          <section id="panel-permissions" class="tab-panel" role="tabpanel" aria-labelledby="tab-permissions" hidden>
+            <div class="policy-block">
+              <div class="policy-copy">
+                <h2 class="section-title">Default approval policy</h2>
+                <p id="policy-note" class="section-note">Newly approved devices connect to existing approved devices automatically. Changing this never modifies existing permissions.</p>
+              </div>
+              <button id="policy-switch" class="switch" type="button" role="switch" aria-checked="false">
+                <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                <span id="policy-label" class="switch-label">Manual approval</span>
+              </button>
+            </div>
+
+            <div class="matrix-bar">
+              <div class="seg" role="group" aria-label="Permission editing mode">
+                <button id="matrix-mutual" class="seg-btn" type="button" aria-pressed="true">Mutual</button>
+                <button id="matrix-directed" class="seg-btn" type="button" aria-pressed="false">Directed</button>
+              </div>
+              <div class="legend">
+                <span class="legend-item is-mutual ph ph-mutual">Mutual</span>
+                <span class="legend-item is-oneway ph ph-directed">One-way</span>
+                <span class="legend-item is-none ph ph-none">Blocked</span>
+              </div>
+            </div>
+            <p id="matrix-hint" class="foot-hint">Mutual mode toggles both directions at once. Directed mode edits one direction at a time, from the row device to the column device.</p>
+            <div id="matrix-container" class="matrix-container"></div>
+          </section>
+
+          <section id="panel-network" class="tab-panel" role="tabpanel" aria-labelledby="tab-network" hidden>
+            <dl class="kv-list">
+              <div class="kv-row">
+                <dt>Network ID</dt>
+                <dd><code id="road-id" class="mono">—</code></dd>
+              </div>
+              <div class="kv-row">
+                <dt>Road version</dt>
+                <dd><code id="road-version" class="mono">—</code></dd>
+              </div>
+              <div class="kv-row">
+                <dt>Hub status</dt>
+                <dd><span id="hub-status" class="kv-status">—</span></dd>
+              </div>
+              <div class="kv-row">
+                <dt>Hub address</dt>
+                <dd class="kv-copy">
+                  <code id="hub-endpoint" class="mono">—</code>
+                  <button id="copy-hub-btn" class="icon-btn ph ph-copy" type="button" aria-label="Copy hub address" title="Copy hub address" hidden></button>
+                </dd>
+              </div>
+              <div class="kv-row">
+                <dt>Hub public key</dt>
+                <dd class="kv-copy">
+                  <code id="hub-key" class="mono pubkey">—</code>
+                  <button id="copy-hub-key-btn" class="icon-btn ph ph-copy" type="button" aria-label="Copy hub public key" title="Copy hub public key" hidden></button>
+                </dd>
+              </div>
+              <div class="kv-row">
+                <dt>Default policy</dt>
+                <dd id="net-policy">—</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Unused invitations</dt>
+                <dd class="kv-copy">
+                  <span id="net-invited">—</span>
+                  <button id="net-invite-btn" class="btn btn-textured ph ph-invite" type="button">Invitations</button>
+                </dd>
+              </div>
+            </dl>
+          </section>
+        </section>
+      </main>
+    </div>
   </div>
 </body>
 </html>

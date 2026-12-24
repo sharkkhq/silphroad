@@ -2,58 +2,158 @@
   "use strict";
 
   const MAX_SLOT = 253;
+  const POLL_MS = 2500;
+  const TICK_MS = 1000;
+  const NOTICE_MS = 6000;
+  const FLASH_MS = 1600;
+  const TAB_NAMES = ["devices", "permissions", "network"];
+  const LIVE_LABELS = {
+    sync: "Syncing",
+    live: "Live",
+    offline: "Offline",
+    paused: "Paused"
+  };
+
+  class ApiError extends Error {
+    constructor(message, status) {
+      super(message);
+      this.name = "ApiError";
+      this.status = status || 0;
+    }
+  }
 
   const state = {
+    // Session
+    authenticated: false,
+    csrf: "",
+    // Road snapshot
     road: null,
-    loading: false,
-    lastRefreshed: null,
+    etag: "",
+    lastUpdated: null,
+    clockOffset: 0,
+    hasLoadedOnce: false,
+    pendingKeys: new Map(),
+    // Live polling
+    paused: false,
+    healthy: null,
+    inFlight: false,
+    lastPollAt: 0,
+    pollTimer: 0,
+    tickTimer: 0,
+    noticeTimer: 0,
+    request: 0,
+    // Operations
     busyKeys: new Set(),
-    issuedInvite: null,
-    verifiedKeys: new Map(), // slot -> public_key string checked by operator
-    slotEditedByUser: false,
-    filterText: "",
     savingAccess: false,
+    savingPolicy: false,
+    issuedInvite: null,
+    // UI
+    verifiedKeys: new Map(),
     expanded: new Set(),
-    request: 0
+    confirmRemove: new Set(),
+    addOpen: false,
+    addMode: "quick",
+    slotEditedByUser: false,
+    activeTab: "devices",
+    matrixMode: "mutual",
+    filterText: "",
+    statusFilter: "all"
   };
 
   const els = {
-    lastRefreshed: document.getElementById("last-refreshed"),
+    viewLoading: document.getElementById("view-loading"),
+    viewSignin: document.getElementById("view-signin"),
+    viewApp: document.getElementById("view-app"),
+
+    signinForm: document.getElementById("signin-form"),
+    signinUsername: document.getElementById("signin-username"),
+    signinPassword: document.getElementById("signin-password"),
+    pwToggle: document.getElementById("pw-toggle"),
+    signinError: document.getElementById("signin-error"),
+    signinSubmit: document.getElementById("signin-submit"),
+
+    livePill: document.getElementById("live-pill"),
+    liveLabel: document.getElementById("live-label"),
+    liveTime: document.getElementById("live-time"),
     refreshBtn: document.getElementById("refresh-btn"),
-    alertBanner: document.getElementById("alert-banner"),
-    alertTitle: document.getElementById("alert-title"),
-    alertMessage: document.getElementById("alert-message"),
-    alertDismiss: document.getElementById("alert-dismiss"),
+    addDeviceBtn: document.getElementById("add-device-btn"),
+    signoutBtn: document.getElementById("signout-btn"),
+
+    notice: document.getElementById("notice"),
+    noticeText: document.getElementById("notice-text"),
+    noticeDismiss: document.getElementById("notice-dismiss"),
+
+    summaryStrip: document.getElementById("summary-strip"),
+    pendingSection: document.getElementById("pending-section"),
+    pendingList: document.getElementById("pending-list"),
+
+    addPanel: document.getElementById("add-panel"),
+    modeQuick: document.getElementById("mode-quick"),
+    modeInvite: document.getElementById("mode-invite"),
+    addClose: document.getElementById("add-close"),
+    quickPanel: document.getElementById("quick-panel"),
+    invitePanel: document.getElementById("invite-panel"),
+
+    copySetupBtn: document.getElementById("copy-setup-btn"),
+    setupCommand: document.getElementById("setup-command"),
+    copySetupKeyBtn: document.getElementById("copy-setup-key-btn"),
+    setupKey: document.getElementById("setup-key"),
+
+    inviteForm: document.getElementById("invite-form"),
+    inviteSlotHint: document.getElementById("invite-slot-hint"),
+    addressOptions: document.getElementById("address-options"),
+    inviteSlot: document.getElementById("invite-slot"),
+    inviteSlotPreview: document.getElementById("invite-slot-preview"),
+    unused: document.getElementById("unused"),
+    invitedSlotsList: document.getElementById("invited-slots-list"),
+    inviteSubmit: document.getElementById("invite-submit"),
+
+    issuedCard: document.getElementById("issued-card"),
+    issuedTitle: document.getElementById("issued-title"),
+    issuedDismiss: document.getElementById("issued-dismiss"),
+    copyCommandBtn: document.getElementById("copy-command-btn"),
+    issuedCommand: document.getElementById("issued-command"),
+    copyInvitationBtn: document.getElementById("copy-invitation-btn"),
+    issuedInvitation: document.getElementById("issued-invitation"),
+
+    tabDevices: document.getElementById("tab-devices"),
+    tabPermissions: document.getElementById("tab-permissions"),
+    tabNetwork: document.getElementById("tab-network"),
+    panelDevices: document.getElementById("panel-devices"),
+    panelPermissions: document.getElementById("panel-permissions"),
+    panelNetwork: document.getElementById("panel-network"),
+
+    devicesToolbar: document.getElementById("devices-toolbar"),
+    rosterSearch: document.getElementById("roster-search"),
+    rosterList: document.getElementById("roster-list"),
+
+    policySwitch: document.getElementById("policy-switch"),
+    policyLabel: document.getElementById("policy-label"),
+    matrixMutual: document.getElementById("matrix-mutual"),
+    matrixDirected: document.getElementById("matrix-directed"),
+    matrixHint: document.getElementById("matrix-hint"),
+    matrixContainer: document.getElementById("matrix-container"),
+
     roadId: document.getElementById("road-id"),
     roadVersion: document.getElementById("road-version"),
-    roadCounts: document.getElementById("road-counts"),
+    hubStatus: document.getElementById("hub-status"),
     hubEndpoint: document.getElementById("hub-endpoint"),
     copyHubBtn: document.getElementById("copy-hub-btn"),
     hubKey: document.getElementById("hub-key"),
     copyHubKeyBtn: document.getElementById("copy-hub-key-btn"),
-    inviteForm: document.getElementById("invite-form"),
-    inviteSlot: document.getElementById("invite-slot"),
-    inviteSlotPreview: document.getElementById("invite-slot-preview"),
-    inviteSlotHint: document.getElementById("invite-slot-hint"),
-    inviteSubmit: document.getElementById("invite-submit"),
-    issuedCard: document.getElementById("issued-card"),
-    issuedCardTitle: document.getElementById("issued-card-title"),
-    issuedDismiss: document.getElementById("issued-dismiss"),
-    issuedCommand: document.getElementById("issued-command"),
-    issuedInvitation: document.getElementById("issued-invitation"),
-    copyCommandBtn: document.getElementById("copy-command-btn"),
-    copyInvitationBtn: document.getElementById("copy-invitation-btn"),
-    invitedSlotsList: document.getElementById("invited-slots-list"),
-    addDevice: document.getElementById("add-device"),
-    setup: document.getElementById("setup"),
-    unused: document.getElementById("unused"),
-    pending: document.getElementById("pending"),
-    pendingList: document.getElementById("pending-list"),
-    rosterSearch: document.getElementById("roster-search"),
-    matrixDetails: document.getElementById("matrix-details"),
-    matrixContainer: document.getElementById("matrix-container"),
-    rosterList: document.getElementById("roster-list")
+    netPolicy: document.getElementById("net-policy"),
+    netInvited: document.getElementById("net-invited"),
+    netInviteBtn: document.getElementById("net-invite-btn")
   };
+
+  const filterButtons = Array.from(document.querySelectorAll(".pill-btn[data-filter]"));
+  const tabButtons = [els.tabDevices, els.tabPermissions, els.tabNetwork];
+  const tabPanels = [els.panelDevices, els.panelPermissions, els.panelNetwork];
+  const sigs = new Map();
+
+  /* ------------------------------------------------------------------ */
+  /* Small helpers                                                       */
+  /* ------------------------------------------------------------------ */
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -72,20 +172,37 @@
     }
   }
 
+  function setText(node, value) {
+    if (node && node.textContent !== value) {
+      node.textContent = value;
+    }
+  }
+
+  function setAttr(node, name, value) {
+    if (node && node.getAttribute(name) !== value) {
+      node.setAttribute(name, value);
+    }
+  }
+
+  function changed(name, value) {
+    if (sigs.get(name) === value) {
+      return false;
+    }
+    sigs.set(name, value);
+    return true;
+  }
+
   function isValidSlot(n) {
     return Number.isInteger(n) && n >= 0 && n <= MAX_SLOT;
   }
 
   function tunnelIp(slot) {
-    if (!isValidSlot(slot)) {
-      return "—";
-    }
-    return "10.10.0." + String(slot + 1);
+    return isValidSlot(slot) ? "10.10.0." + String(slot + 1) : "—";
   }
 
-  function formatTime(date) {
+  function formatClock(date) {
     if (!date) {
-      return "Not yet loaded";
+      return "—";
     }
     return date.toLocaleTimeString([], {
       hour: "2-digit",
@@ -94,37 +211,136 @@
     });
   }
 
-  function showNotice(kind, title, message) {
-    els.alertTitle.textContent = title;
-    els.alertMessage.textContent = message;
-    els.alertBanner.classList.toggle("is-success", kind === "success");
-    els.alertBanner.hidden = false;
+  function serverNow() {
+    return Math.floor(Date.now() / 1000) - state.clockOffset;
+  }
+
+  function formatDuration(seconds) {
+    const total = Math.max(0, Math.floor(seconds));
+    const hours = Math.floor(total / 3600);
+    const minutes = Math.floor((total % 3600) / 60);
+    const secs = total % 60;
+    if (hours > 0) {
+      return hours + "h " + String(minutes).padStart(2, "0") + "m";
+    }
+    if (minutes > 0) {
+      return minutes + "m " + String(secs).padStart(2, "0") + "s";
+    }
+    return secs + "s";
+  }
+
+  function expiryText(expiresAt) {
+    const left = expiresAt - serverNow();
+    return left <= 0 ? "Invitation expired" : "Expires in " + formatDuration(left);
+  }
+
+  function displayName(member) {
+    if (member && member.name) {
+      return member.name;
+    }
+    const slot = member && isValidSlot(member.slot) ? member.slot : 0;
+    return "Device " + String(slot + 1);
+  }
+
+  function memberBySlot(slot) {
+    if (!state.road) {
+      return null;
+    }
+    for (const member of state.road.members) {
+      if (member.slot === slot) {
+        return member;
+      }
+    }
+    return null;
+  }
+
+  function nameForSlot(slot) {
+    const member = memberBySlot(slot);
+    return member && member.name ? member.name : "Device " + String(slot + 1);
+  }
+
+  function hasGrant(member, peerSlot) {
+    return Boolean(member) && member.grants.indexOf(peerSlot) !== -1;
+  }
+
+  function focusedKey() {
+    const node = document.activeElement;
+    return node && node.dataset && node.dataset.key ? node.dataset.key : "";
+  }
+
+  function restoreFocus(root, key) {
+    if (!key || !root) {
+      return;
+    }
+    const nodes = root.querySelectorAll("[data-key]");
+    for (const node of nodes) {
+      if (node.dataset.key === key && !node.disabled) {
+        node.focus();
+        return;
+      }
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Notices and clipboard                                               */
+  /* ------------------------------------------------------------------ */
+
+  function showNotice(kind, message) {
+    if (!message) {
+      clearNotice();
+      return;
+    }
+    if (state.noticeTimer) {
+      window.clearTimeout(state.noticeTimer);
+      state.noticeTimer = 0;
+    }
+    els.notice.dataset.kind = kind === "success" ? "success" : "error";
+    els.noticeText.textContent = message;
+    els.notice.hidden = false;
+    if (kind === "success") {
+      state.noticeTimer = window.setTimeout(() => {
+        state.noticeTimer = 0;
+        clearNotice();
+      }, NOTICE_MS);
+    }
   }
 
   function clearNotice() {
-    els.alertBanner.hidden = true;
-    els.alertBanner.classList.remove("is-success");
-    els.alertTitle.textContent = "";
-    els.alertMessage.textContent = "";
+    if (state.noticeTimer) {
+      window.clearTimeout(state.noticeTimer);
+      state.noticeTimer = 0;
+    }
+    els.notice.hidden = true;
+    els.notice.removeAttribute("data-kind");
+    els.noticeText.textContent = "";
   }
 
-  function flashButtonLabel(button, tempLabel) {
+  function flashButton(button) {
     if (!button) {
+      return;
+    }
+    if (button._flashTimer) {
+      window.clearTimeout(button._flashTimer);
+    }
+    const hasLabel = button.textContent.trim() !== "";
+    if (!hasLabel) {
+      button.classList.add("ph-copied");
+      button._flashTimer = window.setTimeout(() => {
+        button.classList.remove("ph-copied");
+        button._flashTimer = 0;
+      }, FLASH_MS);
       return;
     }
     if (!button.dataset.origLabel) {
       button.dataset.origLabel = button.textContent;
     }
-    if (button._flashTimer) {
-      window.clearTimeout(button._flashTimer);
-    }
     button.classList.add("ph-copied");
-    button.textContent = tempLabel;
+    button.textContent = "Copied";
     button._flashTimer = window.setTimeout(() => {
       button.classList.remove("ph-copied");
       button.textContent = button.dataset.origLabel;
-      button._flashTimer = null;
-    }, 1800);
+      button._flashTimer = 0;
+    }, FLASH_MS);
   }
 
   async function copyText(text, button) {
@@ -155,126 +371,167 @@
       document.body.removeChild(area);
     }
     if (copied) {
-      flashButtonLabel(button, "Copied");
+      flashButton(button);
     } else {
-      showNotice("error", "Clipboard unavailable", "Select the text manually and copy it from the field.");
+      showNotice("error", "Clipboard unavailable. Select the text and copy it manually.");
     }
   }
 
-  async function apiRequest(path, method, payload) {
-    const options = {
-      method: method || "GET",
+  /* ------------------------------------------------------------------ */
+  /* HTTP                                                                */
+  /* ------------------------------------------------------------------ */
+
+  function errorMessage(res) {
+    const data = res && res.data;
+    if (data && typeof data.error === "string" && data.error.trim()) {
+      return data.error.trim();
+    }
+    return "Request failed (HTTP " + res.status + ").";
+  }
+
+  async function apiFetch(path, options) {
+    const opts = options || {};
+    const method = opts.method || "GET";
+    const headers = Object.assign({ Accept: "application/json" }, opts.headers || {});
+    const init = {
+      method,
       credentials: "same-origin",
-      headers: {
-        Accept: "application/json"
-      }
+      cache: "no-store",
+      headers
     };
-    if (payload !== undefined) {
-      options.headers["Content-Type"] = "application/json";
-      options.body = JSON.stringify(payload);
+    if (method !== "GET" && method !== "HEAD") {
+      headers["Content-Type"] = "application/json";
+      if (opts.csrf !== false) {
+        headers["X-CSRF-Token"] = state.csrf;
+      }
+      init.body = JSON.stringify(opts.body === undefined ? {} : opts.body);
     }
 
     let response;
     try {
-      response = await fetch(path, options);
+      response = await fetch(path, init);
     } catch (_err) {
-      throw new Error("Check your network connection and try refreshing the page.");
+      throw new ApiError("Cannot reach the server. Check your connection and try again.", 0);
     }
 
-    const rawText = await response.text();
+    const text = response.status === 304 ? "" : await response.text();
     let data = null;
-    if (rawText) {
+    if (text) {
       try {
-        data = JSON.parse(rawText);
+        data = JSON.parse(text);
       } catch (_err) {
         data = null;
       }
     }
-
-    if (!response.ok) {
-      if (response.status === 401) throw new Error("Reload this page and sign in again.");
-      if (response.status === 409) throw new Error("The device or its permissions may have changed. Refresh and check before trying again.");
-      if (data && typeof data.error === "string" && data.error.trim()) {
-        throw new Error(data.error.trim());
-      }
-      throw new Error("Request failed (HTTP " + response.status + (response.statusText ? " " + response.statusText : "") + ").");
-    }
-
-    return data === null ? {} : data;
-  }
-
-  function normalizeRoad(raw) {
-    const membersRaw = Array.isArray(raw && raw.members) ? raw.members : [];
-    const members = membersRaw
-      .filter((m) => m && isValidSlot(Number(m.slot)))
-      .map((m) => {
-        const grantsRaw = Array.isArray(m.grants) ? m.grants : [];
-        const grants = Array.from(
-          new Set(
-            grantsRaw
-              .map((g) => Number(g))
-              .filter((g) => isValidSlot(g))
-          )
-        ).sort((a, b) => a - b);
-        return {
-          slot: Number(m.slot),
-          name: typeof m.name === "string" ? m.name : "",
-          public_key: typeof m.public_key === "string" ? m.public_key : "",
-          approved: Boolean(m.approved),
-          grants,
-          endpoint: typeof m.endpoint === "string" ? m.endpoint : ""
-        };
-      })
-      .sort((a, b) => a.slot - b.slot);
-
-    const invitedRaw = Array.isArray(raw && raw.invited) ? raw.invited : [];
-    const invited = Array.from(
-      new Set(
-        invitedRaw
-          .map((s) => Number(s))
-          .filter((s) => isValidSlot(s))
-      )
-    ).sort((a, b) => a - b);
-
     return {
-      id: raw && raw.id !== undefined && raw.id !== null ? String(raw.id) : "—",
-      version: raw && raw.version !== undefined && raw.version !== null ? String(raw.version) : "—",
-      hub: raw && typeof raw.hub === "string" ? raw.hub : "",
-      connectAll: raw?.policy === "all",
-      hub_key: raw && typeof raw.hub_key === "string" ? raw.hub_key : "",
-      members,
-      invited
+      ok: response.ok,
+      status: response.status,
+      data,
+      etag: response.headers.get("ETag") || ""
     };
   }
 
-  function getMemberMap(road) {
-    const map = new Map();
-    if (!road) {
-      return map;
+  async function postJson(path, body) {
+    const res = await apiFetch(path, { method: "POST", body });
+    if (res.status === 401) {
+      throw new ApiError("Your session expired. Sign in again.", 401);
     }
-    for (const m of road.members) {
-      map.set(m.slot, m);
+    if (!res.ok) {
+      throw new ApiError(errorMessage(res), res.status);
     }
-    return map;
+    return res.data && typeof res.data === "object" ? res.data : {};
   }
 
-  function hasGrant(member, peerSlot) {
-    return Boolean(member && member.grants.includes(peerSlot));
-  }
+  /* ------------------------------------------------------------------ */
+  /* Road normalization                                                  */
+  /* ------------------------------------------------------------------ */
 
-  function device(slot) {
-    return state.road?.members.find(m => m.slot === slot)?.name || "Device " + (slot + 1);
+  function normalizeRoad(raw) {
+    const src = raw && typeof raw === "object" ? raw : {};
+
+    const members = [];
+    const seenSlots = new Set();
+    const membersRaw = Array.isArray(src.members) ? src.members : [];
+    for (const item of membersRaw) {
+      if (!item || typeof item !== "object") {
+        continue;
+      }
+      const slot = Number(item.slot);
+      if (!isValidSlot(slot) || seenSlots.has(slot)) {
+        continue;
+      }
+      seenSlots.add(slot);
+
+      const grants = [];
+      const grantSet = new Set();
+      if (Array.isArray(item.grants)) {
+        for (const value of item.grants) {
+          const peer = Number(value);
+          if (isValidSlot(peer) && !grantSet.has(peer)) {
+            grantSet.add(peer);
+            grants.push(peer);
+          }
+        }
+      }
+      grants.sort((a, b) => a - b);
+
+      const expires = Number(item.expires);
+      members.push({
+        slot,
+        approved: item.approved === true,
+        connected: item.connected === true,
+        name: typeof item.name === "string" ? item.name : "",
+        expires: Number.isFinite(expires) && expires > 0 ? Math.floor(expires) : 0,
+        public_key: typeof item.public_key === "string" ? item.public_key : "",
+        endpoint: typeof item.endpoint === "string" ? item.endpoint : "",
+        grants
+      });
+    }
+    members.sort((a, b) => a.slot - b.slot);
+
+    const invited = [];
+    const invitedSet = new Set();
+    if (Array.isArray(src.invited)) {
+      for (const value of src.invited) {
+        const slot = Number(value);
+        if (isValidSlot(slot) && !invitedSet.has(slot)) {
+          invitedSet.add(slot);
+          invited.push(slot);
+        }
+      }
+    }
+    invited.sort((a, b) => a - b);
+
+    const now = Number(src.now);
+
+    return {
+      id: src.id === undefined || src.id === null ? "—" : String(src.id),
+      version: src.version === undefined || src.version === null ? "—" : String(src.version),
+      now: Number.isFinite(now) && now > 0 ? Math.floor(now) : Math.floor(Date.now() / 1000),
+      hub: typeof src.hub === "string" ? src.hub : "",
+      hub_key: typeof src.hub_key === "string" ? src.hub_key : "",
+      hub_online: src.hub_online === true,
+      presence_fresh: src.presence_fresh === true,
+      policy: src.policy === "all" ? "all" : "manual",
+      members,
+      invited
+    };
   }
 
   function nextAvailableSlot(road) {
     if (!road) {
       return 0;
     }
-    const used = new Set(road.members.map((m) => m.slot));
-    const invited = new Set(road.invited);
-    for (let s = 0; s <= MAX_SLOT; s += 1) {
-      if (!used.has(s) && !invited.has(s)) {
-        return s;
+    const used = new Set();
+    for (const member of road.members) {
+      used.add(member.slot);
+    }
+    for (const slot of road.invited) {
+      used.add(slot);
+    }
+    for (let slot = 0; slot <= MAX_SLOT; slot += 1) {
+      if (!used.has(slot)) {
+        return slot;
       }
     }
     return null;
@@ -285,179 +542,207 @@
       state.verifiedKeys.clear();
       return;
     }
-    const pendingBySlot = new Map();
-    for (const m of road.members) {
-      if (!m.approved) {
-        pendingBySlot.set(m.slot, m.public_key);
-      }
-    }
     for (const [slot, key] of Array.from(state.verifiedKeys.entries())) {
-      if (!pendingBySlot.has(slot) || pendingBySlot.get(slot) !== key) {
+      const member = memberBySlot(slot);
+      if (!member || member.approved || member.public_key !== key) {
         state.verifiedKeys.delete(slot);
       }
     }
   }
 
-  function resetAddress() {
-    state.slotEditedByUser = false;
-    document.getElementById("address-options").open = false;
-    els.unused.open = false;
-  }
-
-  function updateInviteSlotHint() {
-    const raw = els.inviteSlot.value.trim();
-    const slot = raw === "" ? NaN : Number(raw);
-    els.inviteSlotHint.classList.remove("is-warn", "is-error");
-
+  function pruneConfirm() {
     const road = state.road;
-    const taken = road?.members.some(m => m.slot === slot);
-    const replacing = road?.invited.includes(slot);
-    els.inviteSlotPreview.textContent = tunnelIp(slot);
-    els.inviteSubmit.disabled = !road || !isValidSlot(slot) || taken || state.busyKeys.has("invite");
-    els.inviteSubmit.textContent = replacing ? "Replace invitation" : "Create invitation";
-    if (!isValidSlot(slot) || taken) {
-      els.inviteSlotHint.textContent = taken ? "That address is already in use. Choose another." : "Choose an address number from 0 to 253.";
-      els.inviteSlotHint.classList.add("is-error");
-    } else if (replacing) {
-      els.inviteSlotHint.textContent = "The previous code for " + device(slot) + " will stop working.";
-      els.inviteSlotHint.classList.add("is-warn");
-    } else {
-      els.inviteSlotHint.textContent = "This computer will appear as " + device(slot) + " (" + tunnelIp(slot) + ").";
+    if (!road) {
+      state.confirmRemove.clear();
+      return;
+    }
+    for (const key of Array.from(state.confirmRemove)) {
+      const parts = key.split(":");
+      const kind = parts[0];
+      const slot = Number(parts[1]);
+      const member = memberBySlot(slot);
+      if (!member) {
+        state.confirmRemove.delete(key);
+        continue;
+      }
+      if (kind === "reject" && member.approved) {
+        state.confirmRemove.delete(key);
+      }
+      if (kind === "remove" && !member.approved) {
+        state.confirmRemove.delete(key);
+      }
     }
   }
 
-  function renderHeader() {
-    els.lastRefreshed.textContent = state.loading
-      ? "Refreshing…"
-      : formatTime(state.lastRefreshed);
-    els.refreshBtn.disabled = state.loading;
-    els.refreshBtn.textContent = state.loading ? "Refreshing…" : "Refresh";
+  function confirmKey(kind, member) {
+    return kind + ":" + String(member.slot) + ":" + member.public_key;
   }
 
-  function renderOverview() {
+  function isConfirming(kind, member) {
+    return state.confirmRemove.has(confirmKey(kind, member));
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Live status pill                                                    */
+  /* ------------------------------------------------------------------ */
+
+  function deriveLiveState() {
+    if (state.paused) {
+      return "paused";
+    }
+    if (state.healthy === true) {
+      return "live";
+    }
+    if (state.healthy === false) {
+      return "offline";
+    }
+    return "sync";
+  }
+
+  function renderLiveTime() {
+    setText(els.liveTime, formatClock(state.lastUpdated));
+  }
+
+  function renderLive() {
+    const live = deriveLiveState();
+    setAttr(els.livePill, "data-state", live);
+    setText(els.liveLabel, LIVE_LABELS[live]);
+    setAttr(els.livePill, "aria-label", live === "paused" ? "Resume live updates" : "Pause live updates");
+    renderLiveTime();
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Summary strip                                                       */
+  /* ------------------------------------------------------------------ */
+
+  function addMetric(container, value, label, withDot) {
+    const metric = el("span", "metric");
+    metric.appendChild(el("span", "metric-value", value));
+    metric.appendChild(el("span", "metric-label", label));
+    container.appendChild(metric);
+    if (withDot) {
+      const dot = el("span", "metric-dot", "·");
+      dot.setAttribute("aria-hidden", "true");
+      container.appendChild(dot);
+    }
+  }
+
+  function renderSummary() {
     const road = state.road;
     if (!road) {
-      els.roadId.textContent = "—";
-      els.roadVersion.textContent = "—";
-      els.roadCounts.textContent = "—";
-      els.hubEndpoint.textContent = "—";
-      els.copyHubBtn.hidden = true;
-      els.hubKey.textContent = "—";
-      els.copyHubKeyBtn.hidden = true;
+      if (changed("summary", "empty")) {
+        clearNode(els.summaryStrip);
+      }
+      return;
+    }
+    const approved = road.members.filter((m) => m.approved);
+    const online = approved.filter((m) => m.connected).length;
+    const pending = road.members.length - approved.length;
+    const signature = JSON.stringify([online, approved.length, pending, road.policy]);
+    if (!changed("summary", signature)) {
       return;
     }
 
-    els.roadId.textContent = road.id;
-    els.roadVersion.textContent = road.version;
-
-    const approvedCount = road.members.filter((m) => m.approved).length;
-    const pendingCount = road.members.length - approvedCount;
-    const invitations = road.invited.length;
-    els.roadCounts.textContent = `${approvedCount} approved · ${pendingCount} waiting for approval · ${invitations} unused invitation${invitations === 1 ? "" : "s"}`;
-
-    document.getElementById("up-command").textContent = "silphroad up " + road.hub.replace(/:51800$/, "");
-    document.getElementById("setup-key").textContent = road.hub_key;
-    if (road.hub) {
-      els.hubEndpoint.textContent = road.hub;
-      els.copyHubBtn.hidden = false;
-    } else {
-      els.hubEndpoint.textContent = "Not configured";
-      els.copyHubBtn.hidden = true;
+    clearNode(els.summaryStrip);
+    addMetric(els.summaryStrip, String(online), online === 1 ? "device online" : "devices online", true);
+    addMetric(els.summaryStrip, String(approved.length), "approved", true);
+    if (pending > 0) {
+      addMetric(els.summaryStrip, String(pending), pending === 1 ? "waiting" : "waiting", true);
     }
-
-    if (road.hub_key) {
-      els.hubKey.textContent = road.hub_key;
-      els.copyHubKeyBtn.hidden = false;
-    } else {
-      els.hubKey.textContent = "Not configured";
-      els.copyHubKeyBtn.hidden = true;
-    }
+    addMetric(
+      els.summaryStrip,
+      road.policy === "all" ? "Auto-connect" : "Manual approval",
+      "default policy",
+      false
+    );
   }
 
-  function renderInvitePanel() {
-    const road = state.road;
+  /* ------------------------------------------------------------------ */
+  /* Pending requests                                                    */
+  /* ------------------------------------------------------------------ */
 
-    if (!road) return;
-    const next = nextAvailableSlot(road);
-    const full = road.members.length > MAX_SLOT;
-    els.addDevice.disabled = full;
-    els.addDevice.textContent = full ? "Network full" : els.setup.hidden ? "Add device" : "Close setup";
-    els.addDevice.classList.toggle("btn-primary", els.setup.hidden);
-    els.addDevice.classList.toggle("btn-outline", !els.setup.hidden);
-    els.addDevice.setAttribute("aria-expanded", String(!els.setup.hidden));
-    els.inviteForm.hidden = !!state.issuedInvite || (next === null && !state.slotEditedByUser);
-    if (next === null && !full) els.unused.open = true;
-    els.unused.hidden = !!state.issuedInvite || !road.invited.length;
-    if (!state.slotEditedByUser) els.inviteSlot.value = next ?? "";
-    updateInviteSlotHint();
-    els.issuedCard.hidden = !state.issuedInvite;
-    els.issuedCommand.textContent = state.issuedInvite?.command ?? "";
-    els.issuedInvitation.textContent = state.issuedInvite?.invitation ?? "";
-    if (state.issuedInvite) {
-      els.issuedCardTitle.textContent = "Set up " + device(state.issuedInvite.slot);
-    } else {
-      for (const details of els.issuedCard.querySelectorAll("details")) details.open = false;
-    }
-    clearNode(els.invitedSlotsList);
-    for (const slot of road.invited) {
-      const chip = el("span", "slot-chip");
-      chip.appendChild(el("span", "mono", device(slot) + " · " + tunnelIp(slot)));
-      const reissueBtn = el("button", "slot-chip-btn ph ph-select", "Select");
-      reissueBtn.type = "button";
-      reissueBtn.addEventListener("click", () => {
-        state.slotEditedByUser = true;
-        els.inviteForm.hidden = false;
-        document.getElementById("address-options").open = true;
-        els.inviteSlot.value = String(slot);
-        updateInviteSlotHint();
-        els.inviteSlot.focus();
-      });
-      chip.appendChild(reissueBtn);
-      els.invitedSlotsList.appendChild(chip);
-    }
+  function canApprove(member) {
+    return (
+      Boolean(member.public_key) &&
+      state.verifiedKeys.get(member.slot) === member.public_key &&
+      !state.busyKeys.has("approve:" + String(member.slot))
+    );
   }
 
-  function renderPendingPanel() {
+  function renderPending() {
     const road = state.road;
+    const pending = road ? road.members.filter((m) => !m.approved) : [];
+    els.pendingSection.hidden = pending.length === 0;
+
+    const signature = JSON.stringify([
+      road ? road.policy : "",
+      pending.map((m) => [
+        m.slot,
+        m.name,
+        m.public_key,
+        m.expires,
+        state.verifiedKeys.get(m.slot) === m.public_key,
+        isConfirming("reject", m),
+        state.busyKeys.has("approve:" + String(m.slot)),
+        state.busyKeys.has("reject:" + String(m.slot))
+      ])
+    ]);
+    if (!changed("pending", signature)) {
+      return;
+    }
+
+    const focusKey = focusedKey();
     clearNode(els.pendingList);
 
-    const pending = road ? road.members.filter(m => !m.approved) : [];
-    els.pending.hidden = !pending.length;
-
     for (const member of pending) {
-      const card = el("article", "pending-card");
+      const card = el("div", "request");
 
-      const top = el("div", "pending-card-top");
-      const title = el("div", "slot-title");
-      title.appendChild(el("span", "slot-tag", device(member.slot)));
-      title.appendChild(el("span", "mono", tunnelIp(member.slot)));
-      top.appendChild(title);
-      card.appendChild(top);
+      const head = el("div", "request-head");
+      const ident = el("div", "request-ident");
+      ident.appendChild(el("span", "request-name", displayName(member)));
+      ident.appendChild(el("span", "request-ip mono", tunnelIp(member.slot)));
+      head.appendChild(ident);
+      if (member.expires > 0) {
+        const expiry = el("span", "request-expiry");
+        expiry.dataset.expires = String(member.expires);
+        const expired = member.expires - serverNow() <= 0;
+        expiry.classList.toggle("is-expired", expired);
+        expiry.textContent = expiryText(member.expires);
+        head.appendChild(expiry);
+      }
+      card.appendChild(head);
 
-      const keyBox = el("div", "key-box");
-      const keyLabelRow = el("div", "key-box-label");
-      keyLabelRow.appendChild(el("span", null, "Public key"));
-      const copyBtn = el("button", "btn btn-ghost ph ph-copy", "Copy key");
-      copyBtn.type = "button";
-      copyBtn.addEventListener("click", () => copyText(member.public_key, copyBtn));
-      keyLabelRow.appendChild(copyBtn);
-      keyBox.appendChild(keyLabelRow);
-      keyBox.appendChild(el("code", "mono-value key-value", member.public_key || "—"));
-      card.appendChild(keyBox);
+      const keyRow = el("div", "key-row");
+      const keyText = el("code", "key-text mono pubkey", member.public_key || "No public key recorded");
+      keyRow.appendChild(keyText);
+      const copyKeyBtn = el("button", "btn btn-textured ph ph-copy", "Copy key");
+      copyKeyBtn.type = "button";
+      copyKeyBtn.dataset.key = "copy-pending:" + String(member.slot);
+      copyKeyBtn.addEventListener("click", () => copyText(member.public_key, copyKeyBtn));
+      keyRow.appendChild(copyKeyBtn);
+      card.appendChild(keyRow);
 
-      if (road.connectAll) card.appendChild(el("p", null, "Approval allows connections to every approved device."));
-      const verifyRow = el("div", "verify-row");
-      const checkLabel = el("label", "verify-check");
+      const actions = el("div", "request-actions");
+      const check = el("label", "check");
       const checkbox = document.createElement("input");
       checkbox.type = "checkbox";
       checkbox.checked = state.verifiedKeys.get(member.slot) === member.public_key;
+      checkbox.dataset.key = "verify:" + String(member.slot);
+      const checkText = el("span", null, "I checked the entire key matches the device.");
+      check.appendChild(checkbox);
+      check.appendChild(checkText);
+      actions.appendChild(check);
 
-      const approveKey = "approve:" + member.slot;
-      const isBusy = state.busyKeys.has(approveKey);
+      const buttons = el("div", "request-buttons");
 
-      const approveBtn = el("button", "btn btn-primary ph ph-approve", isBusy ? "Approving…" : "Approve device");
+      const busyApprove = state.busyKeys.has("approve:" + String(member.slot));
+      const busyReject = state.busyKeys.has("reject:" + String(member.slot));
+
+      const approveBtn = el("button", "btn btn-gold ph ph-approve", busyApprove ? "Approving…" : "Approve");
       approveBtn.type = "button";
-      approveBtn.disabled = isBusy || !checkbox.checked || !member.public_key;
+      approveBtn.dataset.key = "approve:" + String(member.slot);
+      approveBtn.disabled = !canApprove(member);
+      approveBtn.addEventListener("click", () => approveDevice(member));
 
       checkbox.addEventListener("change", () => {
         if (checkbox.checked) {
@@ -465,53 +750,563 @@
         } else {
           state.verifiedKeys.delete(member.slot);
         }
-        approveBtn.disabled = state.busyKeys.has(approveKey) || !checkbox.checked || !member.public_key;
+        approveBtn.disabled = !canApprove(member);
       });
 
-      approveBtn.addEventListener("click", () => handleApprove(member.slot, member.public_key));
+      buttons.appendChild(approveBtn);
 
-      checkLabel.appendChild(checkbox);
-      checkLabel.appendChild(el("span", null, "I checked the entire key and it matches."));
-      verifyRow.appendChild(checkLabel);
-      verifyRow.appendChild(approveBtn);
-      card.appendChild(verifyRow);
+      if (isConfirming("reject", member)) {
+        const confirmBtn = el("button", "btn btn-danger", busyReject ? "Rejecting…" : "Confirm reject");
+        confirmBtn.type = "button";
+        confirmBtn.dataset.key = "reject-yes:" + String(member.slot);
+        confirmBtn.disabled = busyReject;
+        confirmBtn.addEventListener("click", () => rejectDevice(member));
+        buttons.appendChild(confirmBtn);
 
+        const cancelBtn = el("button", "btn btn-quiet", "Cancel");
+        cancelBtn.type = "button";
+        cancelBtn.dataset.key = "reject-no:" + String(member.slot);
+        cancelBtn.addEventListener("click", () => {
+          state.confirmRemove.delete(confirmKey("reject", member));
+          renderPending();
+        });
+        buttons.appendChild(cancelBtn);
+      } else {
+        const rejectBtn = el("button", "btn btn-danger", "Reject");
+        rejectBtn.type = "button";
+        rejectBtn.dataset.key = "reject:" + String(member.slot);
+        rejectBtn.disabled = busyReject || busyApprove;
+        rejectBtn.addEventListener("click", () => {
+          state.confirmRemove.add(confirmKey("reject", member));
+          renderPending();
+        });
+        buttons.appendChild(rejectBtn);
+      }
+
+      actions.appendChild(buttons);
+      card.appendChild(actions);
       els.pendingList.appendChild(card);
     }
+
+    restoreFocus(els.pendingList, focusKey);
   }
 
-  function renderMatrix() {
-    const road = state.road;
-    clearNode(els.matrixContainer);
+  /* ------------------------------------------------------------------ */
+  /* Add device panel                                                    */
+  /* ------------------------------------------------------------------ */
 
-    if (!road || road.members.length < 2) {
-      els.matrixDetails.hidden = true;
+  function resetAddressState() {
+    state.slotEditedByUser = false;
+    els.addressOptions.open = false;
+  }
+
+  function setAddOpen(open, mode) {
+    state.addOpen = open;
+    if (mode) {
+      state.addMode = mode === "invite" ? "invite" : "quick";
+    }
+    if (!open) {
+      resetAddressState();
+    }
+    renderAddPanel();
+  }
+
+  function setAddMode(mode) {
+    state.addMode = mode === "invite" ? "invite" : "quick";
+    renderAddPanel();
+  }
+
+  function updateInviteHint() {
+    const raw = els.inviteSlot.value.trim();
+    const slot = raw === "" ? NaN : Number(raw);
+    const road = state.road;
+    const valid = isValidSlot(slot);
+    const member = valid ? memberBySlot(slot) : null;
+    const taken = Boolean(member);
+    const replacing = Boolean(valid && road && road.invited.indexOf(slot) !== -1);
+    const busy = state.busyKeys.has("invite");
+
+    setText(els.inviteSlotPreview, valid ? tunnelIp(slot) : "—");
+    els.inviteSlotHint.classList.toggle("is-error", !valid || taken);
+    els.inviteSlotHint.classList.toggle("is-warn", valid && !taken && replacing);
+
+    if (!valid) {
+      setText(els.inviteSlotHint, "Choose an address number from 0 to 253.");
+    } else if (taken) {
+      setText(els.inviteSlotHint, "That address already belongs to " + displayName(member) + ". Choose another.");
+    } else if (replacing) {
+      setText(
+        els.inviteSlotHint,
+        "This replaces the invitation for " + nameForSlot(slot) + ". The previous code stops working."
+      );
+    } else {
+      setText(els.inviteSlotHint, "This computer will appear as " + nameForSlot(slot) + " (" + tunnelIp(slot) + ").");
+    }
+
+    els.inviteSubmit.disabled = !road || !valid || taken || busy;
+    setText(els.inviteSubmit, busy ? "Generating…" : replacing ? "Replace invitation" : "Generate invitation");
+  }
+
+  function renderAddPanel() {
+    const road = state.road;
+    const full = Boolean(road && road.members.length > MAX_SLOT);
+    els.addDeviceBtn.disabled = full;
+    setText(els.addDeviceBtn, full ? "Network full" : "Add device");
+    setAttr(els.addDeviceBtn, "aria-expanded", String(state.addOpen));
+
+    els.addPanel.hidden = !state.addOpen;
+    if (!state.addOpen) {
+      changed("add", "closed");
       return;
     }
 
-    els.matrixDetails.hidden = false;
-    if (!els.matrixDetails.open) return;
+    const issued = state.issuedInvite;
+    const next = nextAvailableSlot(road);
+    const signature = JSON.stringify([
+      state.addMode,
+      state.slotEditedByUser,
+      state.busyKeys.has("invite"),
+      road ? road.hub : "",
+      road ? road.hub_key : "",
+      next,
+      road ? road.invited : [],
+      road ? road.members.length : 0,
+      issued ? [issued.slot, issued.command.length, issued.invitation.length] : null
+    ]);
+    if (!changed("add", signature)) {
+      return;
+    }
+
+    const inviteMode = state.addMode === "invite";
+    els.modeQuick.setAttribute("aria-selected", String(!inviteMode));
+    els.modeQuick.tabIndex = inviteMode ? -1 : 0;
+    els.modeInvite.setAttribute("aria-selected", String(inviteMode));
+    els.modeInvite.tabIndex = inviteMode ? 0 : -1;
+    els.quickPanel.hidden = inviteMode;
+    els.invitePanel.hidden = !inviteMode;
+
+    // Quick setup
+    const hubHost = road && road.hub ? road.hub.replace(/:51800$/, "") : "";
+    setText(
+      els.setupCommand,
+      "chmod +x silphroad\nsudo ./silphroad install\nsilphroad up " + (hubHost || "<hub-address>")
+    );
+    setText(els.setupKey, road && road.hub_key ? road.hub_key : "Not configured");
+
+    // One-time invitation
+    els.inviteForm.hidden = Boolean(issued);
+    els.issuedCard.hidden = !issued;
+
+    if (!state.slotEditedByUser) {
+      els.inviteSlot.value = next === null ? "" : String(next);
+    }
+    updateInviteHint();
+
+    const invited = road ? road.invited : [];
+    els.unused.hidden = Boolean(issued) || invited.length === 0;
+    clearNode(els.invitedSlotsList);
+    for (const slot of invited) {
+      const chip = el("span", "slot-chip");
+      chip.appendChild(el("span", "mono", nameForSlot(slot) + " · " + tunnelIp(slot)));
+      const replaceBtn = el("button", "chip-btn ph ph-select", "Replace");
+      replaceBtn.type = "button";
+      replaceBtn.dataset.key = "chip:" + String(slot);
+      replaceBtn.title = "Replace the invitation for " + nameForSlot(slot);
+      replaceBtn.addEventListener("click", () => {
+        state.slotEditedByUser = true;
+        els.addressOptions.open = true;
+        els.inviteSlot.value = String(slot);
+        updateInviteHint();
+        els.inviteSlot.focus();
+        els.inviteSlot.select();
+      });
+      chip.appendChild(replaceBtn);
+      els.invitedSlotsList.appendChild(chip);
+    }
+
+    if (issued) {
+      setText(els.issuedTitle, "Set up " + nameForSlot(issued.slot));
+      setText(els.issuedCommand, issued.command);
+      setText(els.issuedInvitation, issued.invitation);
+    } else {
+      setText(els.issuedTitle, "");
+      setText(els.issuedCommand, "");
+      setText(els.issuedInvitation, "");
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Devices roster                                                      */
+  /* ------------------------------------------------------------------ */
+
+  function matchesFilters(member) {
+    if (state.statusFilter === "online" && !member.connected) {
+      return false;
+    }
+    if (state.statusFilter === "offline" && member.connected) {
+      return false;
+    }
+    const query = state.filterText.trim().toLowerCase();
+    if (!query) {
+      return true;
+    }
+    const haystack = [
+      displayName(member),
+      "slot " + String(member.slot),
+      tunnelIp(member.slot),
+      member.endpoint,
+      member.public_key
+    ]
+      .join(" ")
+      .toLowerCase();
+    return haystack.indexOf(query) !== -1;
+  }
+
+  function peerSummary(member, approved) {
+    const mutual = [];
+    const outgoing = [];
+    const incoming = [];
+    for (const peer of approved) {
+      if (peer.slot === member.slot) {
+        continue;
+      }
+      const forward = hasGrant(member, peer.slot);
+      const reverse = hasGrant(peer, member.slot);
+      const name = displayName(peer);
+      if (forward && reverse) {
+        mutual.push(name);
+      } else if (forward) {
+        outgoing.push(name);
+      } else if (reverse) {
+        incoming.push(name);
+      }
+    }
+    const parts = [];
+    if (mutual.length) {
+      parts.push(mutual.join(", ") + " mutual");
+    }
+    if (outgoing.length) {
+      parts.push("out to " + outgoing.join(", "));
+    }
+    if (incoming.length) {
+      parts.push("in from " + incoming.join(", "));
+    }
+    return parts.length ? parts.join(" · ") : "No connections configured";
+  }
+
+  function renderRoster() {
+    const road = state.road;
+    const approved = road ? road.members.filter((m) => m.approved) : [];
+
+    els.devicesToolbar.hidden = approved.length === 0;
+
+    const signature = JSON.stringify([
+      state.filterText,
+      state.statusFilter,
+      state.savingAccess,
+      Array.from(state.expanded).sort(),
+      Array.from(state.confirmRemove).sort(),
+      approved.map((m) => [
+        m.slot,
+        m.name,
+        m.connected,
+        m.endpoint,
+        m.public_key,
+        m.grants,
+        m.approved,
+        state.busyKeys.has("remove:" + String(m.slot))
+      ])
+    ]);
+    if (!changed("roster", signature)) {
+      return;
+    }
+
+    const focusKey = focusedKey();
+    clearNode(els.rosterList);
+
+    if (!road) {
+      els.rosterList.appendChild(el("p", "empty-state", "Loading devices…"));
+      return;
+    }
+    if (!approved.length) {
+      els.rosterList.appendChild(
+        el(
+          "p",
+          "empty-state",
+          road.members.length
+            ? "Approve a waiting device above to add it to your network."
+            : "Choose Add device to bring your first Linux computer online."
+        )
+      );
+      return;
+    }
+
+    const visible = approved.filter(matchesFilters);
+    if (!visible.length) {
+      els.rosterList.appendChild(el("p", "empty-state", "No devices match your search or filter."));
+      return;
+    }
+
+    for (const member of visible) {
+      const row = el("div", "device");
+
+      const header = el("div", "device-row");
+      const dot = el("span", "status-dot" + (member.connected ? " is-online" : ""));
+      dot.setAttribute("aria-hidden", "true");
+      header.appendChild(dot);
+
+      const ident = el("div", "device-ident");
+      ident.appendChild(el("span", "device-name", displayName(member)));
+      ident.appendChild(el("span", "device-ip mono", tunnelIp(member.slot)));
+      header.appendChild(ident);
+
+      header.appendChild(
+        el("span", "device-state" + (member.connected ? " is-online" : ""), member.connected ? "Online" : "Offline")
+      );
+      header.appendChild(el("div", "device-peers", peerSummary(member, approved)));
+
+      const expanded = state.expanded.has(member.slot);
+      const manageBtn = el("button", "btn btn-textured ph ph-manage", expanded ? "Close" : "Manage");
+      manageBtn.type = "button";
+      manageBtn.dataset.key = "manage:" + String(member.slot);
+      manageBtn.setAttribute("aria-expanded", String(expanded));
+      manageBtn.setAttribute("aria-controls", "device-drawer-" + String(member.slot));
+      manageBtn.setAttribute("aria-label", (expanded ? "Close" : "Manage") + " " + displayName(member));
+      manageBtn.addEventListener("click", () => {
+        if (expanded) {
+          state.expanded.delete(member.slot);
+        } else {
+          state.expanded.add(member.slot);
+        }
+        renderRoster();
+      });
+      header.appendChild(manageBtn);
+      row.appendChild(header);
+
+      if (expanded) {
+        row.appendChild(buildDrawer(member, approved));
+      }
+
+      els.rosterList.appendChild(row);
+    }
+
+    restoreFocus(els.rosterList, focusKey);
+  }
+
+  function buildDrawer(member, approved) {
+    const drawer = el("div", "device-drawer");
+    drawer.id = "device-drawer-" + String(member.slot);
+
+    const peers = approved.filter((peer) => peer.slot !== member.slot);
+    if (!peers.length) {
+      drawer.appendChild(el("p", "drawer-empty", "Approve another device to set up a connection."));
+    } else {
+      const list = el("div", "peer-list");
+      for (const peer of peers) {
+        const forward = hasGrant(member, peer.slot);
+        const reverse = hasGrant(peer, member.slot);
+        const row = el("div", "peer-row");
+
+        const ident = el("div", "peer-ident");
+        ident.appendChild(el("span", "peer-name", displayName(peer)));
+        ident.appendChild(el("span", "peer-ip mono", tunnelIp(peer.slot)));
+        row.appendChild(ident);
+
+        let stateClass = "";
+        let label = "Blocked";
+        let description = "No connection between " + displayName(member) + " and " + displayName(peer) + ".";
+        if (forward && reverse) {
+          stateClass = " is-mutual";
+          label = "Allowed";
+          description = displayName(member) + " and " + displayName(peer) + " can reach each other.";
+        } else if (forward) {
+          stateClass = " is-oneway";
+          label = "One-way";
+          description = displayName(member) + " can reach " + displayName(peer) + " only.";
+        } else if (reverse) {
+          stateClass = " is-oneway";
+          label = "One-way";
+          description = displayName(peer) + " can reach " + displayName(member) + " only.";
+        }
+
+        const toggle = el("button", "toggle" + stateClass, label);
+        toggle.type = "button";
+        toggle.dataset.key = "peer:" + String(member.slot) + ":" + String(peer.slot);
+        toggle.title = description;
+        toggle.setAttribute("aria-label", description + " Click to " + (forward && reverse ? "block." : "allow both directions."));
+        toggle.disabled = state.savingAccess;
+        toggle.addEventListener("click", () => {
+          const enable = !(forward && reverse);
+          setAccess([[member, peer], [peer, member]], enable);
+        });
+        row.appendChild(toggle);
+
+        list.appendChild(row);
+      }
+      drawer.appendChild(list);
+    }
+
+    const meta = el("div", "device-meta");
+
+    const keyItem = el("div", "meta-item is-grow");
+    keyItem.appendChild(el("span", "meta-label", "Public key"));
+    keyItem.appendChild(el("code", "meta-value mono pubkey", member.public_key || "—"));
+    if (member.public_key) {
+      const copyBtn = el("button", "btn btn-quiet ph ph-copy", "Copy");
+      copyBtn.type = "button";
+      copyBtn.dataset.key = "copy-device:" + String(member.slot);
+      copyBtn.addEventListener("click", () => copyText(member.public_key, copyBtn));
+      keyItem.appendChild(copyBtn);
+    }
+    meta.appendChild(keyItem);
+
+    const endpointItem = el("div", "meta-item");
+    endpointItem.appendChild(el("span", "meta-label", "Endpoint"));
+    endpointItem.appendChild(el("code", "meta-value mono", member.endpoint || "None recorded"));
+    meta.appendChild(endpointItem);
+
+    const actions = el("div", "meta-actions");
+    const busyRemove = state.busyKeys.has("remove:" + String(member.slot));
+    if (isConfirming("remove", member)) {
+      const confirmBtn = el("button", "btn btn-danger", busyRemove ? "Removing…" : "Confirm remove");
+      confirmBtn.type = "button";
+      confirmBtn.dataset.key = "remove-yes:" + String(member.slot);
+      confirmBtn.disabled = busyRemove;
+      confirmBtn.addEventListener("click", () => removeDevice(member));
+      actions.appendChild(confirmBtn);
+
+      const cancelBtn = el("button", "btn btn-quiet", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.dataset.key = "remove-no:" + String(member.slot);
+      cancelBtn.addEventListener("click", () => {
+        state.confirmRemove.delete(confirmKey("remove", member));
+        renderRoster();
+      });
+      actions.appendChild(cancelBtn);
+    } else {
+      const removeBtn = el("button", "btn btn-danger", "Remove device");
+      removeBtn.type = "button";
+      removeBtn.dataset.key = "remove:" + String(member.slot);
+      removeBtn.disabled = busyRemove;
+      removeBtn.addEventListener("click", () => {
+        state.confirmRemove.add(confirmKey("remove", member));
+        renderRoster();
+      });
+      actions.appendChild(removeBtn);
+    }
+    meta.appendChild(actions);
+
+    drawer.appendChild(meta);
+    return drawer;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Permissions                                                         */
+  /* ------------------------------------------------------------------ */
+
+  function renderPermissions() {
+    const road = state.road;
+    const policy = road ? road.policy : "manual";
+    setAttr(els.policySwitch, "aria-checked", String(policy === "all"));
+    setAttr(els.policySwitch, "aria-disabled", String(state.savingPolicy));
+    els.policySwitch.disabled = state.savingPolicy;
+    setText(els.policyLabel, policy === "all" ? "Auto-connect" : "Manual approval");
+
+    const mutual = state.matrixMode === "mutual";
+    setAttr(els.matrixMutual, "aria-pressed", String(mutual));
+    setAttr(els.matrixDirected, "aria-pressed", String(!mutual));
+    setText(
+      els.matrixHint,
+      mutual
+        ? "Mutual mode toggles both directions at once. Switch to Directed to edit one direction at a time."
+        : "Directed mode edits one direction at a time, from the row device to the column device."
+    );
+
+    renderMatrix();
+  }
+
+  function matrixCellMeta(viewer, peer, forward, reverse) {
+    const from = displayName(viewer);
+    const to = displayName(peer);
+    if (forward && reverse) {
+      return {
+        className: "matrix-cell-btn is-mutual ph ph-mutual",
+        title: from + " and " + to + " can reach each other."
+      };
+    }
+    if (forward) {
+      return {
+        className: "matrix-cell-btn is-oneway ph ph-directed",
+        title: from + " can reach " + to + " only."
+      };
+    }
+    if (reverse) {
+      return {
+        className: "matrix-cell-btn is-oneway ph ph-directed",
+        title: to + " can reach " + from + " only."
+      };
+    }
+    return {
+      className: "matrix-cell-btn is-none ph ph-none",
+      title: "No connection between " + from + " and " + to + "."
+    };
+  }
+
+  function renderMatrix() {
+    if (state.activeTab !== "permissions") {
+      changed("matrix", "inactive");
+      return;
+    }
+    const road = state.road;
+    const devices = road ? road.members.filter((m) => m.approved) : [];
+
+    const signature = JSON.stringify([
+      state.matrixMode,
+      state.savingAccess,
+      devices.map((m) => [m.slot, m.name, m.grants])
+    ]);
+    if (!changed("matrix", signature)) {
+      return;
+    }
+
+    const focusKey = focusedKey();
+    clearNode(els.matrixContainer);
+
+    if (devices.length < 2) {
+      els.matrixContainer.appendChild(
+        el("p", "empty-state", "Approve at least two devices to edit connections between them.")
+      );
+      return;
+    }
+
     const table = el("table", "matrix-table");
     const thead = document.createElement("thead");
     const headRow = document.createElement("tr");
-    headRow.appendChild(el("th", null, "Viewer \\ Peer"));
 
-    for (const peer of road.members) {
-      const th = el("th", null, "S" + peer.slot);
-      th.title = "Peer Slot " + peer.slot + " (" + tunnelIp(peer.slot) + ")";
+    const corner = document.createElement("th");
+    corner.appendChild(el("span", "matrix-label", "Device"));
+    headRow.appendChild(corner);
+
+    for (const peer of devices) {
+      const th = document.createElement("th");
+      th.appendChild(el("span", "matrix-label", displayName(peer)));
+      th.title = displayName(peer) + " · " + tunnelIp(peer.slot);
       headRow.appendChild(th);
     }
     thead.appendChild(headRow);
     table.appendChild(thead);
 
     const tbody = document.createElement("tbody");
-    for (const viewer of road.members) {
+    const fragment = document.createDocumentFragment();
+
+    for (const viewer of devices) {
       const tr = document.createElement("tr");
-      const rowHead = el("th", null, "S" + viewer.slot + (viewer.approved ? "" : " *"));
-      rowHead.title = "Viewer Slot " + viewer.slot + " (" + tunnelIp(viewer.slot) + ")" + (viewer.approved ? "" : " — pending approval");
+      const rowHead = document.createElement("th");
+      rowHead.appendChild(el("span", "matrix-label", displayName(viewer)));
+      rowHead.title = displayName(viewer) + " · " + tunnelIp(viewer.slot);
       tr.appendChild(rowHead);
 
-      for (const peer of road.members) {
+      for (const peer of devices) {
         const td = document.createElement("td");
         if (viewer.slot === peer.slot) {
           td.className = "matrix-self";
@@ -519,345 +1314,951 @@
         } else {
           const forward = hasGrant(viewer, peer.slot);
           const reverse = hasGrant(peer, viewer.slot);
-          const isBusy = state.savingAccess;
-
+          const meta = matrixCellMeta(viewer, peer, forward, reverse);
           const btn = document.createElement("button");
           btn.type = "button";
-          btn.disabled = isBusy;
-          if (forward && reverse) {
-            btn.className = "matrix-cell-btn is-mutual ph ph-mutual";
-            btn.title = "Mutual grant between Slot " + viewer.slot + " and Slot " + peer.slot + ". Click to revoke " + viewer.slot + " → " + peer.slot + ".";
-          } else if (forward) {
-            btn.className = "matrix-cell-btn is-oneway ph ph-directed";
-            btn.title = "One-way grant: Slot " + viewer.slot + " → Slot " + peer.slot + " only. Click to revoke.";
-          } else {
-            btn.className = "matrix-cell-btn is-none ph ph-none";
-            btn.title = "No grant from Slot " + viewer.slot + " to Slot " + peer.slot + ". Click to grant.";
-          }
-          btn.setAttribute("aria-label", btn.title);
-          btn.addEventListener("click", () => changeAccess([[viewer, peer]], !forward));
+          btn.className = meta.className;
+          btn.title = meta.title;
+          btn.setAttribute("aria-label", meta.title);
+          btn.disabled = state.savingAccess;
+          btn.dataset.row = String(viewer.slot);
+          btn.dataset.col = String(peer.slot);
+          btn.dataset.key = "m:" + String(viewer.slot) + ":" + String(peer.slot);
           td.appendChild(btn);
         }
         tr.appendChild(td);
       }
-      tbody.appendChild(tr);
+      fragment.appendChild(tr);
     }
 
+    tbody.appendChild(fragment);
     table.appendChild(tbody);
     els.matrixContainer.appendChild(table);
+    restoreFocus(els.matrixContainer, focusKey);
   }
 
-  function matchesFilter(member) {
-    const q = state.filterText.trim().toLowerCase();
-    if (!q) {
-      return true;
-    }
-    const haystack = [
-      device(member.slot),
-      "slot " + member.slot,
-      tunnelIp(member.slot),
-      member.public_key,
-      member.endpoint
-    ]
-      .join(" ")
-      .toLowerCase();
-    return haystack.includes(q);
-  }
+  /* ------------------------------------------------------------------ */
+  /* Network                                                             */
+  /* ------------------------------------------------------------------ */
 
-  function renderRoster() {
+  function renderNetwork() {
     const road = state.road;
-    clearNode(els.rosterList);
-
     if (!road) {
-      els.rosterList.appendChild(el("p", "empty-state", "Loading devices…"));
+      setText(els.roadId, "—");
+      setText(els.roadVersion, "—");
+      setText(els.hubStatus, "—");
+      els.hubStatus.removeAttribute("data-state");
+      setText(els.hubEndpoint, "—");
+      els.copyHubBtn.hidden = true;
+      setText(els.hubKey, "—");
+      els.copyHubKeyBtn.hidden = true;
+      setText(els.netPolicy, "—");
+      setText(els.netInvited, "—");
       return;
     }
 
-    const approved = road.members.filter(m => m.approved);
-    els.rosterSearch.hidden = !approved.length;
-    if (!approved.length) {
-      els.rosterList.appendChild(el("p", "empty-state", road.members.length
-        ? "Approve a device above to get started."
-        : "Choose Add device to invite your first Linux computer."));
-      return;
-    }
-    const filtered = approved.filter(matchesFilter);
-    if (!filtered.length) {
-      els.rosterList.appendChild(el("p", "empty-state", "No devices match your search."));
-      return;
-    }
+    setText(els.roadId, road.id);
+    setText(els.roadVersion, road.version);
 
-    const bySlot = getMemberMap(road);
+    const hubState = road.hub_online ? "online" : "offline";
+    setAttr(els.hubStatus, "data-state", hubState);
+    setText(
+      els.hubStatus,
+      road.hub_online ? (road.presence_fresh ? "Online" : "Online · refreshing") : "Offline"
+    );
 
-    for (const member of filtered) {
-      const card = el("article", "member-card");
+    setText(els.hubEndpoint, road.hub || "Not configured");
+    els.copyHubBtn.hidden = !road.hub;
 
-      const header = el("div", "member-card-header");
-      const ident = el("div", "member-ident");
-      ident.appendChild(el("span", "slot-tag", device(member.slot)));
-      ident.appendChild(el("span", "mono", tunnelIp(member.slot)));
-      const count = member.grants.filter(slot => {
-        const peer = bySlot.get(slot);
-        return peer?.approved && hasGrant(peer, member.slot);
-      }).length;
-      ident.appendChild(el("span", "badge badge-neutral", count + (count === 1 ? " allowed connection" : " allowed connections")));
-      const expanded = state.expanded.has(member.slot);
-      const toggle = el("button", "btn btn-outline ph ph-manage", expanded ? "Close" : "Manage");
-      toggle.setAttribute("aria-expanded", String(expanded));
-      toggle.setAttribute("aria-label", toggle.textContent + " " + device(member.slot));
-      toggle.addEventListener("click", () => {
-        if (expanded) state.expanded.delete(member.slot);
-        else state.expanded.add(member.slot);
-        renderRoster();
-        els.rosterList.children[filtered.indexOf(member)].querySelector("button").focus();
-      });
-      header.append(ident, toggle);
-      card.appendChild(header);
-      els.rosterList.appendChild(card);
-      if (!expanded) continue;
+    setText(els.hubKey, road.hub_key || "Not configured");
+    els.copyHubKeyBtn.hidden = !road.hub_key;
 
-      const body = el("div", "member-body");
-      card.appendChild(body);
-      body.appendChild(el("h3", null, "Which devices can connect to " + device(member.slot) + "?"));
-      if (approved.length === 1) {
-        body.appendChild(el("p", "empty-inline", "Add and approve another device to allow a connection."));
-      }
-      for (const peer of approved) {
-        if (peer === member) continue;
-        const forward = hasGrant(member, peer.slot);
-        const reverse = hasGrant(peer, member.slot);
-        const row = el("div", "connection");
-        row.appendChild(el("span", null, device(peer.slot) + " · " + tunnelIp(peer.slot)));
-        const actions = el("div", "peer-actions");
-        if (forward !== reverse) actions.appendChild(el("span", "badge badge-pending", "Incomplete permission"));
-        const action = enable => {
-          const button = el("button", enable ? "btn btn-outline ph ph-link" : "btn btn-danger-outline ph ph-unlink",
-            enable ? "Allow connection" : "Remove access");
-          button.disabled = state.savingAccess;
-          button.addEventListener("click", () => changeAccess([[member, peer], [peer, member]], enable));
-          actions.appendChild(button);
-        };
-        if (!forward || !reverse) action(true);
-        if (forward || reverse) action(false);
-        row.appendChild(actions);
-        body.appendChild(row);
-      }
-      const details = el("details");
-      details.appendChild(el("summary", null, "Device details"));
-      body.appendChild(details);
-      const metaGrid = el("div", "member-meta-grid");
+    setText(
+      els.netPolicy,
+      road.policy === "all"
+        ? "Auto-connect — newly approved devices reach every approved device"
+        : "Manual approval — connections are granted one at a time"
+    );
 
-      const epBox = el("div", "meta-box");
-      const epLabel = el("div", "meta-box-label");
-      epLabel.appendChild(el("span", null, "Registered address · slot " + member.slot));
-      epBox.appendChild(epLabel);
-      epBox.appendChild(el("code", "mono-value", member.endpoint || "None recorded"));
-      metaGrid.appendChild(epBox);
-
-      const keyBox = el("div", "meta-box");
-      const keyLabel = el("div", "meta-box-label");
-      keyLabel.appendChild(el("span", null, "Public Key"));
-      if (member.public_key) {
-        const copyKeyBtn = el("button", "btn btn-ghost ph ph-copy", "Copy");
-        copyKeyBtn.type = "button";
-        copyKeyBtn.addEventListener("click", () => copyText(member.public_key, copyKeyBtn));
-        keyLabel.appendChild(copyKeyBtn);
-      }
-      keyBox.appendChild(keyLabel);
-      keyBox.appendChild(el("code", "mono-value key-value", member.public_key || "—"));
-      metaGrid.appendChild(keyBox);
-
-      details.appendChild(metaGrid);
+    if (!road.invited.length) {
+      setText(els.netInvited, "None");
+    } else {
+      const slots = road.invited.map((slot) => String(slot));
+      setText(
+        els.netInvited,
+        String(road.invited.length) + (road.invited.length === 1 ? " unused · slot " : " unused · slots ") + slots.join(", ")
+      );
     }
   }
+
+  /* ------------------------------------------------------------------ */
+  /* Expiry countdown ticker                                             */
+  /* ------------------------------------------------------------------ */
+
+  function tickExpiries() {
+    if (!state.road) {
+      return;
+    }
+    const now = serverNow();
+    const nodes = document.querySelectorAll(".request-expiry[data-expires]");
+    for (const node of nodes) {
+      const expiresAt = Number(node.dataset.expires);
+      if (!Number.isFinite(expiresAt) || expiresAt <= 0) {
+        continue;
+      }
+      const expired = expiresAt - now <= 0;
+      if (node.classList.contains("is-expired") !== expired) {
+        node.classList.toggle("is-expired", expired);
+      }
+      setText(node, expiryText(expiresAt));
+    }
+  }
+
+  function syncTicker() {
+    const road = state.road;
+    const needed = Boolean(
+      road && road.members.some((member) => !member.approved && member.expires > 0)
+    );
+    if (needed && !state.tickTimer) {
+      state.tickTimer = window.setInterval(tickExpiries, TICK_MS);
+      tickExpiries();
+    } else if (!needed && state.tickTimer) {
+      window.clearInterval(state.tickTimer);
+      state.tickTimer = 0;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Master render                                                       */
+  /* ------------------------------------------------------------------ */
 
   function renderAll() {
-    renderHeader();
-    renderOverview();
-    renderInvitePanel();
-    renderPendingPanel();
-    renderMatrix();
+    renderSummary();
+    renderPending();
+    renderAddPanel();
     renderRoster();
+    renderPermissions();
+    renderNetwork();
+    renderLive();
   }
 
-  async function loadRoad(options) {
+  /* ------------------------------------------------------------------ */
+  /* Polling                                                             */
+  /* ------------------------------------------------------------------ */
+
+  function applyRoad(raw, options) {
+    const opts = options || {};
+    const road = normalizeRoad(raw);
+    state.road = road;
+    state.clockOffset = Math.floor(Date.now() / 1000) - road.now;
+    state.lastUpdated = new Date();
+    state.healthy = true;
+
+    pruneVerifiedKeys(road);
+    pruneConfirm();
+
+    const pending = road.members.filter((m) => !m.approved);
+    let arrived = null;
+    if (state.hasLoadedOnce) {
+      for (const member of pending) {
+        if (state.pendingKeys.get(member.slot) !== member.public_key) {
+          arrived = member;
+        }
+      }
+    }
+    state.pendingKeys = new Map(pending.map((m) => [m.slot, m.public_key]));
+    state.hasLoadedOnce = true;
+
+    if (state.issuedInvite && road.invited.indexOf(state.issuedInvite.slot) === -1) {
+      state.issuedInvite = null;
+    }
+
+    renderAll();
+    syncTicker();
+
+    if (arrived && !opts.silent) {
+      showNotice("success", displayName(arrived) + " is waiting for approval.");
+    }
+  }
+
+  async function refreshRoad(options) {
+    const opts = options || {};
+    if (!state.authenticated) {
+      return false;
+    }
     const request = ++state.request;
-    const silentNotice = Boolean(options && options.keepNotice);
-    state.loading = true;
-    renderHeader();
+    state.inFlight = true;
+
+    const headers = {};
+    if (state.etag) {
+      headers["If-None-Match"] = state.etag;
+    }
 
     try {
-      const raw = await apiRequest("/api/road", "GET");
-      if (request !== state.request) return;
-      state.road = normalizeRoad(raw);
-      if (state.issuedInvite && !state.road.invited.includes(state.issuedInvite.slot)) {
-        state.issuedInvite = null;
-        els.setup.hidden = true;
+      const res = await apiFetch("/api/road", { headers });
+      if (request !== state.request) {
+        return false;
       }
-      if (state.road.members.length > MAX_SLOT) els.setup.hidden = true;
-      state.lastRefreshed = new Date();
-      pruneVerifiedKeys(state.road);
-      if (!silentNotice) {
-        clearNotice();
+      if (res.status === 401) {
+        expireSession();
+        return false;
       }
+      if (res.status === 304) {
+        state.lastUpdated = new Date();
+        state.healthy = true;
+        renderLive();
+        return true;
+      }
+      if (!res.ok) {
+        throw new ApiError(errorMessage(res), res.status);
+      }
+      if (res.etag) {
+        state.etag = res.etag;
+      }
+      applyRoad(res.data, opts);
+      return true;
     } catch (err) {
-      if (request === state.request) showNotice("error", "Could not refresh devices", err.message);
+      if (request !== state.request) {
+        return false;
+      }
+      if (err && err.status === 401) {
+        expireSession();
+        return false;
+      }
+      state.healthy = false;
+      renderLive();
+      if (!opts.silent) {
+        showNotice("error", err && err.message ? err.message : "Could not refresh the network.");
+      }
+      return false;
     } finally {
       if (request === state.request) {
-        state.loading = false;
+        state.inFlight = false;
+        state.lastPollAt = Date.now();
+      }
+    }
+  }
+
+  function startLive() {
+    stopTimers();
+    state.pollTimer = window.setInterval(() => {
+      if (!state.authenticated || state.paused || document.hidden || state.inFlight) {
+        return;
+      }
+      refreshRoad({ silent: true });
+    }, POLL_MS);
+    refreshRoad();
+  }
+
+  function stopTimers() {
+    if (state.pollTimer) {
+      window.clearInterval(state.pollTimer);
+      state.pollTimer = 0;
+    }
+    if (state.tickTimer) {
+      window.clearInterval(state.tickTimer);
+      state.tickTimer = 0;
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Session                                                             */
+  /* ------------------------------------------------------------------ */
+
+  function showView(name) {
+    els.viewLoading.hidden = name !== "loading";
+    els.viewSignin.hidden = name !== "signin";
+    els.viewApp.hidden = name !== "app";
+  }
+
+  function setSigninError(message) {
+    els.signinError.textContent = message || "";
+    els.signinError.hidden = !message;
+  }
+
+  function focusSignin() {
+    if (els.signinUsername.value.trim() === "") {
+      els.signinUsername.focus();
+    } else {
+      els.signinPassword.focus();
+    }
+  }
+
+  function showSignIn() {
+    showView("signin");
+    focusSignin();
+  }
+
+  function enterApp(csrf) {
+    state.csrf = csrf;
+    state.authenticated = true;
+    state.paused = false;
+    state.inFlight = false;
+    state.healthy = null;
+    state.hasLoadedOnce = false;
+    showView("app");
+    renderAll();
+    startLive();
+  }
+
+  function wipeSensitiveDom() {
+    clearNode(els.summaryStrip);
+    clearNode(els.pendingList);
+    els.pendingSection.hidden = true;
+    clearNode(els.rosterList);
+    clearNode(els.matrixContainer);
+    clearNode(els.invitedSlotsList);
+    els.unused.hidden = true;
+    els.devicesToolbar.hidden = true;
+
+    setText(els.setupKey, "");
+    setText(els.setupCommand, "");
+    setText(els.issuedTitle, "");
+    setText(els.issuedCommand, "");
+    setText(els.issuedInvitation, "");
+    els.issuedCard.hidden = true;
+
+    setText(els.roadId, "—");
+    setText(els.roadVersion, "—");
+    setText(els.hubStatus, "—");
+    els.hubStatus.removeAttribute("data-state");
+    setText(els.hubEndpoint, "—");
+    els.copyHubBtn.hidden = true;
+    setText(els.hubKey, "—");
+    els.copyHubKeyBtn.hidden = true;
+    setText(els.netPolicy, "—");
+    setText(els.netInvited, "—");
+
+    els.livePill.dataset.state = "sync";
+    setText(els.liveLabel, LIVE_LABELS.sync);
+    setText(els.liveTime, "—");
+  }
+
+  function resetToSignIn(message) {
+    stopTimers();
+    state.authenticated = false;
+    state.csrf = "";
+    state.road = null;
+    state.etag = "";
+    state.lastUpdated = null;
+    state.clockOffset = 0;
+    state.hasLoadedOnce = false;
+    state.pendingKeys.clear();
+    state.issuedInvite = null;
+    state.verifiedKeys.clear();
+    state.expanded.clear();
+    state.confirmRemove.clear();
+    state.busyKeys.clear();
+    state.savingAccess = false;
+    state.savingPolicy = false;
+    state.paused = false;
+    state.healthy = null;
+    state.inFlight = false;
+    state.lastPollAt = 0;
+    state.addOpen = false;
+    state.addMode = "quick";
+    state.slotEditedByUser = false;
+    state.activeTab = "devices";
+    state.matrixMode = "mutual";
+    state.filterText = "";
+    state.statusFilter = "all";
+    state.request += 1;
+
+    sigs.clear();
+    clearNotice();
+    wipeSensitiveDom();
+
+    els.rosterSearch.value = "";
+    els.signinPassword.value = "";
+    els.signinPassword.type = "password";
+    els.pwToggle.setAttribute("aria-pressed", "false");
+    els.pwToggle.setAttribute("aria-label", "Show password");
+    els.pwToggle.textContent = "Show";
+
+    for (const button of filterButtons) {
+      button.setAttribute("aria-pressed", String(button.dataset.filter === "all"));
+    }
+    selectTab("devices", false);
+
+    setSigninError(message || "");
+    showView("signin");
+    focusSignin();
+  }
+
+  function expireSession() {
+    resetToSignIn("Your session expired. Sign in again.");
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Actions                                                             */
+  /* ------------------------------------------------------------------ */
+
+  function failAction(err) {
+    if (err && err.status === 401) {
+      expireSession();
+      return;
+    }
+    showNotice("error", err && err.message ? err.message : "Something went wrong.");
+  }
+
+  async function approveDevice(member) {
+    const busyKey = "approve:" + String(member.slot);
+    if (state.busyKeys.has(busyKey)) {
+      return;
+    }
+    state.busyKeys.add(busyKey);
+    state.confirmRemove.delete(confirmKey("reject", member));
+    renderPending();
+
+    try {
+      await postJson("/api/approve", { slot: member.slot, public_key: member.public_key });
+      state.verifiedKeys.delete(member.slot);
+      await refreshRoad({ silent: true });
+      if (!state.authenticated) {
+        return;
+      }
+      const road = state.road;
+      showNotice(
+        "success",
+        displayName(member) +
+          " approved." +
+          (road && road.policy === "all"
+            ? " It can now reach every approved device."
+            : " Open Manage to allow connections.")
+      );
+    } catch (err) {
+      failAction(err);
+    } finally {
+      state.busyKeys.delete(busyKey);
+      if (state.authenticated) {
         renderAll();
       }
     }
   }
 
-  async function handleInviteSubmit(event) {
+  async function rejectDevice(member) {
+    const busyKey = "reject:" + String(member.slot);
+    if (state.busyKeys.has(busyKey)) {
+      return;
+    }
+    state.busyKeys.add(busyKey);
+    renderPending();
+
+    try {
+      await postJson("/api/remove", { slot: member.slot, public_key: member.public_key });
+      state.verifiedKeys.delete(member.slot);
+      state.confirmRemove.delete(confirmKey("reject", member));
+      await refreshRoad({ silent: true });
+      if (!state.authenticated) {
+        return;
+      }
+      showNotice("success", displayName(member) + " was rejected and removed.");
+    } catch (err) {
+      failAction(err);
+    } finally {
+      state.busyKeys.delete(busyKey);
+      if (state.authenticated) {
+        renderAll();
+      }
+    }
+  }
+
+  async function removeDevice(member) {
+    const busyKey = "remove:" + String(member.slot);
+    if (state.busyKeys.has(busyKey)) {
+      return;
+    }
+    state.busyKeys.add(busyKey);
+    renderRoster();
+
+    try {
+      await postJson("/api/remove", { slot: member.slot, public_key: member.public_key });
+      state.confirmRemove.delete(confirmKey("remove", member));
+      state.expanded.delete(member.slot);
+      await refreshRoad({ silent: true });
+      if (!state.authenticated) {
+        return;
+      }
+      showNotice("success", displayName(member) + " was removed from the network.");
+    } catch (err) {
+      failAction(err);
+    } finally {
+      state.busyKeys.delete(busyKey);
+      if (state.authenticated) {
+        renderAll();
+      }
+    }
+  }
+
+  async function setAccess(directions, enable) {
+    if (state.savingAccess) {
+      return;
+    }
+    const from = directions[0][0];
+    const to = directions[0][1];
+    const mutual = directions.length > 1;
+
+    const targets = [];
+    const seen = new Set();
+    for (const [viewer, peer] of directions) {
+      const pairKey = String(viewer.slot) + ">" + String(peer.slot);
+      if (seen.has(pairKey)) {
+        continue;
+      }
+      seen.add(pairKey);
+      if (hasGrant(viewer, peer.slot) === enable) {
+        continue;
+      }
+      targets.push([viewer.slot, peer.slot]);
+    }
+
+    state.savingAccess = true;
+    renderPermissions();
+    renderRoster();
+
+    let completed = 0;
+    let failure = null;
+    for (const [slot, peer] of targets) {
+      try {
+        await postJson(enable ? "/api/grant" : "/api/revoke", { slot, peer });
+        completed += 1;
+      } catch (err) {
+        failure = err;
+        break;
+      }
+    }
+
+    if (failure && failure.status === 401) {
+      expireSession();
+      return;
+    }
+
+    await refreshRoad({ silent: true });
+    state.savingAccess = false;
+    if (!state.authenticated) {
+      return;
+    }
+    renderAll();
+
+    if (failure) {
+      const partial = completed > 0 && targets.length > 1;
+      showNotice(
+        "error",
+        (partial ? "Only part of the change was applied. " : "") +
+          (failure.message || "The change could not be saved.")
+      );
+      return;
+    }
+    if (!targets.length) {
+      return;
+    }
+    if (enable) {
+      showNotice(
+        "success",
+        mutual
+          ? displayName(from) + " and " + displayName(to) + " can now reach each other."
+          : displayName(from) + " can now reach " + displayName(to) + "."
+      );
+    } else {
+      showNotice(
+        "success",
+        mutual
+          ? "Connection removed between " + displayName(from) + " and " + displayName(to) + "."
+          : "Removed " + displayName(from) + " → " + displayName(to) + "."
+      );
+    }
+  }
+
+  async function togglePolicy() {
+    if (state.savingPolicy || !state.road) {
+      return;
+    }
+    const next = state.road.policy === "all" ? "manual" : "all";
+    state.savingPolicy = true;
+    renderPermissions();
+
+    try {
+      await postJson("/api/policy", { policy: next });
+      await refreshRoad({ silent: true });
+      if (!state.authenticated) {
+        return;
+      }
+      showNotice(
+        "success",
+        next === "all"
+          ? "Newly approved devices now reach every approved device."
+          : "New devices now wait for you to allow each connection."
+      );
+    } catch (err) {
+      failAction(err);
+    } finally {
+      state.savingPolicy = false;
+      if (state.authenticated) {
+        renderAll();
+      }
+    }
+  }
+
+  async function submitInvite(event) {
     event.preventDefault();
     const raw = els.inviteSlot.value.trim();
     const slot = raw === "" ? NaN : Number(raw);
     if (!isValidSlot(slot)) {
-      updateInviteSlotHint();
+      updateInviteHint();
+      els.inviteSlot.focus();
       return;
     }
-
+    if (memberBySlot(slot)) {
+      updateInviteHint();
+      return;
+    }
     const busyKey = "invite";
     if (state.busyKeys.has(busyKey)) {
       return;
     }
 
     state.busyKeys.add(busyKey);
-    updateInviteSlotHint();
+    updateInviteHint();
 
     try {
-      const data = await apiRequest("/api/invite", "POST", { slot });
+      const data = await postJson("/api/invite", { slot });
       state.issuedInvite = {
         slot,
         command: typeof data.command === "string" ? data.command : "",
         invitation: typeof data.invitation === "string" ? data.invitation : ""
       };
-      resetAddress();
-      clearNotice();
-      await loadRoad({ keepNotice: true });
-    } catch (err) {
-      showNotice("error", "Invite failed", err.message);
-    } finally {
-      state.busyKeys.delete(busyKey);
-      renderAll();
-    }
-  }
-
-  async function handleApprove(slot, publicKey) {
-    const busyKey = "approve:" + slot;
-    if (state.busyKeys.has(busyKey)) {
-      return;
-    }
-
-    state.busyKeys.add(busyKey);
-    renderPendingPanel();
-
-    try {
-      await apiRequest("/api/approve", "POST", {
-        slot,
-        public_key: publicKey
-      });
-      state.verifiedKeys.delete(slot);
-      showNotice(
-        "success",
-        device(slot) + " approved",
-        state.road.connectAll ? "Connections to all approved devices allowed." : "Choose Manage to allow connections to other approved devices."
-      );
-      await loadRoad({ keepNotice: true });
-    } catch (err) {
-      showNotice("error", "Approval failed", err.message);
-    } finally {
-      state.busyKeys.delete(busyKey);
-      renderAll();
-    }
-  }
-
-  async function changeAccess(directions, enable) {
-    if (state.savingAccess) return;
-    state.savingAccess = true;
-    renderMatrix();
-    renderRoster();
-    let completed = 0;
-    try {
-      for (const [from, to] of directions) {
-        if (hasGrant(from, to.slot) === enable) continue;
-        await apiRequest(enable ? "/api/grant" : "/api/revoke", "POST", { slot: from.slot, peer: to.slot });
-        completed++;
+      resetAddressState();
+      await refreshRoad({ silent: true });
+      if (!state.authenticated) {
+        return;
       }
-      const [from, to] = directions[0];
-      showNotice("success", directions.length === 1 ? "Permission updated" : enable ? "Connection allowed" : "Access removed",
-        device(from.slot) + " and " + device(to.slot));
+      showNotice("success", "Invitation ready for " + nameForSlot(slot) + ". It works once.");
     } catch (err) {
-      showNotice("error", completed ? "Only one permission was updated" : "Couldn't confirm the change", err.message);
+      failAction(err);
     } finally {
-      await loadRoad({ keepNotice: true });
-      state.savingAccess = false;
-      renderMatrix();
-      renderRoster();
+      state.busyKeys.delete(busyKey);
+      if (state.authenticated) {
+        renderAll();
+      }
     }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Tabs                                                                */
+  /* ------------------------------------------------------------------ */
+
+  function selectTab(name, moveFocus) {
+    const index = TAB_NAMES.indexOf(name);
+    const active = index === -1 ? 0 : index;
+    state.activeTab = TAB_NAMES[active];
+
+    for (let i = 0; i < tabButtons.length; i += 1) {
+      const selected = i === active;
+      const button = tabButtons[i];
+      button.setAttribute("aria-selected", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      tabPanels[i].hidden = !selected;
+    }
+
+    if (moveFocus) {
+      tabButtons[active].focus();
+    }
+
+    if (state.activeTab === "permissions") {
+      renderPermissions();
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Event wiring                                                        */
+  /* ------------------------------------------------------------------ */
+
+  function bindTabs() {
+    const tabList = els.tabDevices.parentElement;
+    for (let i = 0; i < tabButtons.length; i += 1) {
+      const index = i;
+      tabButtons[i].addEventListener("click", () => selectTab(TAB_NAMES[index], false));
+    }
+    tabList.addEventListener("keydown", (event) => {
+      const current = TAB_NAMES.indexOf(state.activeTab);
+      let next = -1;
+      if (event.key === "ArrowRight") {
+        next = (current + 1) % TAB_NAMES.length;
+      } else if (event.key === "ArrowLeft") {
+        next = (current - 1 + TAB_NAMES.length) % TAB_NAMES.length;
+      } else if (event.key === "Home") {
+        next = 0;
+      } else if (event.key === "End") {
+        next = TAB_NAMES.length - 1;
+      }
+      if (next < 0 || next === current) {
+        return;
+      }
+      event.preventDefault();
+      selectTab(TAB_NAMES[next], true);
+    });
+  }
+
+  function bindAddModes() {
+    const modeList = els.modeQuick.parentElement;
+    els.modeQuick.addEventListener("click", () => setAddMode("quick"));
+    els.modeInvite.addEventListener("click", () => setAddMode("invite"));
+    modeList.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") {
+        return;
+      }
+      event.preventDefault();
+      let next = state.addMode;
+      if (event.key === "Home") {
+        next = "quick";
+      } else if (event.key === "End") {
+        next = "invite";
+      } else {
+        next = state.addMode === "quick" ? "invite" : "quick";
+      }
+      setAddMode(next);
+      (next === "quick" ? els.modeQuick : els.modeInvite).focus();
+    });
   }
 
   function bindEvents() {
-    els.addDevice.addEventListener("click", () => {
-      els.setup.hidden = !els.setup.hidden;
-      if (els.setup.hidden) resetAddress();
-      renderInvitePanel();
-    });
-    document.getElementById("check-device").addEventListener("click", async () => {
-      await loadRoad();
-      if (state.issuedInvite && els.alertBanner.hidden) {
-        showNotice("success", "Still waiting for the device", "Finish setup in Terminal, then refresh again.");
+    // Sign in
+    els.signinForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const username = els.signinUsername.value.trim();
+      const password = els.signinPassword.value;
+      if (!username || !password) {
+        setSigninError("Enter both your username and password.");
+        (username ? els.signinPassword : els.signinUsername).focus();
+        return;
+      }
+      els.signinSubmit.disabled = true;
+      setSigninError("");
+      try {
+        const res = await apiFetch("/api/login", {
+          method: "POST",
+          body: { username, password },
+          csrf: false
+        });
+        if (res.status === 200 && res.data && res.data.authenticated === true && typeof res.data.csrf === "string") {
+          els.signinPassword.value = "";
+          setSigninError("");
+          enterApp(res.data.csrf);
+          return;
+        }
+        if (res.status === 401) {
+          setSigninError("That username and password didn't work.");
+        } else if (res.status === 429) {
+          setSigninError(errorMessage(res) || "Too many attempts. Wait a moment and try again.");
+        } else {
+          setSigninError(errorMessage(res));
+        }
+        els.signinPassword.focus();
+        els.signinPassword.select();
+      } catch (err) {
+        setSigninError(err && err.message ? err.message : "Could not sign in.");
+        els.signinPassword.focus();
+        els.signinPassword.select();
+      } finally {
+        els.signinSubmit.disabled = false;
       }
     });
-    els.refreshBtn.addEventListener("click", () => loadRoad());
-    els.alertDismiss.addEventListener("click", clearNotice);
 
-    els.copyHubBtn.addEventListener("click", () => {
-      if (state.road && state.road.hub) {
-        copyText(state.road.hub, els.copyHubBtn);
+    els.pwToggle.addEventListener("click", () => {
+      const hidden = els.signinPassword.type === "password";
+      els.signinPassword.type = hidden ? "text" : "password";
+      els.pwToggle.setAttribute("aria-pressed", String(hidden));
+      els.pwToggle.setAttribute("aria-label", hidden ? "Hide password" : "Show password");
+      els.pwToggle.textContent = hidden ? "Hide" : "Show";
+      els.signinPassword.focus();
+    });
+
+    // Sign out
+    els.signoutBtn.addEventListener("click", async () => {
+      els.signoutBtn.disabled = true;
+      try {
+        await apiFetch("/api/logout", { method: "POST", body: {} });
+      } catch (_err) {
+        // The local session is cleared regardless of the server response.
+      } finally {
+        els.signoutBtn.disabled = false;
+      }
+      resetToSignIn("");
+    });
+
+    // Live pill + refresh
+    els.livePill.addEventListener("click", () => {
+      if (!state.authenticated) {
+        return;
+      }
+      state.paused = !state.paused;
+      renderLive();
+      if (!state.paused) {
+        refreshRoad({ silent: true });
       }
     });
 
-    els.copyHubKeyBtn.addEventListener("click", () => {
+    els.refreshBtn.addEventListener("click", () => {
+      if (!state.authenticated) {
+        return;
+      }
+      refreshRoad();
+    });
+
+    els.noticeDismiss.addEventListener("click", clearNotice);
+
+    // Add device
+    els.addDeviceBtn.addEventListener("click", () => setAddOpen(!state.addOpen));
+    els.addClose.addEventListener("click", () => {
+      setAddOpen(false);
+      els.addDeviceBtn.focus();
+    });
+    els.netInviteBtn.addEventListener("click", () => {
+      setAddOpen(true, "invite");
+      els.modeInvite.focus();
+    });
+    bindAddModes();
+
+    els.copySetupBtn.addEventListener("click", () => copyText(els.setupCommand.textContent, els.copySetupBtn));
+    els.copySetupKeyBtn.addEventListener("click", () => {
       if (state.road && state.road.hub_key) {
-        copyText(state.road.hub_key, els.copyHubKeyBtn);
+        copyText(state.road.hub_key, els.copySetupKeyBtn);
       }
     });
 
     els.inviteSlot.addEventListener("input", () => {
       state.slotEditedByUser = true;
-      updateInviteSlotHint();
+      updateInviteHint();
     });
-
-    els.inviteForm.addEventListener("submit", handleInviteSubmit);
+    els.inviteForm.addEventListener("submit", submitInvite);
 
     els.issuedDismiss.addEventListener("click", () => {
       state.issuedInvite = null;
-      renderInvitePanel();
+      resetAddressState();
+      renderAll();
     });
-
     els.copyCommandBtn.addEventListener("click", () => {
       if (state.issuedInvite) {
         copyText(state.issuedInvite.command, els.copyCommandBtn);
       }
     });
-
     els.copyInvitationBtn.addEventListener("click", () => {
       if (state.issuedInvite) {
         copyText(state.issuedInvite.invitation, els.copyInvitationBtn);
       }
     });
 
+    // Devices
     els.rosterSearch.addEventListener("input", () => {
       state.filterText = els.rosterSearch.value;
       renderRoster();
     });
+    for (const button of filterButtons) {
+      button.addEventListener("click", () => {
+        state.statusFilter = button.dataset.filter || "all";
+        for (const other of filterButtons) {
+          other.setAttribute("aria-pressed", String(other === button));
+        }
+        renderRoster();
+      });
+    }
 
-    els.matrixDetails.addEventListener("toggle", renderMatrix);
+    // Permissions
+    els.policySwitch.addEventListener("click", togglePolicy);
+    els.matrixMutual.addEventListener("click", () => {
+      state.matrixMode = "mutual";
+      renderPermissions();
+    });
+    els.matrixDirected.addEventListener("click", () => {
+      state.matrixMode = "directed";
+      renderPermissions();
+    });
+
+    els.matrixContainer.addEventListener("click", (event) => {
+      const target = event.target instanceof Element ? event.target.closest("button[data-row]") : null;
+      if (!target || target.disabled) {
+        return;
+      }
+      const rowSlot = Number(target.dataset.row);
+      const colSlot = Number(target.dataset.col);
+      const viewer = memberBySlot(rowSlot);
+      const peer = memberBySlot(colSlot);
+      if (!viewer || !peer || viewer.slot === peer.slot) {
+        return;
+      }
+      const forward = hasGrant(viewer, peer.slot);
+      const reverse = hasGrant(peer, viewer.slot);
+      if (state.matrixMode === "mutual") {
+        const enable = !(forward && reverse);
+        setAccess([[viewer, peer], [peer, viewer]], enable);
+      } else {
+        setAccess([[viewer, peer]], !forward);
+      }
+    });
+
+    // Network copy buttons
+    els.copyHubBtn.addEventListener("click", () => {
+      if (state.road && state.road.hub) {
+        copyText(state.road.hub, els.copyHubBtn);
+      }
+    });
+    els.copyHubKeyBtn.addEventListener("click", () => {
+      if (state.road && state.road.hub_key) {
+        copyText(state.road.hub_key, els.copyHubKeyBtn);
+      }
+    });
+
+    // Tab keyboard + clicks
+    bindTabs();
+
+    // Visibility and focus
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden || !state.authenticated || state.paused) {
+        return;
+      }
+      refreshRoad({ silent: true });
+    });
+    window.addEventListener("focus", () => {
+      if (document.hidden || !state.authenticated || state.paused) {
+        return;
+      }
+      if (Date.now() - state.lastPollAt < 1000) {
+        return;
+      }
+      refreshRoad({ silent: true });
+    });
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Boot                                                                */
+  /* ------------------------------------------------------------------ */
+
+  async function boot() {
+    showView("loading");
+    setSigninError("");
+    try {
+      const res = await apiFetch("/api/session");
+      if (
+        res.status === 200 &&
+        res.data &&
+        res.data.authenticated === true &&
+        typeof res.data.csrf === "string" &&
+        res.data.csrf
+      ) {
+        enterApp(res.data.csrf);
+        return;
+      }
+      showSignIn();
+      if (!res.ok) {
+        setSigninError(errorMessage(res));
+      }
+    } catch (err) {
+      showSignIn();
+      setSigninError(err && err.message ? err.message : "");
+    }
   }
 
   bindEvents();
-  loadRoad();
+  selectTab("devices", false);
+  boot();
 })();
