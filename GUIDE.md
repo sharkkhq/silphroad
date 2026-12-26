@@ -132,6 +132,10 @@ Compare the displayed key with the one on the device before confirming, or refre
 
 ### Inbound connections on Linux
 
+**Local profiles (sudo):** `silphroad leave` disconnects and archives the active identity and assignment under `/var/lib/silphroad/profiles/NAME` (`default` for the original `up HOST` flow). Join a different Road, then `silphroad switch NAME` saves the current profile and restores the selected one, restarting an approved client. Re-enable incoming SSH explicitly on a different Road. `leave --purge` deletes only the active profile. None of these commands revoke membership at the hub.
+
+`sudo silphroad repair` runs doctor, checks private permissions and the device key, refreshes the client unit, and clears stale runtime files and restarts an enabled but inactive client. It does not enable a deliberately disabled service. `sudo silphroad uninstall` removes client and operator units, installed client binaries and SSH integrations but retains device state. Add `--purge` to delete active and saved device identities. Hub directories are separate and are not uninstalled.
+
 With a fresh connection report, `silphroad` shows hub connectivity, online peers, Direct/Relay paths, measured RTT and advertised services. The count covers known remote devices in the local directory and active unnamed peers, not every member on the hub. Use `status` for diagnostics.
 
 **Service discovery:** run `silphroad services` to list `ADDRESS NAME PROTOCOL PORT` from active peers. `silphroad status` reports local exceptions and registered listeners. Interactive clients exchange advertisements over existing encrypted peer sessions, including relayed paths. The hub does not need upgrading. Discovery is informational, not a substitute for application authentication.

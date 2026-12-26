@@ -1040,15 +1040,166 @@ if [ "$action" = ssh-enable ]; then
     echo "Road SSH enabled for $ssh_user (10.10.0.0/24 only)."
     exit 0
 fi
+runtime=/run/silphroad-client
+mesh_unit=/etc/systemd/system/silphroad-mesh.service
+if [ "$action" = repair ]; then
+    "$self" doctor
+    if [ -d "$home" ]; then
+        [ ! -L "$home" ] && [ "$(stat -c %u "$home")" = 0 ] || die "unsafe state directory: $home"
+        chmod 700 "$home"
+    else
+        echo 'No interactive client state; nothing to repair.'
+        exit 0
+    fi
+fi
 if [ ! -d "$home" ]; then
     if [ "$action" = ssh-key ]; then die 'not registered; run silphroad up first'; fi
-    { [ "$action" = up ] || [ "$action" = join ]; } && [ -n "$target" ] || die 'not registered; use silphroad up HOST'
+    if [ "$action" != uninstall ]; then
+        { [ "$action" = up ] || [ "$action" = join ]; } && [ -n "$target" ] || die 'not registered; use silphroad up HOST'
+    fi
     mkdir -m 700 "$home"
 fi
 [ "$(stat -c '%u:%a' "$home")" = 0:700 ] && [ ! -L "$home" ] || die "expected a private root-owned $home"
 cd "$home"
 exec 9< .
 flock -n 9 || die 'another client command is running; interrupt any pending up and retry'
+profile_files='node.key identity profile assignment ssh_user.pub'
+private_dir() {
+    [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = 0:700 ] || die "expected a private root-owned $1"
+}
+clear_runtime() {
+    [ ! -L "$runtime" ] || die 'unsafe runtime directory'
+    [ -d "$runtime" ] || return 0
+    [ "$(stat -c %u "$runtime")" = 0 ] || die 'unexpected runtime owner'
+    if [ -f "$runtime/firewall.link" ]; then "$self" firewall cleanup; fi
+    (cd "$runtime" && rm -f .presence peers services local.info dns.info version.info ssh.info ping.sock firewall.link profiles offers known_hosts authorized_keys)
+    echo 'Cleared stale client runtime files.'
+}
+if [ "$action" = repair ]; then
+    for file in $profile_files update-url; do
+        [ ! -L "$file" ] || die "unsafe symlink: $file"
+        [ -e "$file" ] || continue
+        [ -f "$file" ] && [ "$(stat -c '%u:%h' "$file")" = 0:1 ] || die "unsafe state file: $file"
+        chmod 600 "$file"
+    done
+    echo 'Checked private state permissions.'
+    if [ -f identity ]; then
+        [ -f node.key ] && "$self" pubkey < node.key >/dev/null || die 'missing or invalid device key; restore from backup'
+    fi
+    if [ -e "$mesh_unit" ]; then echo 'Dashboard mesh installed; leaving its runtime untouched.'; exit 0; fi
+    if [ -f "$unit" ] || [ -f assignment ]; then
+        systemctl list-units --no-pager >/dev/null || die 'cannot verify service state'
+        [ -f identity ] && [ -f assignment ] || die 'incomplete client state; run silphroad up'
+        install_bin
+        install_unit
+        write_ssh_client_conf
+    fi
+    if [ -d "$runtime" ] || [ -f "$unit" ]; then
+        if systemctl is-active --quiet "$service"; then echo 'Client active; runtime unchanged.'; exit 0; fi
+        case $(systemctl show -p ActiveState --value "$service") in
+            inactive|failed) ;;
+            *) die 'service state uncertain; leaving runtime untouched';;
+        esac
+    fi
+    clear_runtime
+    if [ -f "$unit" ] && systemctl is-enabled --quiet "$service"; then
+        systemctl restart "$service"
+        echo 'Restarted enabled client.'
+    else
+        echo 'Client not enabled; left disconnected.'
+    fi
+    exit 0
+fi
+remove_ssh() {
+    rm -f "$ssh_client_conf"
+    if [ -e "$sshd_conf" ] && [ ! -d "$sshd_conf" ]; then
+        rm -f "$sshd_conf"
+        if command -v sshd >/dev/null 2>&1 && sshd -t 2>/dev/null; then reload_sshd; fi
+    fi
+}
+copy_profile() {
+    for file in $profile_files; do
+        [ ! -L "$1/$file" ] || die "unsafe profile file: $file"
+        if [ -f "$1/$file" ]; then install -m600 "$1/$file" "$2/$file"; fi
+    done
+}
+remove_profile() {
+    private_dir "$1"
+    (cd "$1" && rm -f $profile_files)
+    rmdir "$1"
+}
+if [ "$action" = leave ] || [ "$action" = switch ] || [ "$action" = uninstall ]; then
+    if [ -e profiles ] || [ -L profiles ]; then private_dir profiles; fi
+    if [ "$action" = switch ]; then
+        profile_name "$target"
+        next=profiles/$target
+        private_dir "$next"
+        [ -f "$next/identity" ] && [ -f "$next/node.key" ] && [ ! -L "$next/node.key" ] && "$self" pubkey < "$next/node.key" >/dev/null || die 'invalid saved identity'
+    fi
+    if [ "$action" != uninstall ] && [ "$target" != --purge ] && { [ -e identity ] || [ -e node.key ]; }; then
+        current=default
+        if [ -f profile ]; then read -r current road < profile; fi
+        profile_name "$current"
+        [ ! -e "profiles/$current" ] || die "profile $current already exists; refusing to overwrite"
+        [ -f identity ] && [ -f node.key ] || die 'incomplete identity; restore from backup before switching'
+    fi
+    if [ "$action" = uninstall ]; then
+        if [ -f /etc/systemd/system/silphroad-control.socket ]; then
+            systemctl disable --now silphroad-control.socket
+            systemctl stop 'silphroad-control@*.service'
+        fi
+        if [ -f "$mesh_unit" ]; then
+            systemctl disable --now silphroad-mesh.service
+            rm -f "$mesh_unit"
+        fi
+    elif [ -e "$mesh_unit" ]; then
+        die 'dashboard mesh installed; use uninstall to remove it'
+    fi
+    if [ -f "$unit" ]; then systemctl disable --now "$service"; fi
+    "$self" dns-cleanup
+    clear_runtime
+    remove_ssh
+    rm -f "$unit"
+    if [ "$action" = uninstall ]; then
+        rm -f /etc/systemd/system/silphroad-control.socket /etc/systemd/system/silphroad-control@.service /run/silphroad-control.sock
+        systemctl daemon-reload
+        if [ "$target" = --purge ]; then
+            rm -f $profile_files .key .identity .profile .assignment update-url
+            if [ -d profiles ]; then
+                (set +f; for dir in profiles/*; do if [ -d "$dir" ]; then remove_profile "$dir"; fi; done)
+                rmdir profiles
+            fi
+        fi
+        if [ -f /opt/silphroad/mesh.service ]; then
+            private_dir /opt/silphroad
+            (cd /opt/silphroad && rm -f silphroad silphroad.prev silphroad.prev.sha256)
+            if [ "$target" = --purge ]; then (cd /opt/silphroad && rm -f mesh.service node.key invitation update-url); fi
+        fi
+        rm -f silphroad silphroad.prev silphroad.prev.sha256 /usr/local/bin/silphroad /usr/local/bin/silphroad.prev /usr/local/bin/silphroad.prev.sha256
+        if [ "$target" = --purge ]; then echo 'Uninstalled and purged device profiles.'; else echo 'Uninstalled; device identities preserved.'; fi
+        exit 0
+    fi
+    systemctl daemon-reload
+    if [ -e identity ] || [ -e node.key ]; then
+        if [ "$target" != --purge ]; then
+            mkdir -p -m700 profiles
+            staging=$(mktemp -d profiles/.save.XXXXXXXX)
+            copy_profile . "$staging"
+            mv -T "$staging" "profiles/$current"
+            echo "Saved profile $current."
+        fi
+        rm -f $profile_files .key .identity .profile .assignment
+    fi
+    if [ "$action" = leave ]; then
+        echo 'Left locally. Remove the device on the hub to revoke membership.'
+        exit 0
+    fi
+    copy_profile "$next" .
+    remove_profile "$next"
+    echo "Selected profile $target."
+    if [ ! -f assignment ]; then echo 'Registration incomplete; run silphroad up'; exit 0; fi
+    action=reup target=
+fi
 if [ "$action" = down ] || [ "$action" = logout ]; then
     if [ ! -f identity ] && [ ! -f node.key ] && [ ! -f assignment ] && [ ! -f "$unit" ]; then
         die 'not registered; use silphroad up HOST'
@@ -1058,11 +1209,7 @@ if [ "$action" = down ] || [ "$action" = logout ]; then
     if [ "$action" = logout ]; then
         rm -f "$unit" node.key identity assignment profile .profile silphroad .key .identity .assignment .client ssh_user.pub
         systemctl daemon-reload
-        rm -f "$ssh_client_conf"
-        if [ -e "$sshd_conf" ] && [ ! -d "$sshd_conf" ]; then
-            rm -f "$sshd_conf"
-            if command -v sshd >/dev/null 2>&1 && sshd -t 2>/dev/null; then reload_sshd; fi
-        fi
+        remove_ssh
         echo 'Local identity removed. Also remove this device on the hub.'
     else
         echo 'Disconnected'
@@ -1110,6 +1257,8 @@ systemctl list-units --no-pager >/dev/null || die 'systemd is not running'
 if [ "$action" = join ]; then
     [ ! -e identity ] || die 'already registered; use leave or switch first'
     [ ! -e "profiles/$profile" ] || die 'profile already saved; use switch'
+elif [ ! -f identity ] && [ -e profiles/default ]; then
+    die 'default profile already saved; use switch default'
 fi
 write_ssh_client_conf
 if [ -f identity ]; then

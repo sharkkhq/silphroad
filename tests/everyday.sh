@@ -20,7 +20,9 @@ case $1 in
     list-units|daemon-reload|stop) exit 0;;
     enable|restart) touch /run/enabled;;
     disable) rm -f /run/enabled;;
-    is-active|is-enabled) test -f /run/enabled;;
+    is-active) test -f /run/enabled;;
+    is-enabled) test -f /run/enabled || test -f /run/failed;;
+    show) echo failed;;
     *) exit 1;;
 esac
 EOF
@@ -84,4 +86,41 @@ cp "$bin" "$prev"
 "$installed" update --rollback
 cmp "$bin" "$installed"
 cmp "$bin" "$state/silphroad"
+cp "$state/node.key" /run/office.key
+chmod 755 "$state"
+chmod 644 "$state/node.key"
+mkdir /run/silphroad-client
+touch /run/silphroad-client/{.presence,unrelated}
+"$bin" repair > /run/report
+test "$(stat -c %a "$state")" = 700
+test "$(stat -c %a "$state/node.key")" = 600
+test -e /run/silphroad-client/.presence
+mv /run/enabled /run/failed
+"$bin" repair > /run/report
+test ! -e /run/silphroad-client/.presence
+test -e /run/silphroad-client/unrelated
+test -e /run/enabled
+reject "$bin" switch ../office
+reject "$bin" leave --force
+"$bin" leave
+test ! -e /run/enabled
+cmp /run/office.key "$state/profiles/office/node.key"
+cd ../home
+join_road "$(cat invitation)"
+cp "$state/node.key" /run/home.key
+! cmp -s /run/home.key /run/office.key
+"$bin" switch office
+cmp /run/office.key "$state/node.key"
+cmp /run/home.key "$state/profiles/home/node.key"
+"$bin" leave --purge
+test ! -e "$state/node.key" && test ! -e "$state/profiles/office"
+"$bin" switch home
+cmp /run/home.key "$state/node.key"
+touch /etc/systemd/system/silphroad-control{.socket,@.service}
+"$installed" uninstall
+cmp /run/home.key "$state/node.key"
+for file in "$installed" "$state/silphroad" /etc/systemd/system/silphroad-{control.socket,control@.service,client.service} /etc/ssh/ssh_config.d/50-silphroad.conf; do test ! -e "$file"; done
+"$bin" uninstall --purge
+test ! -e "$state/node.key" && test ! -e "$state/identity"
+test -f hub.key && test -f road.db
 ISOLATED

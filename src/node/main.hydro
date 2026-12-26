@@ -252,6 +252,8 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		cli.print("  install [USER]                  Set up the local operator (requires root)\n")
 		cli.print("  up [HOST[:PORT]]                Join or reconnect to a Road\n")
 		cli.print("  down | reup | logout            Disconnect, restart locally or forget this Road\n")
+		cli.print("  switch NAME | leave [--purge]   Restore or leave a device profile\n")
+		cli.print("  repair | uninstall [--purge]    Repair or remove client integrations\n")
 		cli.print("  status [--watch | --json]       Show status once or every two seconds\n")
 		cli.print("  logs [--follow] [--since TIME]  Read the client journal as your user\n")
 		cli.print("  doctor [PEER]                   Check client and peer health\n")
@@ -267,6 +269,12 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		return 0
 	end
 	if argc >= 3 and strings.eq(argv[1], "hub") and strings.eq(argv[2], "init") then return control.init_hub(argc, argv, envp) end
+	if argc == 2 and strings.eq(argv[1], "repair") then return control.dispatch("repair", nil, envp) end
+	if argc == 3 and strings.eq(argv[1], "switch") then return control.dispatch("switch", argv[2], envp) end
+	if strings.eq(argv[1], "leave") or strings.eq(argv[1], "uninstall") then
+		if argc == 2 or (argc == 3 and strings.eq(argv[2], "--purge")) then return control.dispatch(argv[1], argv[2], envp) end
+		return cli.fail("usage: silphroad leave|uninstall [--purge]\n")
+	end
 	if argc == 3 and strings.eq(argv[1], "create") then return control.dispatch("create", argv[2], envp) end
 	if strings.eq(argv[1], "invite") then
 		if argc == 2 then return control.dispatch("invite", "3600", envp) end
