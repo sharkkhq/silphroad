@@ -47,6 +47,9 @@ import "interface.asm" as iface
 import "rtnetlink.asm" as rtnetlink
 import "mesh.asm" as mesh
 import "relay_tcp.asm" as relay_tcp
+import "store.asm" as store
+import "join.asm" as join
+import "hub.asm" as hub
 import "mesh_tests.asm" as mesh_tests
 import "tests.asm" as suite
 
@@ -116,6 +119,12 @@ emit iface.text
 emit iface.rodata
 emit rtnetlink.text
 emit relay_tcp.text
+emit store.text
+emit store.rodata
+emit join.text
+emit join.rodata
+emit hub.text
+emit hub.rodata
 emit mesh.text
 emit mesh.rodata
 emit mesh_tests.text

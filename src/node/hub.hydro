@@ -38,17 +38,18 @@ const JOIN_TTL_MS: u64 = 10000
 const KEEPALIVE_MS: u64 = 25000
 const POLL_TIMEOUT_MS: i32 = 250
 const DRAIN_BUDGET: usize = 64
-const TCP_SLOTS: usize = state.SLOTS
+export const TCP_SLOTS: usize = state.SLOTS
+export const TCP_UNAUTH_CAP: usize = 64
 const TCP_POLL: u64 = 10
 const assert(RELAY_MAX == 1248)
 const assert(RELAY_MAX <= transport.MAX_PAYLOAD)
 
-struct Budget
+export struct Budget
 	reset: u64
 	count: usize
 end
 
-struct Client
+export struct Client
 	link: peer.Peer
 	endpoint: udp.UdpAddr
 	pending_endpoint: udp.UdpAddr
@@ -68,7 +69,7 @@ struct Client
 	dir_budget: Budget
 end
 
-struct JoinSession
+export struct JoinSession
 	link: peer.Peer
 	endpoint: udp.UdpAddr
 	node_key: [32]u8
@@ -78,13 +79,13 @@ struct JoinSession
 	status: u8
 end
 
-struct Connection
+export struct Connection
 	stream: tcp.Stream
 	slot: usize
 	deadline: u64
 end
 
-struct Hub
+export struct Hub
 	public_key: [32]u8
 	global: Budget
 	sources: [256]Budget
@@ -828,22 +829,62 @@ function _drain_socket(hub: *Hub, now: u64)
 	end
 end
 
+function _is_tcp_authed(hub: *const Hub, idx: usize): bool
+	local slot = hub.connections[idx].slot
+	return slot < state.SLOTS and hub.clients[slot].tcp == idx + 1
+end
+
+export function admit_tcp(hub: *Hub, fd: i64, now: u64): bool
+	if hub.loop == nil then
+		osfs.close(fd)
+		return false
+	end
+	local free_idx: usize = TCP_SLOTS
+	local unauth: usize = 0
+	local oldest_idx: usize = TCP_SLOTS
+	local oldest_deadline: u64 = 0xFFFFFFFFFFFFFFFF
+	local i: usize = 0
+	while i < TCP_SLOTS do
+		local conn = &hub.connections[i]
+		if conn.stream.fd < 0 then
+			if free_idx == TCP_SLOTS then free_idx = i end
+		elseif not _is_tcp_authed(hub, i) then
+			unauth += 1
+			if oldest_idx == TCP_SLOTS or conn.deadline < oldest_deadline then
+				oldest_idx = i
+				oldest_deadline = conn.deadline
+			end
+		end
+		i += 1
+	end
+	local idx: usize = TCP_SLOTS
+	if unauth < TCP_UNAUTH_CAP and free_idx < TCP_SLOTS then
+		idx = free_idx
+	elseif oldest_idx < TCP_SLOTS then
+		_close_tcp(hub, oldest_idx)
+		idx = oldest_idx
+	else
+		osfs.close(fd)
+		return false
+	end
+	if poll.add(hub.loop, fd, poll.POLL_READ, TCP_POLL + (idx as u64)) < 0 then
+		osfs.close(fd)
+		return false
+	end
+	local conn = &hub.connections[idx]
+	conn.stream.fd = fd
+	conn.slot = state.SLOTS
+	conn.deadline = now + 10000
+	return true
+end
+
 function _accept_tcp(hub: *Hub, now: u64)
 	local count: usize = 0
 	while count < DRAIN_BUDGET do
 		local fd = net.tcp_accept(hub.listener, 1)
 		if fd < 0 then return end
 		count += 1
-		local idx: usize = 0
-		while idx < TCP_SLOTS and hub.connections[idx].stream.fd >= 0 do idx += 1 end
-		if idx == TCP_SLOTS or hub.loop == nil or poll.add(hub.loop, fd, poll.POLL_READ, TCP_POLL + (idx as u64)) < 0 then
-			osfs.close(fd)
-			continue
-		end
-		local conn = &hub.connections[idx]
-		conn.stream.fd = fd
-		conn.slot = state.SLOTS
-		conn.deadline = now + 10000
+		admit_tcp(hub, fd, now)
 	end
 end
 

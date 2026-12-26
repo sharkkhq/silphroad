@@ -5,6 +5,8 @@ import "std/net/udp.asm" as udp
 import "std/os/poll.asm" as poll
 import "std/os/fs.asm" as osfs
 import "mesh.asm" as mesh
+import "hub.asm" as hub
+import "state.asm" as state
 import "transport.asm" as transport
 import "relay_tcp.asm" as tcp
 import "std/os/net.asm" as net
@@ -39,6 +41,106 @@ function reply(m: *mesh.Mesh, sink: *udp.UdpSocket, dst: *udp.UdpAddr, now: u64,
 	wire[1] = 0
 	if udp.send_to(sink, dst, &wire[0], (n as usize) + 2) ~= (n + 2) as isize then return false end
 	return mesh.incoming(m, now, buf)
+end
+
+function accept_one(listener: i64, addr: *const udp.UdpAddr, clients: *i64, idx: usize): i64
+	local cfd = tcp.open(addr)
+	if cfd < 0 then return -1 end
+	clients[idx] = cfd
+	local sfd = net.tcp_accept(listener, 1)
+	local tries: usize = 0
+	while sfd < 0 and tries < 200 do
+		sfd = net.tcp_accept(listener, 1)
+		tries += 1
+	end
+	return sfd
+end
+
+function cleanup_tcp_test(h: *hub.Hub, loop: *poll.Poller, cfd: *i64, n: usize)
+	local j: usize = 0
+	while j < n do
+		if cfd[j] >= 0 then osfs.close(cfd[j]) end
+		j += 1
+	end
+	j = 0
+	while j < hub.TCP_SLOTS do
+		if h.connections[j].stream.fd >= 0 and h.connections[j].stream.fd < 100000 then
+			poll.remove(loop, h.connections[j].stream.fd)
+			tcp.close(&h.connections[j].stream)
+		end
+		j += 1
+	end
+end
+
+function tcp_admission(): i64
+	local h: hub.Hub
+	mem.zero(&h as *u8, sizeof(hub.Hub))
+	h.listener = -1
+	local i: usize = 0
+	while i < hub.TCP_SLOTS do
+		tcp.init(&h.connections[i].stream)
+		h.connections[i].slot = state.SLOTS
+		i += 1
+	end
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then return 60 end
+	defer poll.close(&loop)
+	h.loop = &loop
+
+	local addr: udp.UdpAddr
+	udp.addr_ipv4(127, 0, 0, 1, 0, &addr)
+	local listener = tcp.listen(&addr)
+	if listener < 0 then return 61 end
+	defer osfs.close(listener)
+	addr.port = bound_port(listener)
+	if addr.port == 0 then return 62 end
+
+	local cfd: [70]i64
+	i = 0
+	while i < 70 do cfd[i] = -1; i += 1 end
+	defer cleanup_tcp_test(&h, &loop, &cfd[0], 70)
+
+	// Admit 1 authenticated connection (slot 0, earliest deadline 500) + TCP_UNAUTH_CAP unauthenticated.
+	local sfd = accept_one(listener, &addr, &cfd[0], 0)
+	if sfd < 0 or not hub.admit_tcp(&h, sfd, 1000) then return 63 end
+	h.connections[0].slot = 0
+	h.connections[0].deadline = 500
+	h.clients[0].tcp = 1
+	local authed_fd = h.connections[0].stream.fd
+
+	i = 0
+	while i < hub.TCP_UNAUTH_CAP do
+		local fd = accept_one(listener, &addr, &cfd[0], i + 1)
+		if fd < 0 or not hub.admit_tcp(&h, fd, 1000 + ((i as u64) * 10)) then return 64 end
+		i += 1
+	end
+	// Spoofing conn.slot without completing auth (clients[slot].tcp != idx + 1) must not protect slot 1.
+	h.connections[1].slot = 2
+
+	// Next unauthenticated connection must evict slot 1 (oldest unauth), never slot 0 (authed), and not grow past cap.
+	local next_fd = accept_one(listener, &addr, &cfd[0], hub.TCP_UNAUTH_CAP + 1)
+	if next_fd < 0 or not hub.admit_tcp(&h, next_fd, 5000) then return 65 end
+	if h.connections[0].stream.fd ~= authed_fd or h.connections[0].slot ~= 0 then return 66 end
+	if h.connections[1].stream.fd ~= next_fd or h.connections[1].slot ~= state.SLOTS or h.connections[1].deadline ~= 15000 then return 67 end
+	if h.connections[hub.TCP_UNAUTH_CAP + 1].stream.fd >= 0 then return 68 end
+
+	// Clean up real sockets before testing a completely authenticated table.
+	i = 0
+	while i < hub.TCP_SLOTS do
+		if h.connections[i].stream.fd >= 0 then
+			poll.remove(&loop, h.connections[i].stream.fd)
+			tcp.close(&h.connections[i].stream)
+		end
+		h.connections[i].stream.fd = 100000 + (i as i64)
+		h.connections[i].slot = i
+		h.connections[i].deadline = 100
+		h.clients[i].tcp = i + 1
+		i += 1
+	end
+	local rejected = accept_one(listener, &addr, &cfd[0], hub.TCP_UNAUTH_CAP + 2)
+	if rejected < 0 or hub.admit_tcp(&h, rejected, 6000) then return 69 end
+	if h.connections[0].stream.fd ~= 100000 or h.connections[0].slot ~= 0 then return 70 end
+	return 0
 end
 
 function frames(): i64
@@ -208,7 +310,9 @@ export function run(): i64
 	if r.mtu_test ~= 960 or r.path_mtu ~= 1200 then return 37 end
 	if not mesh.tick(&m, t) or r.probe_size ~= 960 then return 38 end
 	if not reply(&m, &sink, &addr, t, &buf[0]) or r.path_mtu ~= 960 or r.mtu_test ~= 0 then return 39 end
-	return frames()
+	local rc = frames()
+	if rc ~= 0 then return rc end
+	return tcp_admission()
 end
 
 end
