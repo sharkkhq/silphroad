@@ -81,7 +81,20 @@ Approval grants mutual access to all existing members. Change a pair with `stand
 
 Use the same build on the hub and devices. Put `build/silphroad` on your PATH, for example with `sudo install -m755 build/silphroad /usr/local/bin/silphroad`. Allow UDP 51800 to the hub, synchronize clocks, and keep `10.10.0.0/24` free on the devices.
 
-**New hub only**, as an unprivileged user in a private directory:
+**Quick setup (new managed hub):** as the unprivileged hub owner, choose a hostname or IPv4 endpoint the devices can reach. The default is the machine hostname on UDP 51800.
+
+```sh
+SILPHROAD_HUB=hub.example.org:51800 silphroad hub init --dir office --name office
+cd office
+silphroad invite --ttl 3600
+silphroad hub 0.0.0.0:51800 < hub.key
+```
+
+`silphroad create office` is the same initializer in the current private (0700) directory. It creates a random Road ID with policy `all`, `hub.key`, a separate private `invite.key`, `hub.info` and a reviewable `silphroad-hub.service`. Back up the directory. To run at boot instead of in the foreground, review the absolute paths and user, install the unit in `/etc/systemd/system`, reload systemd and enable it with `systemctl enable --now silphroad-hub.service`.
+
+Run `invite` in this directory; `SILPHROAD_HUB` can override the advertised endpoint. Send the token over a **trusted channel**. It is a signed connection descriptor, not a bearer grant: the signature binds the name, endpoint, Road ID, expiry and hub key, but the signer travels with the token and cannot prevent wholesale substitution. `sudo silphroad join TOKEN` checks expiry (default lifetime one hour) at import and pins the key and Road ID. It waits for the normal **explicit approval** below. Expiration does not revoke a registered device or pending request. Resume an interrupted registration with `silphroad up`.
+
+**Low-level alternative for a new hub**, as an unprivileged user in a private directory:
 
 ```sh
 umask 077

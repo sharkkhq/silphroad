@@ -16,6 +16,8 @@ import "std/os/poll.asm" as poll
 import "std/os/time.asm" as clock
 import "std/net/udp.asm" as udp
 import "std/crypto/random.asm" as random
+import "std/crypto/ed25519.asm" as ed
+import "std/enc/codec.asm" as codec
 import "std/crypto/x25519.asm" as x25519
 import "cli.asm" as cli
 import "state.asm" as state
@@ -286,6 +288,39 @@ function _assigned(src: *const u8, n: usize): i64
 	buf[size - 1] = 10
 	if not ok or not good or not valid or osfs.write(1, &buf[0], size) ~= (size as isize) then return cli.fail("cannot print assignment\n") end
 	return 0
+end
+
+// The invitation must be delivered over a trusted channel. The embedded signer
+// binds its fields together; it cannot authenticate a replacement invitation.
+export function sign_invite(body: *const u8): i64
+	local n = strings.len(body)
+	if n < 4 or not mem.eq(body, "sr1:", 4) then return cli.fail("invalid invitation body\n") end
+	local seed: [32]u8
+	defer mem.secure_zero(&seed[0], 32)
+	if not cli.read_key(&seed[0]) then return cli.fail("invalid invitation signing key\n") end
+	local signed: [96]u8
+	ed.pubkey(&signed[0], &seed[0])
+	local sp: ed.SignParams
+	sp.sig = (&signed[32]) as u64
+	sp.msg = body as u64
+	sp.msg_len = n as u64
+	sp.seed = (&seed[0]) as u64
+	sp.pub = (&signed[0]) as u64
+	ed.sign(&sp)
+	local text: [130]u8
+	text[0] = 58
+	local size, ok = codec.base64_encode(&signed[0], 96, &text[1], 128)
+	text[129] = 10
+	if not ok or size ~= 128 or osfs.write(1, body, n) ~= (n as isize) or osfs.write(1, &text[0], 130) ~= 130 then return cli.fail("cannot write invitation\n") end
+	return 0
+end
+
+export function valid_invite(token: *const u8): bool
+	local n = strings.len(token)
+	if n <= 133 or not mem.eq(token, "sr1:", 4) or token[n - 129] ~= 58 then return false end
+	local signed: [96]u8
+	local size, ok = codec.base64_decode(&token[n - 128], 128, &signed[0], 96)
+	return ok and size == 96 and ed.verify(&signed[32], token, n - 129, &signed[0])
 end
 
 // Discovery is not authentication. The operator must verify this first pin.

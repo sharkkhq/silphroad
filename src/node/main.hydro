@@ -247,6 +247,8 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 	if argc == 2 and (strings.eq(argv[1], "help") or strings.eq(argv[1], "--help") or strings.eq(argv[1], "-h")) then
 		cli.print("usage: silphroad [command]\n\nWith no arguments, show status and services.\n\n")
+		cli.print("  create NAME | hub init [--dir PATH] [--name NAME]  Initialize a managed Road\n")
+		cli.print("  invite [--ttl SECONDS] | join TOKEN  Share or accept a pinned invitation\n")
 		cli.print("  install [USER]                  Set up the local operator (requires root)\n")
 		cli.print("  up [HOST[:PORT]]                Join or reconnect to a Road\n")
 		cli.print("  down | reup | logout            Disconnect, restart locally or forget this Road\n")
@@ -263,6 +265,18 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		cli.print("  devices [--json]                List devices on the hub\n  approve NAME | remove NAME      Manage devices on the hub\n")
 		cli.print("\nFull guide: https://github.com/sharkkhq/silphroad/blob/main/GUIDE.md\n")
 		return 0
+	end
+	if argc >= 3 and strings.eq(argv[1], "hub") and strings.eq(argv[2], "init") then return control.init_hub(argc, argv, envp) end
+	if argc == 3 and strings.eq(argv[1], "create") then return control.dispatch("create", argv[2], envp) end
+	if strings.eq(argv[1], "invite") then
+		if argc == 2 then return control.dispatch("invite", "3600", envp) end
+		if argc == 4 and strings.eq(argv[2], "--ttl") then return control.dispatch("invite", argv[3], envp) end
+		return cli.fail("usage: silphroad invite [--ttl SECONDS]\n")
+	end
+	if argc == 3 and strings.eq(argv[1], "sign-invite") then return join.sign_invite(argv[2]) end
+	if argc == 3 and strings.eq(argv[1], "join") then
+		if not join.valid_invite(argv[2]) then return cli.fail("invalid invitation\n") end
+		return control.dispatch("join", argv[2], envp)
 	end
 	if strings.eq(argv[1], "doctor") then
 		if argc > 3 or (argc == 3 and argv[2][0] == 0) then return cli.fail("usage: silphroad doctor [PEER]\n") end

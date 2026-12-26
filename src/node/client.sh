@@ -5,6 +5,7 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 LC_ALL=C
 export PATH LC_ALL
 self=$1 action=$2 target=${3-}
+unset expected
 home=/var/lib/silphroad
 bin=$home/silphroad
 unit=/etc/systemd/system/silphroad-client.service
@@ -27,12 +28,20 @@ die() {
     echo "silphroad: $*" >&2
     exit 1
 }
-resolve() {
+profile_name() {
+    case $1 in ''|-*|*[!A-Za-z0-9_-]*) die 'invalid Road name';; esac
+    [ "${#1}" -le 255 ] || die 'Road name exceeds filesystem component length'
+}
+parse_server() {
     host=${server%:*}
     port=51800
     if [ "$host" != "$server" ]; then port=${server##*:}; fi
     case $host in ''|-*|*[!a-zA-Z0-9.-]*) die 'expected a hostname or IPv4 address';; esac
     case $port in ''|*[!0-9]*) die 'invalid UDP port';; esac
+    [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die 'invalid UDP port'
+}
+resolve() {
+    parse_server
     case $host in
         *[!0-9.]*)
             records=$(getent ahostsv4 "$host") || die "cannot resolve $host"
@@ -473,6 +482,75 @@ set_upd_traps() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 }
+if [ "$action" = hub-init ]; then
+    profile=$4
+    profile_name "$profile"
+    server=${SILPHROAD_HUB-$(uname -n):51800}
+    parse_server
+    if [ ! -e "$target" ]; then mkdir -m 700 -- "$target"; fi
+    [ -d "$target" ] && [ ! -L "$target" ] || die 'expected a hub directory'
+    cd -- "$target"
+    [ "$(stat -c '%u:%a' .)" = "$(id -u):700" ] || die 'use a private hub directory (mode 0700)'
+    dir=$(pwd -P)
+    case $dir$self in *[!a-zA-Z0-9./_+@\ -]*) die 'unsupported character in service path';; esac
+    set -C
+    for file in road.db hub.key invite.key hub.info silphroad-hub.service; do
+        [ ! -e "$file" ] && [ ! -L "$file" ] || die "refusing to replace $file"
+    done
+    road=$(od -An -N8 -tu8 /dev/urandom | tr -d ' ')
+    "$self" genkey > hub.key
+    head -c 32 /dev/urandom | base64 > invite.key
+    "$self" road init "$road" all
+    printf '%s %s:%s\n' "$profile" "$host" "$port" > hub.info
+    cat > silphroad-hub.service <<EOF
+[Unit]
+Description=Silph Road hub ($profile)
+After=network-online.target
+
+[Service]
+User=$(id -u)
+WorkingDirectory=$dir
+StandardInput=file:$dir/hub.key
+ExecStart="$self" hub 0.0.0.0:$port
+Restart=on-failure
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    echo "Created $profile (Road $road) in $dir"
+    echo "Hub key: $("$self" pubkey < hub.key)"
+    echo "Review and install $dir/silphroad-hub.service, or run here: silphroad hub 0.0.0.0:$port < hub.key"
+    exit 0
+fi
+if [ "$action" = invite ]; then
+    case $target in ''|0*|*[!0-9]*) die 'expected a positive TTL in seconds';; esac
+    now=$(date +%s)
+    [ "$target" -le "$((9223372036854775807 - now))" ] || die 'invitation expiry out of range'
+    read -r profile server < hub.info || die 'run invite in the initialized hub directory'
+    profile_name "$profile"
+    server=${SILPHROAD_HUB-$server}
+    parse_server
+    status=$("$self" road status) || die 'cannot read Road ID'
+    road=${status%% *}
+    pin=$("$self" pubkey < hub.key) || die 'cannot read hub key'
+    exec "$self" sign-invite "sr1:$profile:$host:$port:$road:$((now + target)):$pin" < invite.key
+fi
+if [ "$action" = join ]; then
+    case $target in *[!a-zA-Z0-9.:_+/=-]*) die 'invalid invitation';; esac
+    IFS=: read -r format profile host port expected expires pin signature <<EOF
+$target
+EOF
+    profile_name "$profile"
+    case $expected in ''|0*|*[!0-9]*) die 'invalid Road ID';; esac
+    case $expires in ''|0*|*[!0-9]*) die 'invalid invitation expiry';; esac
+    [ "$expires" -gt "$(date +%s)" ] || die 'invitation expired'
+    [ "${#pin}" = 44 ] && [ "${#signature}" = 128 ] || die 'invalid invitation'
+    server=$host:$port
+    parse_server
+    target=$server
+fi
 if [ "$action" = update-check-local ]; then
     set_upd_traps
     do_update_check 0 "$target"
@@ -940,7 +1018,7 @@ if [ "$action" = ssh-enable ]; then
 fi
 if [ ! -d "$home" ]; then
     if [ "$action" = ssh-key ]; then die 'not registered; run silphroad up first'; fi
-    [ "$action" = up ] && [ -n "$target" ] || die 'not registered; use silphroad up HOST'
+    { [ "$action" = up ] || [ "$action" = join ]; } && [ -n "$target" ] || die 'not registered; use silphroad up HOST'
     mkdir -m 700 "$home"
 fi
 [ "$(stat -c '%u:%a' "$home")" = 0:700 ] && [ ! -L "$home" ] || die "expected a private root-owned $home"
@@ -954,7 +1032,7 @@ if [ "$action" = down ] || [ "$action" = logout ]; then
     if [ -f "$unit" ]; then systemctl disable --now "$service"; fi
     "$self" dns-cleanup || true
     if [ "$action" = logout ]; then
-        rm -f "$unit" node.key identity assignment silphroad .key .identity .assignment .client ssh_user.pub
+        rm -f "$unit" node.key identity assignment profile .profile silphroad .key .identity .assignment .client ssh_user.pub
         systemctl daemon-reload
         rm -f "$ssh_client_conf"
         if [ -e "$sshd_conf" ] && [ ! -d "$sshd_conf" ]; then
@@ -1005,6 +1083,10 @@ if [ "$action" = ssh-key ]; then
 fi
 systemctl list-units --no-pager >/dev/null || die 'systemd is not running'
 [ ! -e /etc/systemd/system/silphroad-mesh.service ] || die 'an invitation-based client is already installed'
+if [ "$action" = join ]; then
+    [ ! -e identity ] || die 'already registered; use leave or switch first'
+    [ ! -e "profiles/$profile" ] || die 'profile already saved; use switch'
+fi
 write_ssh_client_conf
 if [ -f identity ]; then
     read -r server pin name < identity
@@ -1019,13 +1101,15 @@ else
     server=$target
     resolve
     stage '1/3' 'Contacting hub'
-    pin=$("$self" hub-key "$endpoint")
-    printf 'Hub key for %s: %s\nCompare with the hub administrator. Type yes if it matches: ' "$server" "$pin"
-    if [ "$control" = control ]; then
-        printf '\001'
-        [ "$(head -c 1)" = y ] || die 'hub not trusted'
-    else
-        read -r answer && [ "$answer" = yes ] || die 'hub not trusted'
+    if [ "$action" != join ]; then
+        pin=$("$self" hub-key "$endpoint")
+        printf 'Hub key for %s: %s\nCompare with the hub administrator. Type yes if it matches: ' "$server" "$pin"
+        if [ "$control" = control ]; then
+            printf '\001'
+            [ "$(head -c 1)" = y ] || die 'hub not trusted'
+        else
+            read -r answer && [ "$answer" = yes ] || die 'hub not trusted'
+        fi
     fi
     name=$(uname -n | cut -d. -f1 | tr 'A-Z' 'a-z')
     case $name in ''|-*|*-|*[!a-z0-9-]*) die 'invalid device hostname';; esac
@@ -1034,10 +1118,15 @@ else
         "$self" genkey > .key
         mv .key node.key
     fi
+    if [ "$action" = join ]; then
+        printf '%s %s\n' "$profile" "$expected" > .profile
+        mv .profile profile
+    fi
     printf '%s %s %s\n' "$server" "$pin" "$name" > .identity
     mv .identity identity
 fi
-"$self" check-client "$endpoint" "$pin" 1 1 0 < node.key
+if [ -f profile ]; then read -r profile expected < profile || die 'invalid Road profile'; fi
+"$self" check-client "$endpoint" "$pin" "${expected-1}" 1 0 < node.key
 printf 'Verify this device key when approving %s: ' "$name"
 "$self" pubkey < node.key
 stage '2/3' 'Checking registration'
@@ -1047,6 +1136,7 @@ while :; do
     reply=$("$self" "$op" "$endpoint" "$pin" "$name" < node.key) || die 'registration failed; check the hub and retry up with the same identity'
     set -- $reply
     [ "$#" = 4 ] || die 'invalid assignment'
+    [ -z "${expected-}" ] || [ "$expected" = "$2" ] || die 'invitation Road ID mismatch'
     if [ -f assignment ]; then
         read -r road version slot < assignment
         [ "$1" = 1 ] && [ "$road" = "$2" ] && [ "$slot" = "$4" ] || die 'registration changed or removed'

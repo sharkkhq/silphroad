@@ -123,6 +123,7 @@ test: build/tests node
 	bash tests/overview.sh
 	bash tests/doctor.sh
 	bash tests/json.sh
+	bash tests/everyday.sh
 
 integration: node
 	sh tests/tunnel.sh

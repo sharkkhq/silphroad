@@ -99,6 +99,8 @@ function run(action: *const u8, target: *const u8, remote: bool, operator: *cons
 		args[2] = lifecycle.installer()
 		args[5] = target
 		args[6] = nil
+	elseif strings.eq(action, "hub-init") then
+		args[7] = operator
 	elseif remote then
 		if target == nil then args[6] = "" end
 		args[7] = "control"
@@ -306,7 +308,25 @@ export function dispatch_update(argc: u64, argv: **const u8, envp: **const u8): 
 	return _update_usage()
 end
 
+export function init_hub(argc: u64, argv: **const u8, envp: **const u8): i64
+	local dir: *const u8 = nil
+	local name: *const u8 = nil
+	local i: u64 = 3
+	while i < argc do
+		if i + 1 >= argc or argv[i + 1][0] == 0 then return cli.fail("expected --dir PATH or --name NAME\n") end
+		if strings.eq(argv[i], "--dir") and dir == nil then dir = argv[i + 1]
+		elseif strings.eq(argv[i], "--name") and name == nil then name = argv[i + 1]
+		else return cli.fail("usage: silphroad hub init [--dir PATH] [--name NAME]\n") end
+		i += 2
+	end
+	if dir == nil then dir = "." end
+	if name == nil then name = "default" end
+	return run("hub-init", dir, false, name, envp)
+end
+
 export function dispatch(action: *const u8, target: *const u8, envp: **const u8): i64
+	if strings.eq(action, "create") then return run("hub-init", ".", false, target, envp) end
+	if strings.eq(action, "invite") then return run(action, target, false, "", envp) end
 	if strings.eq(action, "doctor") then return run(action, target, false, "", envp) end
 	if strings.eq(action, "services") then return run("firewall", "services", false, "", envp) end
 	if proc.geteuid() ~= 0 then
