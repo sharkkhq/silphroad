@@ -68,4 +68,20 @@ join_road() {
     wait "$hub" || test $? = 143
 }
 join_road "$token"
+installed=/usr/local/bin/silphroad
+install -m755 "$bin" "$installed"
+cp "$bin" /opt/candidate
+printf 'new build' >> /opt/candidate
+reject "$installed" update --rollback
+"$installed" update /opt/candidate
+cmp /opt/candidate "$installed"
+prev=$state/silphroad.prev
+cmp "$prev" "$bin"
+printf corrupt >> "$prev"
+reject "$installed" update --rollback
+cmp /opt/candidate "$installed"
+cp "$bin" "$prev"
+"$installed" update --rollback
+cmp "$bin" "$installed"
+cmp "$bin" "$state/silphroad"
 ISOLATED

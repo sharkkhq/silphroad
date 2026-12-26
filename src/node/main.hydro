@@ -134,7 +134,7 @@ function run(node: *Node): i64
 end
 
 function usage(): *const u8
-	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch | --json] | doctor [PEER] | ping PEER | logs [--follow] [--since TIME] | logout | register NAME | services [--json] | firewall status|apply|cleanup | update [--check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices [--json] | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND [--tcp-listen ADDR:PORT] | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] [--tcp-hub ADDR:PORT] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... [--tcp-hub ADDR:PORT] | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
+	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch | --json] | doctor [PEER] | ping PEER | logs [--follow] [--since TIME] | logout | register NAME | services [--json] | firewall status|apply|cleanup | update [--rollback | --check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices [--json] | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND [--tcp-listen ADDR:PORT] | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] [--tcp-hub ADDR:PORT] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... [--tcp-hub ADDR:PORT] | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
 end
 
 function snapshot(envp: **const u8): i64
@@ -261,7 +261,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		cli.print("  register NAME                   Register a local service\n")
 		cli.print("  ssh [user@]HOST                 Connect to a Road device\n")
 		cli.print("  ssh enable | disable | status   Manage incoming Road SSH\n")
-		cli.print("  version | update [--check]      Show the version, update or check for updates\n")
+		cli.print("  version | update [--check | --rollback]  Inspect, update or restore the previous client\n")
 		cli.print("  devices [--json]                List devices on the hub\n  approve NAME | remove NAME      Manage devices on the hub\n")
 		cli.print("\nFull guide: https://github.com/sharkkhq/silphroad/blob/main/GUIDE.md\n")
 		return 0

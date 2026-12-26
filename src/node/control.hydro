@@ -257,7 +257,7 @@ function _valid_source_arg(s: *const u8): bool
 end
 
 function _update_usage(): i64
-	return cli.fail("usage: silphroad update [--check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE]\n")
+	return cli.fail("usage: silphroad update [--rollback | --check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE]\n")
 end
 
 export function dispatch_update(argc: u64, argv: **const u8, envp: **const u8): i64
@@ -268,6 +268,10 @@ export function dispatch_update(argc: u64, argv: **const u8, envp: **const u8): 
 	end
 	if argc == 3 then
 		local a = argv[2]
+		if strings.eq(a, "--rollback") then
+			if not is_root then return cli.fail("administrator privileges required\n") end
+			return run("update-rollback", nil, false, "", envp)
+		end
 		if strings.eq(a, "--check") then
 			if is_root then return run("update-check", nil, false, "", envp) end
 			return request("update-check", nil, envp, true)

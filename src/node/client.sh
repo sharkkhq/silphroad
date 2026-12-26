@@ -615,7 +615,7 @@ if [ "$action" = update-clear-url ]; then
     echo 'Update URL cleared.'
     exit 0
 fi
-if [ "$action" = update ] || [ "$action" = update-force ]; then
+if [ "$action" = update ] || [ "$action" = update-force ] || [ "$action" = update-rollback ]; then
     if [ "$control" != control ]; then set_upd_traps; fi
     if [ "$control" = control ]; then
         [ "$action" = update ] && [ -z "$target" ] || die 'administrator privileges required'
@@ -645,8 +645,15 @@ if [ "$action" = update ] || [ "$action" = update-force ]; then
         [ -d /usr/local/bin ] && [ ! -L /usr/local/bin ] || die 'invalid /usr/local/bin'
         upd_stage_dir=/usr/local/bin
     fi
+    previous=$upd_stage_dir/silphroad.prev
     upd_src=$target
     upd_remote=0
+    if [ "$action" = update-rollback ]; then
+        for file in "$previous" "$previous.sha256"; do
+            [ -f "$file" ] && [ ! -L "$file" ] && [ "$(stat -c '%u:%a' "$file")" = 0:600 ] || die "missing or unsafe rollback file: $file"
+        done
+        upd_src=$previous
+    fi
     if [ -z "$upd_src" ]; then
         read_update_url || die 'no update URL configured; run: sudo silphroad update --set-url https://... (or pass a URL, --github, or local binary path)'
         upd_src=$pinned_url
@@ -693,6 +700,11 @@ if [ "$action" = update ] || [ "$action" = update-force ]; then
     cand=$upd_tmp2
     if [ "$upd_remote" = 1 ]; then
         printf '%s  %s\n' "$manifest_sha" "$cand" | sha256sum -c - >/dev/null || die 'SHA-256 verification failed'
+    fi
+    if [ "$action" = update-rollback ]; then
+        read -r digest < "$previous.sha256" || die 'cannot read rollback checksum'
+        case $digest in ''|*[!a-f0-9]*) die 'invalid rollback checksum';; esac
+        printf '%s  %s\n' "$digest" "$cand" | sha256sum -c - >/dev/null || die 'rollback SHA-256 verification failed'
     fi
     check_elf "$cand"
     chmod 700 "$cand" || die 'cannot set candidate permissions'
@@ -810,6 +822,18 @@ if [ "$action" = update ] || [ "$action" = update-force ]; then
             mesh_was_active=1
             systemctl restart silphroad-mesh.service || rollback_update 'cannot restart silphroad-mesh.service'
         fi
+    fi
+    # Only publish a recovery point after every active service restarted.
+    backup=${bak_usr:-${bak_opt:-$bak_home}}
+    if [ -n "$backup" ] && valid_ver "$old_ver" && ! cmp -s "$backup" "$cand"; then
+        upd_tmp3=$(mktemp "$upd_stage_dir/.prev.XXXXXXXX") || rollback_update 'cannot stage rollback binary'
+        cp "$backup" "$upd_tmp3" || rollback_update 'cannot retain rollback binary'
+        digest=$(sha256sum "$upd_tmp3") || rollback_update 'cannot checksum rollback binary'
+        if [ -n "$upd_tmp1" ]; then rm -f "$upd_tmp1"; fi
+        upd_tmp1=$(mktemp "$upd_stage_dir/.sha.XXXXXXXX") || rollback_update 'cannot stage rollback checksum'
+        printf '%s\n' "${digest%% *}" > "$upd_tmp1" || rollback_update 'cannot retain rollback checksum'
+        mv -fT "$upd_tmp3" "$previous" && mv -fT "$upd_tmp1" "$previous.sha256" || rollback_update 'cannot publish rollback files'
+        upd_tmp1= upd_tmp3=
     fi
     trap - PIPE
     if (
