@@ -22,6 +22,7 @@ import "services.asm" as services
 import "dns.asm" as road_dns
 import "version.asm" as ver
 import "ping.asm" as ping
+import "interface.asm" as iface
 
 // Reserve an outer transport header, tag and one padded relay header.
 export const MTU: usize = transport.MAX_PAYLOAD - 48
@@ -30,6 +31,7 @@ const DIRECT: u8 = 252
 const DRAIN_BUDGET: usize = 64
 const COMPACT: usize = 16
 const FAST_MS: u64 = 200
+const POLL_NETWORK: u64 = 5
 
 export struct Route
 	link: peer.Peer
@@ -676,6 +678,34 @@ function probe_tick(m: *Mesh, slot: usize, now: u64): bool
 	return transmit(m, slot, now, n, true)
 end
 
+export function network_changed(m: *Mesh, now: u64): bool
+	if not m.hubless then
+		// A new NAT binding needs a fresh handshake. Keep the old session
+		// usable while the hub authenticates the replacement endpoint.
+		m.next_map = 0
+		m.control.keepalive = 0
+		m.control.retry = 0
+		if not send_hub(m, peer.tick(&m.control, now, &m.outer[2]), false) then return false end
+	end
+	local i: usize = 0
+	while i < state.SLOTS do
+		local r = &m.routes[i]
+		if _route_active(m, r, now) then
+			if m.hubless then
+				r.link.keepalive = 0
+				if r.link.dial and now >= r.link.expires then r.link.retry = 0 end
+			else
+				cancel_probe(m, r)
+				r.next_probe = 0
+				r.confirming = false
+				if not probe_tick(m, i, now) then return false end
+			end
+		end
+		i += 1
+	end
+	return true
+end
+
 export function tick(m: *Mesh, now: u64): bool
 	local refresh = false
 	if not m.hubless then
@@ -976,6 +1006,10 @@ function _handle_ping_client(m: *Mesh, idx: usize, now: u64)
 	ping.server_armed(&m.ping, idx, &pkt[2], sent_direct, sent_ns, now)
 end
 
+function close_monitor(fd: i64)
+	if fd >= 0 then osfs.close(fd) end
+end
+
 export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	m.socket = socket
 	m.device = device
@@ -985,6 +1019,13 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	defer poll.close(&loop)
 	m.loop = &loop
 	if poll.add(&loop, socket.fd as i64, poll.POLL_READ, 1) < 0 or poll.add(&loop, device.handle, poll.POLL_READ, 2) < 0 then return cli.fail("cannot watch UDP/TUN\n") end
+	local monitor = iface.monitor()
+	if monitor >= 0 and poll.add(&loop, monitor, poll.POLL_READ, POLL_NETWORK) < 0 then
+		osfs.close(monitor)
+		monitor = -1
+	end
+	if monitor < 0 then cli.fail("warning: network change monitoring unavailable\n") end
+	defer close_monitor(monitor)
 	defer _close_dns(m)
 	defer ping.server_close(&m.ping, &loop)
 	if m.service then
@@ -1066,13 +1107,23 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 		while i < (count as usize) do
 			if events[i].user_data == 1 then
 				if not incoming(m, now, &buf[0]) then return cli.fail("mesh receive failed\n") end
+			elseif events[i].user_data == POLL_NETWORK then
+				local changed = iface.drain_changes(monitor)
+				if changed < 0 then
+					cli.fail("warning: network change monitor failed\n")
+					poll.remove(&loop, monitor)
+					osfs.close(monitor)
+					monitor = -1
+				elseif changed > 0 and not network_changed(m, now) then
+					return cli.fail("cannot refresh mesh paths\n")
+				end
 			elseif events[i].user_data == 3 then
 				_handle_dns(m)
 			elseif events[i].user_data == ping.POLL_LISTEN then
 				ping.server_accept(&m.ping, &loop, now)
 			elseif events[i].user_data >= ping.POLL_CLIENT_BASE and events[i].user_data < ping.POLL_CLIENT_BASE + (ping.MAX_CLIENTS as u64) then
 				_handle_ping_client(m, (events[i].user_data - ping.POLL_CLIENT_BASE) as usize, now)
-			elseif not outgoing(m, now, &buf[0]) then return cli.fail("mesh send failed\n") end
+			elseif events[i].user_data == 2 and not outgoing(m, now, &buf[0]) then return cli.fail("mesh send failed\n") end
 			i += 1
 		end
 	end

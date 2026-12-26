@@ -78,7 +78,7 @@ build/join.asm: src/node/join.hydro build/peer.asm build/cli.asm build/state.asm
 build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm build/directory.asm build/version.asm
 build/services.asm: src/node/services.hydro build/directory.asm build/state.asm
 build/ping.asm: src/node/ping.hydro build/cli.asm src/node/lifecycle.asm
-build/mesh.asm: src/node/mesh.hydro build/ping.asm build/manifest.asm build/services.asm build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm build/version.asm
+build/mesh.asm: src/node/mesh.hydro build/interface.asm build/ping.asm build/manifest.asm build/services.asm build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm build/version.asm
 build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.asm
 build/control.asm: src/node/control.hydro src/node/lifecycle.asm build/cli.asm
 build/ssh.asm: src/node/ssh.hydro build/control.asm build/directory.asm build/cli.asm

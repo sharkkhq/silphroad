@@ -43,6 +43,8 @@ import "lifecycle.asm" as lifecycle
 import "cli.asm" as cli
 import "ping.asm" as ping
 import "version.asm" as ver
+import "interface.asm" as iface
+import "rtnetlink.asm" as rtnetlink
 import "mesh.asm" as mesh
 import "mesh_tests.asm" as mesh_tests
 import "tests.asm" as suite
@@ -109,6 +111,9 @@ emit cli.rodata
 emit ping.text
 emit ping.rodata
 emit ver.text
+emit iface.text
+emit iface.rodata
+emit rtnetlink.text
 emit mesh.text
 emit mesh.rodata
 emit mesh_tests.text

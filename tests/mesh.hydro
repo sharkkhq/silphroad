@@ -78,6 +78,16 @@ export function run(): i64
 	if not mesh.tick(&m, now) or not mesh.incoming(&m, now + 10, &buf[0]) or r.direct_until ~= 0 then return 15 end
 	now = r.next_probe
 	if not mesh.tick(&m, now) or not mesh.incoming(&m, now + 10, &buf[0]) or r.direct_until <= now then return 16 end
+
+	// A network change bypasses both the control and peer deadlines.
+	m.control.dial = true
+	m.control.public_peer[0] = 9
+	m.control.retry = 99999
+	now += 20
+	if not mesh.network_changed(&m, now) then return 17 end
+	if m.control.retry ~= now + 5000 or m.next_map ~= 0 or m.control.keepalive ~= 0 then return 18 end
+	if not r.probe_inflight or r.probe_sent_at ~= now or m.metrics.active_probes ~= 1 then return 19 end
+	if not mesh.incoming(&m, now + 10, &buf[0]) or m.metrics.active_probes ~= 0 then return 20 end
 	return 0
 end
 

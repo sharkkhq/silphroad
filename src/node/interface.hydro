@@ -28,6 +28,34 @@ function clear_route(msg: *u8, size: usize): bool
 	return false
 end
 
+export function monitor(): i64
+	local fd = rtnetlink.monitor()
+	if fd < 0 then return fd end
+	local rc = rtnetlink.subscribe(fd)
+	if rc < 0 then
+		osfs.close(fd)
+		return rc
+	end
+	return fd
+end
+
+// The event contents aren't used. A short datagram read discards the tail.
+export function drain_changes(fd: i64): i64
+	local byte_read: u8 = 0
+	local changed: i64 = 0
+	local count: usize = 0
+	while count < 64 do
+		local n = osfs.read(fd, &byte_read, 1)
+		if n == -11 then break end
+		if n == -4 then continue end
+		// ENOBUFS means changes were lost; refresh just as for a notification.
+		if n < 0 and n ~= -105 then return n as i64 end
+		changed = 1
+		count += 1
+	end
+	return changed
+end
+
 export function available(): bool
 	local fd = rtnetlink.open()
 	if fd < 0 then return false end
