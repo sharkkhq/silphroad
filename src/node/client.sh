@@ -1065,19 +1065,55 @@ profile_files='node.key identity profile assignment ssh_user.pub'
 private_dir() {
     [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = 0:700 ] || die "expected a private root-owned $1"
 }
+mesh_unit_slot() {
+    [ -f "$mesh_unit" ] && [ ! -L "$mesh_unit" ] || return 0
+    exec_line=$(sed -n 's/^ExecStart=//p' "$mesh_unit" | head -n 1)
+    [ -n "$exec_line" ] || return 0
+    set -- $exec_line
+    [ "$#" -ge 7 ] || return 0
+    shift
+    case "$1" in
+        mesh-service|service|client) shift;;
+        *) return 0;;
+    esac
+    pos=0
+    skip=
+    for arg in "$@"; do
+        if [ -n "$skip" ]; then skip=; continue; fi
+        case "$arg" in
+            --tcp-hub) skip=1;;
+            --persist-tun|--no-persist-tun) ;;
+            *)
+                pos=$((pos + 1))
+                if [ "$pos" -eq 5 ]; then
+                    case "$arg" in
+                        ''|*[!0-9]*) return 0;;
+                        *) printf '%s\n' "$arg"; return 0;;
+                    esac
+                fi
+                ;;
+        esac
+    done
+}
 capture_tun() {
     tun_name=
+    tun_slot=
     if [ -f "$runtime/local.info" ] && [ ! -L "$runtime/local.info" ]; then
         read -r tun_slot tun_road tun_name < "$runtime/local.info" || :
     fi
     if [ -z "$tun_name" ]; then tun_name=${SILPHROAD_IFACE-}; fi
+    if [ -z "$tun_slot" ] && [ -f assignment ] && [ ! -L assignment ]; then
+        read -r tun_road tun_version tun_slot < assignment || :
+    fi
+    if [ -z "$tun_slot" ]; then tun_slot=$(mesh_unit_slot); fi
 }
 remove_tun() {
-    if [ -z "$tun_name" ]; then capture_tun; fi
-    if [ -n "$tun_name" ]; then
+    if [ -z "${tun_name-}" ] && [ -z "${tun_slot-}" ]; then capture_tun; fi
+    if [ -n "${tun_name-}" ] && [ -n "${tun_slot-}" ]; then
+        "$self" tun-cleanup "$tun_name" --slot "$tun_slot" || die 'cannot remove persistent tunnel'
+    elif [ -n "${tun_name-}" ]; then
         "$self" tun-cleanup "$tun_name" || die 'cannot remove persistent tunnel'
-    elif [ -f assignment ] && [ ! -L assignment ]; then
-        read -r tun_road tun_version tun_slot < assignment || die 'cannot read tunnel assignment'
+    elif [ -n "${tun_slot-}" ]; then
         "$self" tun-cleanup --slot "$tun_slot" || die 'cannot remove persistent tunnel'
     fi
 }

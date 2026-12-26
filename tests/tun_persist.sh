@@ -60,6 +60,7 @@ stop_n0() {
     n0_pid=
 }
 index() { ip -n n0 -o link show dev sr1 | sed -n 's/^\([0-9]*\):.*/\1/p'; }
+mtu() { ip -n n0 -o link show dev sr1 | sed -n 's/.*mtu \([0-9]*\).*/\1/p'; }
 configured() {
     ip -n n0 -4 addr show dev sr1 2>/dev/null | grep -q '10\.10\.0\.1/24' &&
     ip -n n0 -4 route show exact 10.10.0.0/24 | grep -q 'dev sr1 .*src 10\.10\.0\.1'
@@ -88,7 +89,9 @@ wait_for sh -c 'ip -n n1 link show dev road0 >/dev/null 2>&1'
 wait_for mesh_ready
 wait_for sh -c 'grep -q "0 42 sr1" /run/silphroad-client/local.info 2>/dev/null'
 old_index=$(index)
+old_mtu=$(mtu)
 [ -n "$old_index" ]
+[ -n "$old_mtu" ]
 
 cat > /run/tcp.py <<'PY'
 import os, socket, sys, time
@@ -137,12 +140,14 @@ for round in 1 2; do
     if [ "$round" -eq 2 ]; then rm -f /run/silphroad-client/local.info; fi
     stop_n0
     [ "$(index)" = "$old_index" ]
+    [ "$(mtu)" = "$old_mtu" ]
     configured
     if ip -n n0 link show dev sr2 >/dev/null 2>&1; then echo 'unexpected sr2' >&2; exit 1; fi
     if [ "$round" -eq 1 ]; then start_n0 --persist-tun; else start_n0; fi
     wait_for configured
     wait_for sh -c 'grep -q "0 42 sr1" /run/silphroad-client/local.info 2>/dev/null'
     [ "$(index)" = "$old_index" ]
+    [ "$(mtu)" = "$old_mtu" ]
     if ip -n n0 link show dev sr2 >/dev/null 2>&1; then echo 'restart allocated sr2' >&2; exit 1; fi
     alive "$tcp_pid"
     alive "$server_pid"
@@ -156,7 +161,13 @@ wait "$server_pid"; server_pid=
 stop_n0
 configured
 [ "$(index)" = "$old_index" ]
-ip netns exec n0 "$bin" tun-cleanup sr1
+[ "$(mtu)" = "$old_mtu" ]
+ip netns exec n0 "$bin" check-client 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 < /run/n0.key
+[ "$(index)" = "$old_index" ]
+[ "$(mtu)" = "$old_mtu" ]
+configured
+if ip netns exec n0 "$bin" tun-cleanup sr1 --slot 1 2>/dev/null; then echo 'wrong slot removed persistent TUN' >&2; exit 1; fi
+ip netns exec n0 "$bin" tun-cleanup sr1 --slot 0
 if ip -n n0 link show dev sr1 >/dev/null 2>&1; then echo 'persistent TUN survived cleanup' >&2; exit 1; fi
 if ip -n n0 -4 route show exact 10.10.0.0/24 | grep -q 'dev sr1'; then echo 'route survived cleanup' >&2; exit 1; fi
 ip -n n0 link show dev sr0 >/dev/null

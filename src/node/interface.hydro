@@ -12,9 +12,14 @@ import "cli.asm" as cli
 
 region text
 
-function request(name: *const u8, req: *u32)
+function request(name: *const u8, req: *u32): bool
 	mem.zero(req as *u8, 40)
-	if name ~= nil then mem.copy(req as *u8, name, strings.len(name)) end
+	if name ~= nil then
+		local n = strings.len(name)
+		if n >= 16 then return false end
+		mem.copy(req as *u8, name, n)
+	end
+	return true
 end
 
 export function valid_name(name: *const u8): bool
@@ -31,7 +36,7 @@ end
 
 function kind(fd: i64, name: *const u8): i64
 	local req: [10]u32
-	request(name, &req[0])
+	if not request(name, &req[0]) then return -22 end
 	local rc = osfs.ioctl(fd, 0x8927, &req[0] as u64) // SIOCGIFHWADDR
 	if rc < 0 then return rc end
 	local hardware = &req[4] as *u16
@@ -41,7 +46,7 @@ end
 
 function index(fd: i64, name: *const u8): i64
 	local req: [10]u32
-	request(name, &req[0])
+	if not request(name, &req[0]) then return 0 end
 	if osfs.ioctl(fd, 0x8933, &req[0] as u64) < 0 then return 0 end // SIOCGIFINDEX
 	return req[4] as i64
 end
@@ -59,11 +64,33 @@ end
 
 function address_matches(fd: i64, name: *const u8, ip: *const u8): i64
 	local req: [10]u32
-	request(name, &req[0])
+	if not request(name, &req[0]) then return -22 end
 	local rc = osfs.ioctl(fd, 0x8915, &req[0] as u64) // SIOCGIFADDR
 	if rc == -99 then return 2 end // EADDRNOTAVAIL: an unconfigured TUN
 	if rc < 0 then return rc end
-	if mem.eq(&req[5] as *const u8, ip, 4) then return 1 end
+	if (req[4] & 65535) == 2 and mem.eq(&req[5] as *const u8, ip, 4) then return 1 end
+	return 0
+end
+
+function sr_name(name: *const u8): bool
+	local n = strings.len(name)
+	if n < 3 or name[0] ~= 115 or name[1] ~= 114 then return false end
+	local i: usize = 2
+	while i < n do
+		if name[i] < 48 or name[i] > 57 then return false end
+		i += 1
+	end
+	return true
+end
+
+function road_address(fd: i64, name: *const u8): i64
+	local req: [10]u32
+	if not request(name, &req[0]) then return -22 end
+	local rc = osfs.ioctl(fd, 0x8915, &req[0] as u64) // SIOCGIFADDR
+	if rc == -99 then return 2 end // EADDRNOTAVAIL: address unset
+	if rc < 0 then return rc end
+	local addr = &req[5] as *const u8
+	if (req[4] & 65535) == 2 and addr[0] == 10 and addr[1] == 10 and addr[2] == 0 and addr[3] >= 1 and addr[3] <= 254 then return 1 end
 	return 0
 end
 
@@ -191,10 +218,16 @@ function routes(own: i64, ip: *const u8, name: *u8): bool
 	request[1] = 26 | (0x301 << 16) // RTM_GETROUTE, REQUEST | DUMP
 	request[2] = 1
 	request[4] = 2 // AF_INET
-	if osfs.write(fd, &request[0] as *u8, 28) ~= 28 then return false end
+	while true do
+		local w = osfs.write(fd, &request[0] as *u8, 28)
+		if w == -4 then continue end
+		if w ~= 28 then return false end
+		break
+	end
 	local buf: [65536]u8
 	while true do
 		local n = osfs.read(fd, &buf[0], 65536)
+		if n == -4 then continue end
 		if n <= 0 or n >= 65536 then return false end
 		local pos: usize = 0
 		while pos < (n as usize) do
@@ -238,11 +271,18 @@ export function select_name(road: u64, slot: usize, ip: *const u8, envp: **const
 	local ctl: udp.UdpSocket
 	if udp.open(&ctl) < 0 then return false end
 	defer udp.close(&ctl)
-	local rc = candidate(ctl.fd as i64, "sr0", ip)
-	if rc < 0 then return false end
-	if rc == 1 then mem.copy(name, "sr0", 4); return true end
+	local sr0_unconfigured = false
+	local rc = kind(ctl.fd as i64, "sr0")
+	if rc < 0 and rc ~= -19 then return false end
+	if rc == 1 then
+		local addr_rc = address_matches(ctl.fd as i64, "sr0", ip)
+		if addr_rc < 0 then return false end
+		if addr_rc == 1 then mem.copy(name, "sr0", 4); return true end
+		if addr_rc == 2 then sr0_unconfigured = true end
+	end
 	if not routes(0, ip, name) then return false end
 	if name[0] ~= 0 then return true end
+	if sr0_unconfigured then mem.copy(name, "sr0", 4); return true end
 	mem.copy(name, "sr%d", 5)
 	return true
 end
@@ -250,17 +290,21 @@ end
 export function cleanup(name: *const u8, slot: *const u8): i64
 	local chosen: [16]u8
 	mem.zero(&chosen[0], 16)
-	if name ~= nil and name[0] ~= 0 then
-		if not valid_name(name) then return cli.fail("invalid persistent tunnel name\n") end
-		mem.copy(&chosen[0], name, strings.len(name) + 1)
-	elseif slot ~= nil then
+	local has_ip = false
+	local ip: [4]u8
+	if slot ~= nil then
 		local n, ok = fmt.parse_u64(slot, strings.len(slot))
 		if not ok or n >= 254 then return cli.fail("invalid persistent tunnel slot\n") end
-		local ip: [4]u8
 		ip[0] = 10
 		ip[1] = 10
 		ip[2] = 0
 		ip[3] = (n + 1) as u8
+		has_ip = true
+	end
+	if name ~= nil and name[0] ~= 0 then
+		if not valid_name(name) then return cli.fail("invalid persistent tunnel name\n") end
+		mem.copy(&chosen[0], name, strings.len(name) + 1)
+	elseif has_ip then
 		if not routes(0, &ip[0], &chosen[0]) then return cli.fail("cannot locate persistent tunnel\n") end
 	end
 	local fallback = chosen[0] == 0
@@ -272,14 +316,18 @@ export function cleanup(name: *const u8, slot: *const u8): i64
 	if rc == -19 then return 0 end
 	if rc == 0 and name == nil then return 0 end
 	if rc ~= 1 then return cli.fail("refusing to remove a non-TUN interface\n") end
-	if fallback and slot ~= nil then
-		local n, ok = fmt.parse_u64(slot, strings.len(slot))
-		local ip: [4]u8
-		ip[0] = 10
-		ip[1] = 10
-		ip[2] = 0
-		ip[3] = (n + 1) as u8
-		if not ok or address_matches(ctl.fd as i64, &chosen[0], &ip[0]) ~= 1 then return 0 end
+	if has_ip then
+		local addr_rc = address_matches(ctl.fd as i64, &chosen[0], &ip[0])
+		if addr_rc ~= 1 and not (addr_rc == 2 and sr_name(&chosen[0])) then
+			if fallback then return 0 end
+			return cli.fail("refusing to remove tunnel without matching Road address\n")
+		end
+	else
+		local addr_rc = road_address(ctl.fd as i64, &chosen[0])
+		if not sr_name(&chosen[0]) or (addr_rc ~= 1 and addr_rc ~= 2) then
+			if fallback then return 0 end
+			return cli.fail("refusing to remove tunnel not owned by Silph Road\n")
+		end
 	end
 	local device: tun.Tun
 	local cfg: tun.TunConfig
