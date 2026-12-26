@@ -36,6 +36,15 @@ import "std/crypto/sha512.asm" as sha512
 import "std/crypto/ed25519.asm" as ed25519
 import "manifest.asm" as manifest
 import "manifest_tests.asm" as manifest_tests
+import "std/os/linux.asm" as linux
+import "std/os/linux_proc.asm" as proc
+import "std/os/tun.asm" as tun
+import "lifecycle.asm" as lifecycle
+import "cli.asm" as cli
+import "ping.asm" as ping
+import "version.asm" as ver
+import "mesh.asm" as mesh
+import "mesh_tests.asm" as mesh_tests
 import "tests.asm" as suite
 
 org host.ORG_BASE
@@ -91,6 +100,18 @@ emit manifest.text
 emit manifest.rodata
 emit manifest_tests.text
 emit manifest_tests.rodata
+emit linux.text
+emit proc.text
+emit tun.text
+emit lifecycle.text
+emit cli.text
+emit cli.rodata
+emit ping.text
+emit ping.rodata
+emit ver.text
+emit mesh.text
+emit mesh.rodata
+emit mesh_tests.text
 emit suite.text
 align host.PAGE_SIZE
 text_end:

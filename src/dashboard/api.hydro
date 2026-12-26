@@ -178,7 +178,7 @@ function _write_snapshot(cfg: *const Config, s: *const state.State, dst: *u8, ca
 	local now = clock.clock_realtime_ns() / 1000000000
 	local p: cli.Presence
 	mem.zero(&p as *u8, sizeof(cli.Presence))
-	local presence_ok = osfs.read_file_buf(".presence", &p as *u8, sizeof(cli.Presence)) == (sizeof(cli.Presence) as isize) and now < p.until_sec and p.until_sec <= now + 12
+	local presence_ok = osfs.read_file_buf(".presence", &p as *u8, cli.PRESENCE_BASE) == (cli.PRESENCE_BASE as isize) and now < p.until_sec and p.until_sec <= now + 12
 	local hub_online = presence_ok
 	local presence_fresh = presence_ok and p.version == s.version
 	local vt: directory.VersionTable

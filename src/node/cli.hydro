@@ -8,12 +8,31 @@ import "std/os/linux.asm" as linux
 import "std/enc/codec.asm" as codec
 import "std/fmt.asm" as fmt
 
+export struct Telemetry
+	direct_tx: u64
+	direct_rx: u64
+	relay_tx: u64
+	relay_rx: u64
+	udp_again: u64
+	udp_drops: u64
+	tun_again: u64
+	tun_drops: u64
+	path_failovers: u64
+	active_probes: u64
+end
+
 export struct Presence
 	until_sec: u64
 	version: u64
 	connected: bool
 	peers: [state.SLOTS]u8
+	metrics: Telemetry
+	rtt_ms: [state.SLOTS]u32
+	jitter_ms: [state.SLOTS]u32
+	observed: [state.SLOTS]bool
 end
+
+export const PRESENCE_BASE: usize = offsetof(Presence, metrics)
 
 export struct Peer
 	slot: usize
@@ -182,9 +201,11 @@ export function address(slot: usize)
 end
 
 // Best-effort telemetry, never an authorization input.
-export function publish(p: *Presence, now: u64)
+export function publish(p: *Presence, now: u64, client: bool)
 	p.until_sec = now + 12
-	if osfs.write_file_all(".presence.new", p as *const u8, sizeof(Presence)) ~= 0 or osfs.rename(".presence.new", ".presence") ~= 0 then
+	local size = PRESENCE_BASE
+	if client then size = sizeof(Presence) end
+	if osfs.write_file_all(".presence.new", p as *const u8, size) ~= 0 or osfs.rename(".presence.new", ".presence") ~= 0 then
 		fail("cannot update connection status\n")
 	end
 end

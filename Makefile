@@ -97,7 +97,8 @@ build/state_tests.asm: tests/state.hydro build/state.asm
 build/directory_tests.asm: tests/directory.hydro build/directory.asm build/state.asm build/transport.asm
 build/services_tests.asm: tests/services.hydro build/services.asm
 build/dns_tests.asm: tests/dns.hydro build/dns.asm build/directory.asm
-build/tests.asm: tests/main.hydro build/manifest_tests.asm build/services_tests.asm build/map_tests.asm build/state_tests.asm build/link.asm build/transport_tests.asm build/peer_tests.asm build/directory_tests.asm build/dns_tests.asm
+build/mesh_tests.asm: tests/mesh.hydro build/mesh.asm
+build/tests.asm: tests/main.hydro build/mesh_tests.asm build/manifest_tests.asm build/services_tests.asm build/map_tests.asm build/state_tests.asm build/link.asm build/transport_tests.asm build/peer_tests.asm build/directory_tests.asm build/dns_tests.asm
 
 build/%.asm: $(HYDRO) | build
 	$(HYDRO) compile $(filter %.hydro,$^) -I $(SAPPHIRE_ROOT) -I build -I src/node -I src/dashboard --reproducible -o $@.tmp

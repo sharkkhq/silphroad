@@ -180,11 +180,11 @@ Use `--json` instead of parsing terminal output. On success stdout is one JSON o
 
 | Command | Fields |
 | --- | --- |
-| `silphroad status --json` | `software_version`, `protocol`, `service_version`, `hub_version`, `hub_connected`, `presence_fresh`, `dns` (`mode`, `address`, `port`), `peers` |
+| `silphroad status --json` | `software_version`, `protocol`, `service_version`, `hub_version`, `hub_connected`, `presence_fresh`, `dns` (`mode`, `address`, `port`), `peers`, `telemetry` (fresh reports) |
 | `silphroad services --json` | `available`, `services` (each has `slot`, `address`, `name`, `protocol` (`tcp` or `udp`), and numeric `port`) |
 | `silphroad [--dir PATH] devices --json` | Hub owner only: `id` and `version` as decimal strings, `policy`, `hub_online`, `presence_fresh`, `hub_version`, `members`, `invited` |
 
-`peers` contains active sessions with `slot`, `address`, nullable `name`, and `path` (`direct` or `relay`). Join services to peers by `slot` within the same Road. A missing or stale connection report gives `presence_fresh: false` and no active peers, not proof that every peer is offline. Versions from other processes can be `null`. Service availability describes the directory, not a successful TCP connection.
+`peers` contains active sessions with `slot`, `address`, nullable `name`, and `path` (`direct` or `relay`). When measured, `rtt_ms` and `jitter_ms` describe the last direct probe round trip and smoothed variation. `telemetry` reports client-lifetime packet counts (`direct_tx`, `direct_rx`, `relay_tx`, `relay_rx`), nonblocking I/O (`udp_again`, `tun_again`, including normal drain completion), `udp_drops`, `tun_drops`, `path_failovers`, and the current number of `active_probes`. Join services to peers by `slot` within the same Road. A missing or stale connection report gives `presence_fresh: false` and no active peers, not proof that every peer is offline. Versions from other processes can be `null`. Service availability describes the directory, not a successful TCP connection.
 
 ## Versioning and updates
 

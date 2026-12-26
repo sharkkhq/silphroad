@@ -256,6 +256,27 @@ for p in d["peers"]:
     assert list(p) == ["slot", "address", "name", "path"], list(p)
 PY
 
+# Extended client report, including an observed sub-millisecond round trip.
+python3 - <<'PY'
+import struct
+with open('/run/silphroad-client/.presence', 'ab') as f:
+    f.write(struct.pack('<10Q', *range(1, 11)))
+    f.write(struct.pack('<I', 32) + bytes(253 * 4))
+    f.write(struct.pack('<I', 7) + bytes(253 * 4))
+    f.write(bytes([1, 1]) + bytes(252) + bytes(2))
+PY
+"$bin" status --json > status.json
+python3 - <<'PY'
+import json
+d = json.load(open('status.json'))
+keys = 'direct_tx direct_rx relay_tx relay_rx udp_again udp_drops tun_again tun_drops path_failovers active_probes'.split()
+assert d['telemetry'] == dict(zip(keys, range(1, 11))), d
+p, q, r = d['peers']
+assert (p['rtt_ms'], p['jitter_ms']) == (32, 7)
+assert (q['rtt_ms'], q['jitter_ms']) == (0, 0)
+assert 'rtt_ms' not in r and 'jitter_ms' not in r
+PY
+
 printf 'none 0 hosts\n' > /run/silphroad-client/dns.info
 "$bin" status --json > status.json
 python3 - <<'PY'

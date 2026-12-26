@@ -28,7 +28,7 @@ esac
 # Read cli.Presence once across atomic replacements. Both Linux targets are LE.
 presence=
 if readable "$run/.presence"; then
-    presence=$(od -An -v -tu1 -N273 "$run/.presence" | awk -v now="$(date +%s)" '
+    presence=$(od -An -v -tu1 -N272 "$run/.presence" | awk -v now="$(date +%s)" '
         { for (i=1; i<=NF; i++) b[n++]=$i }
         END {
             if (n != 272 || b[16] > 1) exit 1

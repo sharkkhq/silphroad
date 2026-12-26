@@ -106,7 +106,7 @@ function status(s: *state.State): i64
 end
 
 function _read_presence(path: *const u8, p: *cli.Presence): bool
-	if not _read_exact(path, p as *u8, sizeof(cli.Presence)) then return false end
+	if not _read_report(path, p) then return false end
 	local now = clock.clock_realtime_ns() / 1000000000
 	local flag = &p.connected as *u8
 	if now >= p.until_sec or p.until_sec > now + 12 or flag[0] > 1 then return false end
@@ -445,7 +445,8 @@ function _emit_address(s: *JsonSink, slot: usize)
 	_sink_byte(s, 34)
 end
 
-function _read_exact(path: *const u8, dst: *u8, size: usize): bool
+function _read_report(path: *const u8, p: *cli.Presence): bool
+	local dst = p as *u8
 	local flags: i32 = (sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC) as i32
 	local fd = osfs.openat(sys.AT_FDCWD as i32, path, flags, 0) as i64
 	if fd == -2 then return false end
@@ -454,7 +455,10 @@ function _read_exact(path: *const u8, dst: *u8, size: usize): bool
 		return false
 	end
 	defer osfs.close(fd)
-	if osfs.handle_size(fd) ~= (size as i64) then
+	local size = osfs.handle_size(fd) as usize
+	if size == cli.PRESENCE_BASE then
+		mem.zero(&dst[size], sizeof(cli.Presence) - size)
+	elseif size ~= sizeof(cli.Presence) then
 		cli.fail("invalid connection report size\n")
 		return false
 	end
@@ -708,9 +712,30 @@ function _scan_services(fd: i64, sink: *JsonSink, writing: bool, first: *bool): 
 	return used == 0
 end
 
-// Stable machine-readable client snapshot:
-// {software_version, protocol, service_version, hub_version, hub_connected,
-//  presence_fresh, dns: {mode, address, port}, peers: [{slot, address, name, path}]}
+function _metrics(s: *JsonSink, t: *const cli.Telemetry)
+	_sink_lit(s, ",\"telemetry\":{\"direct_tx\":")
+	_sink_u64(s, t.direct_tx)
+	_sink_lit(s, ",\"direct_rx\":")
+	_sink_u64(s, t.direct_rx)
+	_sink_lit(s, ",\"relay_tx\":")
+	_sink_u64(s, t.relay_tx)
+	_sink_lit(s, ",\"relay_rx\":")
+	_sink_u64(s, t.relay_rx)
+	_sink_lit(s, ",\"udp_again\":")
+	_sink_u64(s, t.udp_again)
+	_sink_lit(s, ",\"udp_drops\":")
+	_sink_u64(s, t.udp_drops)
+	_sink_lit(s, ",\"tun_again\":")
+	_sink_u64(s, t.tun_again)
+	_sink_lit(s, ",\"tun_drops\":")
+	_sink_u64(s, t.tun_drops)
+	_sink_lit(s, ",\"path_failovers\":")
+	_sink_u64(s, t.path_failovers)
+	_sink_lit(s, ",\"active_probes\":")
+	_sink_u64(s, t.active_probes)
+	_sink_byte(s, 125)
+end
+
 export function json_status(): i64
 	local sink: JsonSink
 	_sink_init(&sink)
@@ -771,12 +796,20 @@ export function json_status(): i64
 				end
 				_sink_lit(&sink, ",\"path\":")
 				if p.peers[i] == 2 then _sink_lit(&sink, "\"direct\"") else _sink_lit(&sink, "\"relay\"") end
+				if p.observed[i] then
+					_sink_lit(&sink, ",\"rtt_ms\":")
+					_sink_u64(&sink, p.rtt_ms[i] as u64)
+					_sink_lit(&sink, ",\"jitter_ms\":")
+					_sink_u64(&sink, p.jitter_ms[i] as u64)
+				end
 				_sink_byte(&sink, 125)
 			end
 			i += 1
 		end
 	end
-	_sink_lit(&sink, "]}\n")
+	_sink_byte(&sink, 93)
+	if fresh then _metrics(&sink, &p.metrics) end
+	_sink_lit(&sink, "}\n")
 	return _sink_finish(&sink)
 end
 

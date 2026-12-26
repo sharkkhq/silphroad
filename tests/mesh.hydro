@@ -1,0 +1,47 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/net/udp.asm" as udp
+import "mesh.asm" as mesh
+
+region text
+
+function bound_port(fd: i64): u16
+	local addr: [16]u8
+	local len: u32 = 16
+	local result: i64 = 0
+	asm portable (in(p0 = fd @ abi.arg0, p1 = &addr[0] @ abi.arg1, p2 = &len @ abi.arg2), out(rv = result @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			sys_trap 51 // getsockname
+		elseif_arch aarch64
+			sys_trap 204
+		end
+	]=]
+	if result ~= 0 then return 0 end
+	return ((addr[2] as u16) << 8) | (addr[3] as u16)
+end
+
+export function run(): i64
+	local m: mesh.Mesh
+	mem.zero(&m as *u8, sizeof(mesh.Mesh))
+	local sock: udp.UdpSocket
+	local addr: udp.UdpAddr
+	udp.addr_ipv4(127, 0, 0, 1, 0, &addr)
+	if udp.bind_addr(&sock, &addr) < 0 then return 1 end
+	defer udp.close(&sock)
+	addr.port = bound_port(sock.fd as i64)
+	if udp.set_nonblock(&sock, true) < 0 or addr.port == 0 then return 2 end
+	m.socket = &sock
+	local buf: [65535]u8
+	buf[0] = 0
+	local i: usize = 0
+	while i < 66 do
+		if udp.send_to(&sock, &addr, &buf[0], 1) ~= 1 then return 3 end
+		i += 1
+	end
+	if not mesh.incoming(&m, 100, &buf[0]) or m.metrics.udp_drops ~= 64 or m.metrics.udp_again ~= 0 then return 4 end
+	if not mesh.incoming(&m, 100, &buf[0]) or m.metrics.udp_drops ~= 66 or m.metrics.udp_again ~= 1 then return 5 end
+	return 0
+end
+
+end

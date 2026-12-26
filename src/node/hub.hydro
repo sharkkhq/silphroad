@@ -781,7 +781,7 @@ export function run(bind_text: *const u8): i64
 				if _is_connected(&hub.clients[i], now) and now < hub.clients[i].seen + 15000 then report.peers[i] = 1 end
 				i += 1
 			end
-			cli.publish(&report, hub.checked)
+			cli.publish(&report, hub.checked, false)
 			_publish_versions(&hub, now)
 			next_report = now + 5000
 		end
