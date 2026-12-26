@@ -57,6 +57,6 @@ subscribe:
 	end
 align 4
 groups:
-	// sockaddr_nl: AF_NETLINK, kernel-assigned port, LINK | IPV4_IFADDR | IPV4_ROUTE
-	byte 16, 0, 0, 0, 0, 0, 0, 0, 0x51, 0, 0, 0
+	// sockaddr_nl: AF_NETLINK, kernel-assigned port, LINK | IPV4/IPV6 IFADDR & ROUTE (0x0551)
+	byte 16, 0, 0, 0, 0, 0, 0, 0, 0x51, 0x05, 0, 0
 end

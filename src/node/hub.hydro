@@ -121,7 +121,15 @@ end
 
 // Fixed buckets keep source accounting bounded even with spoofed IPs.
 function _source(ep: *const udp.UdpAddr): usize
-	return (ep.ip[0] ^ ep.ip[1] ^ ep.ip[2] ^ ep.ip[3]) as usize
+	local h: u8 = ep.ip[0] ^ ep.ip[1] ^ ep.ip[2] ^ ep.ip[3]
+	if ep.family == udp.AF_IPV6 then
+		local i: usize = 4
+		while i < 16 do
+			h ^= ep.ip[i]
+			i += 1
+		end
+	end
+	return h as usize
 end
 
 function _rd32(p: *const u8, off: usize): u32
