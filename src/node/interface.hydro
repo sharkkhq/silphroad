@@ -1,32 +1,153 @@
 module_version 0, 1, 0
 
 import "std/os/fs.asm" as osfs
+import "std/os/tun.asm" as tun
 import "std/net/udp.asm" as udp
 import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/fmt.asm" as fmt
+import "std/abi/linux.asm" as sys
 import "rtnetlink.asm" as rtnetlink
 import "cli.asm" as cli
 
 region text
 
+function request(name: *const u8, req: *u32)
+	mem.zero(req as *u8, 40)
+	if name ~= nil then mem.copy(req as *u8, name, strings.len(name)) end
+end
+
+export function valid_name(name: *const u8): bool
+	local n = strings.len(name)
+	if n == 0 or n > 15 or strings.eq(name, ".") or strings.eq(name, "..") then return false end
+	local i: usize = 0
+	while i < n do
+		local c = name[i]
+		if not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 45 or c == 46) then return false end
+		i += 1
+	end
+	return true
+end
+
+function kind(fd: i64, name: *const u8): i64
+	local req: [10]u32
+	request(name, &req[0])
+	local rc = osfs.ioctl(fd, 0x8927, &req[0] as u64) // SIOCGIFHWADDR
+	if rc < 0 then return rc end
+	local hardware = &req[4] as *u16
+	if hardware[0] == 65534 then return 1 end // ARPHRD_NONE (TUN)
+	return 0
+end
+
+function index(fd: i64, name: *const u8): i64
+	local req: [10]u32
+	request(name, &req[0])
+	if osfs.ioctl(fd, 0x8933, &req[0] as u64) < 0 then return 0 end // SIOCGIFINDEX
+	return req[4] as i64
+end
+
+function index_name(fd: i64, idx: u32, out: *u8): bool
+	local req: [10]u32
+	request(nil, &req[0])
+	req[4] = idx
+	if osfs.ioctl(fd, 0x8910, &req[0] as u64) < 0 then return false end // SIOCGIFNAME
+	local name = &req[0] as *const u8
+	if not valid_name(name) then return false end
+	mem.copy(out, name, strings.len(name) + 1)
+	return true
+end
+
+function address_matches(fd: i64, name: *const u8, ip: *const u8): i64
+	local req: [10]u32
+	request(name, &req[0])
+	local rc = osfs.ioctl(fd, 0x8915, &req[0] as u64) // SIOCGIFADDR
+	if rc == -99 then return 2 end // EADDRNOTAVAIL: an unconfigured TUN
+	if rc < 0 then return rc end
+	if mem.eq(&req[5] as *const u8, ip, 4) then return 1 end
+	return 0
+end
+
+function candidate(fd: i64, name: *const u8, ip: *const u8): i64
+	local rc = kind(fd, name)
+	if rc == -19 then return 0 end // ENODEV: absent
+	if rc < 0 then return rc end
+	if rc == 0 then return 0 end
+	rc = address_matches(fd, name, ip)
+	if rc == 2 then return 1 end
+	return rc
+end
+
+function identity(road: u64, slot: usize, name: *u8): bool
+	local fd = osfs.openat(sys.AT_FDCWD as i32, "/run/silphroad-client/local.info", (sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC) as i32, 0) as i64
+	if fd < 0 then return false end
+	defer osfs.close(fd)
+	local buf: [65]u8
+	local n: usize = 0
+	while n < 65 do
+		local got = osfs.read(fd, &buf[n], 65 - n)
+		if got == -4 then continue end
+		if got < 0 then return false end
+		if got == 0 then break end
+		n += got as usize
+	end
+	if n < 6 or n > 64 or buf[n - 1] ~= 10 then return false end
+	local a, found = strings.find_byte(&buf[0], n, 32)
+	if not found or a + 1 >= n then return false end
+	local b, ok = strings.find_byte(&buf[a + 1], n - a - 1, 32)
+	if not ok then return false end
+	local got_slot, slot_ok = fmt.parse_u64(&buf[0], a)
+	local got_road, road_ok = fmt.parse_u64(&buf[a + 1], b)
+	if not slot_ok or not road_ok or got_slot ~= (slot as u64) or got_road ~= road then return false end
+	local start = a + b + 2
+	local len = n - start - 1
+	if len == 0 or len > 15 then return false end
+	mem.copy(name, &buf[start], len)
+	name[len] = 0
+	return valid_name(name)
+end
+
 // RTM_NEWROUTE: compare the shared prefix, including host and covering routes.
-function clear_route(msg: *u8, size: usize): bool
+function clear_route(msg: *u8, size: usize, own: i64, fd: i64, ip: *const u8, out: *u8): bool
 	if size < 28 or msg[16] ~= 2 or msg[17] > 32 then return false end
 	if msg[17] == 0 then return true end
 	local bits = msg[17] as u32
 	if bits > 24 then bits = 24 end
 	local pos: usize = 28
+	local dst = false
+	local host = false
+	local broadcast = false
+	local idx: u32 = 0
 	while pos + 4 <= size do
 		local attr = &msg[pos] as *u16
 		local len = attr[0] as usize
 		if len < 4 or pos + len > size then return false end
 		if attr[1] == 1 then
 			if len ~= 8 then return false end
-			local ip = ((msg[pos+4] as u32) << 16) | ((msg[pos+5] as u32) << 8) | (msg[pos+6] as u32)
-			return ((ip ^ 0x0a0a00) >> (24 - bits)) ~= 0
+			local value = ((msg[pos+4] as u32) << 16) | ((msg[pos+5] as u32) << 8) | (msg[pos+6] as u32)
+			if ((value ^ 0x0a0a00) >> (24 - bits)) ~= 0 then return true end
+			dst = msg[17] == 24 and value == 0x0a0a00 and msg[pos+7] == 0
+			host = msg[17] == 32 and value == 0x0a0a00 and ip ~= nil and msg[pos+7] == ip[3]
+			broadcast = msg[17] == 32 and value == 0x0a0a00 and msg[pos+7] == 255
+		elseif attr[1] == 4 then
+			if len ~= 8 then return false end
+			idx = (&msg[pos+4] as *u32)[0]
 		end
 		pos += ((len + 3) / 4) * 4
 	end
-	return false
+	if not dst and msg[17] == 24 then return false end
+	if out ~= nil and out[0] == 0 and dst and msg[23] == 1 and idx ~= 0 then
+		local found: [16]u8
+		mem.zero(&found[0], 16)
+		if index_name(fd, idx, &found[0]) and candidate(fd, &found[0], ip) == 1 then
+			mem.copy(out, &found[0], strings.len(&found[0]) + 1)
+			return true
+		end
+	end
+	if own > 0 and idx == (own as u32) then
+		if host and msg[23] == 2 then return true end // RTN_LOCAL
+		if broadcast and msg[23] == 3 then return true end // RTN_BROADCAST
+	end
+	return dst and msg[23] == 1 and own > 0 and idx == (own as u32)
 end
 
 export function monitor(): i64
@@ -57,7 +178,10 @@ export function drain_changes(fd: i64): i64
 	return changed
 end
 
-export function available(): bool
+function routes(own: i64, ip: *const u8, name: *u8): bool
+	local ctl: udp.UdpSocket
+	if udp.open(&ctl) < 0 then return false end
+	defer udp.close(&ctl)
 	local fd = rtnetlink.open()
 	if fd < 0 then return false end
 	defer osfs.close(fd)
@@ -80,11 +204,98 @@ export function available(): bool
 			if len < 16 or pos + len > (n as usize) or hdr[2] ~= 1 or (hdr[1] & 0x100000) ~= 0 then return false end
 			local kind = hdr[1] & 65535
 			if kind == 3 then return len >= 20 and hdr[4] == 0 end
-			if kind ~= 24 or not clear_route(&buf[pos], len) then return false end
+			if kind ~= 24 then return false end
+			local clear = clear_route(&buf[pos], len, own, ctl.fd as i64, ip, name)
+			if name == nil and not clear then return false end
 			pos += ((len + 3) / 4) * 4
 		end
 	end
 	return false
+end
+
+export function available(name: *const u8, ip: *const u8): bool
+	local own: i64 = 0
+	if name ~= nil then
+		local ctl: udp.UdpSocket
+		if udp.open(&ctl) < 0 then return false end
+		defer udp.close(&ctl)
+		local rc = kind(ctl.fd as i64, name)
+		if rc == 1 and address_matches(ctl.fd as i64, name, ip) == 0 then return false end
+		if rc == 1 then own = index(ctl.fd as i64, name) end
+	end
+	return routes(own, ip, nil)
+end
+
+export function select_name(road: u64, slot: usize, ip: *const u8, envp: **const u8, name: *u8): bool
+	local explicit = cli.getenv(envp, "SILPHROAD_IFACE")
+	if explicit ~= nil and explicit[0] ~= 0 then
+		if not valid_name(explicit) then return false end
+		mem.copy(name, explicit, strings.len(explicit) + 1)
+		return true
+	end
+	if identity(road, slot, name) then return true end
+	name[0] = 0
+	local ctl: udp.UdpSocket
+	if udp.open(&ctl) < 0 then return false end
+	defer udp.close(&ctl)
+	local rc = candidate(ctl.fd as i64, "sr0", ip)
+	if rc < 0 then return false end
+	if rc == 1 then mem.copy(name, "sr0", 4); return true end
+	if not routes(0, ip, name) then return false end
+	if name[0] ~= 0 then return true end
+	mem.copy(name, "sr%d", 5)
+	return true
+end
+
+export function cleanup(name: *const u8, slot: *const u8): i64
+	local chosen: [16]u8
+	mem.zero(&chosen[0], 16)
+	if name ~= nil and name[0] ~= 0 then
+		if not valid_name(name) then return cli.fail("invalid persistent tunnel name\n") end
+		mem.copy(&chosen[0], name, strings.len(name) + 1)
+	elseif slot ~= nil then
+		local n, ok = fmt.parse_u64(slot, strings.len(slot))
+		if not ok or n >= 254 then return cli.fail("invalid persistent tunnel slot\n") end
+		local ip: [4]u8
+		ip[0] = 10
+		ip[1] = 10
+		ip[2] = 0
+		ip[3] = (n + 1) as u8
+		if not routes(0, &ip[0], &chosen[0]) then return cli.fail("cannot locate persistent tunnel\n") end
+	end
+	local fallback = chosen[0] == 0
+	if fallback then mem.copy(&chosen[0], "sr0", 4) end
+	local ctl: udp.UdpSocket
+	if udp.open(&ctl) < 0 then return cli.fail("cannot open tunnel control socket\n") end
+	defer udp.close(&ctl)
+	local rc = kind(ctl.fd as i64, &chosen[0])
+	if rc == -19 then return 0 end
+	if rc == 0 and name == nil then return 0 end
+	if rc ~= 1 then return cli.fail("refusing to remove a non-TUN interface\n") end
+	if fallback and slot ~= nil then
+		local n, ok = fmt.parse_u64(slot, strings.len(slot))
+		local ip: [4]u8
+		ip[0] = 10
+		ip[1] = 10
+		ip[2] = 0
+		ip[3] = (n + 1) as u8
+		if not ok or address_matches(ctl.fd as i64, &chosen[0], &ip[0]) ~= 1 then return 0 end
+	end
+	local device: tun.Tun
+	local cfg: tun.TunConfig
+	mem.zero(&cfg as *u8, sizeof(tun.TunConfig))
+	cfg.name = (&chosen[0] as *const u8) as u64
+	cfg.name_len = strings.len(&chosen[0]) as u32
+	if tun.open(&device, &cfg) < 0 then return cli.fail("cannot attach persistent tunnel for cleanup\n") end
+	defer tun.close(&device)
+	if osfs.ioctl(device.handle, 0x400454cb, 0) < 0 then return cli.fail("cannot disable tunnel persistence\n") end
+	return 0
+end
+
+export function persist(device: *tun.Tun, enabled: bool): bool
+	local value: u64 = 0
+	if enabled then value = 1 end
+	return osfs.ioctl(device.handle, 0x400454cb, value) == 0
 end
 
 export function activate(fd: i64, req: *u32, ip: *const u8): i64
@@ -95,9 +306,18 @@ export function activate(fd: i64, req: *u32, ip: *const u8): i64
 	// Linux ifreq union: sockaddr_in for address/netmask, then interface flags.
 	req[4] = 2
 	mem.copy(&req[5] as *u8, ip, 4)
-	if osfs.ioctl(fd, 0x8916, req as u64) < 0 then return cli.fail("cannot assign tunnel address\n") end
+	local rc = osfs.ioctl(fd, 0x8916, req as u64)
+	if rc == -17 then // EEXIST: a persistent interface already has this address.
+		mem.zero(&req[4] as *u8, 24)
+		if osfs.ioctl(fd, 0x8915, req as u64) < 0 then return cli.fail("cannot read existing tunnel address\n") end
+		if req[4] ~= 2 or not mem.eq(&req[5] as *const u8, ip, 4) then return cli.fail("persistent tunnel has a different address\n") end
+	elseif rc < 0 then
+		return cli.fail("cannot assign tunnel address\n")
+	end
+	req[4] = 2
 	req[5] = 0x00ffffff
 	if osfs.ioctl(fd, 0x891c, req as u64) < 0 then return cli.fail("cannot set tunnel netmask\n") end
+	mem.zero(&req[4] as *u8, 24)
 	if osfs.ioctl(fd, 0x8913, req as u64) < 0 then return cli.fail("cannot read tunnel flags\n") end
 	req[4] |= 1
 	if osfs.ioctl(fd, 0x8914, req as u64) < 0 then return cli.fail("cannot bring tunnel up\n") end

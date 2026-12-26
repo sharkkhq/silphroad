@@ -37,6 +37,7 @@ make dns-ssh-integration  # live UDP DNS, PTR, /etc/hosts fallback, operator SSH
 make install-integration  # isolated installer, hub and TUN; requires Node.js, systemd-analyze, systemd-ask-password, curl, script
 make update-integration   # live MSG_VERSION sync, update validation, rollback safety and operator update boundary
 make mesh-integration                       # hub, three nodes, NAT, relay, expiry and recovery
+make tun-persistence                        # live TCP and stable TUN across two-peer client restarts
 make standalone-integration                 # signed views, three direct peers, owner-offline restart
 make windows-test                           # Windows x64 Link tests; see tests/windows/README.md
 make integration                            # two static Silph Road nodes
@@ -220,7 +221,7 @@ The canonical semantic version lives in `VERSION` (with release history in `CHAN
   - `sudo silphroad update --rollback` — restore the previous distinct binary retained after a successful update. The updater checks root-only `silphroad.prev` and its SHA-256 in the staging directory, validates ELF architecture and executable version, then replaces the installed copies and restarts active services. This does not roll back Road data.
   - `sudo silphroad update ./build/silphroad` — install a local binary directly (pass `--force` to bypass the `Already up to date` check and force a reinstall/restart).
   - `sudo silphroad update --github` — fetch the latest GitHub release once. On older installations, upgrade first, then run `sudo silphroad update --set-url --github` to remember GitHub for future checks and updates.
-  - `silphroad reup` — restart `silphroad-client.service` locally after replacing the binary.
+  - `silphroad reup` — restart `silphroad-client.service` locally after replacing the binary. Managed and automatic `client` modes preserve the TUN, address and route across daemon restarts and updates; `SILPHROAD_IFACE` can pin a Linux interface name (up to 15 ASCII letters, digits, `_`, `-` or `.`). `silphroad down`, `leave` and `uninstall` remove the persistent interface. Raw `mesh` can opt in with `--persist-tun`; `client` can opt out with `--no-persist-tun`.
 - **Cut a release (CI/CD — GitHub & Gitea compatible):** add the `## [X.Y.Z]` heading to `CHANGELOG.md`, run `sh scripts/release.sh prepare X.Y.Z` to update `VERSION`, commit, tag `vX.Y.Z`, and push the tag (`git push origin main vX.Y.Z`). `.github/workflows/release.yml` verifies the tag against `VERSION` and `CHANGELOG.md`, builds and tests `x86_64` and `aarch64` (under `qemu-aarch64`), packages unified multi-arch `dist/` (`make release-artifacts-all`), and publishes all 6 assets idempotently via `scripts/publish_release.py` on either GitHub Actions or Gitea Actions. `.github/workflows/ci.yml` runs the same build, `make check`, `make test`, `make dashboard-test`, `make ci-test`, ARM64 QEMU verification, and dry-run release packaging on every push and PR.
 
 ## Dashboard and one-command installation

@@ -63,8 +63,8 @@ if [ "$action" = apply ]; then
     else
         [ -f "$link" ] && read -r iface addr < "$link" || die 'no managed tunnel; start the client first'
     fi
-    case $iface in sr[0-9]*) ;; *) die 'invalid Road interface';; esac
-    case ${iface#sr} in *[!0-9]*) die 'invalid Road interface';; esac
+    case $iface in ''|*[!A-Za-z0-9_.-]*) die 'invalid Road interface';; esac
+    [ "${#iface}" -le 15 ] || die 'invalid Road interface'
     octet=${addr#10.10.0.}
     case $octet in ''|0*|*[!0-9]*|????*) die 'invalid Road address';; esac
     [ "$addr" = "10.10.0.$octet" ] && [ "$octet" -le 254 ] || die 'invalid Road address'
@@ -162,7 +162,7 @@ if printf '%s\n' "$rules" | grep -Fx -- '-N SILPHROAD' >/dev/null; then
     fi
     owned=yes
 fi
-jumps=$(printf '%s\n' "$rules" | sed -n '/^-A INPUT -s 10\.10\.0\.0\/24 -d 10\.10\.0\.[0-9]*\/32 -i sr[0-9][0-9]* -m comment --comment silphroad-managed -j SILPHROAD$/p')
+jumps=$(printf '%s\n' "$rules" | sed -n '/^-A INPUT -s 10\.10\.0\.0\/24 -d 10\.10\.0\.[0-9]*\/32 -i [A-Za-z0-9_.-][A-Za-z0-9_.-]* -m comment --comment silphroad-managed -j SILPHROAD$/p')
 references=$(printf '%s\n' "$rules" | grep -E -- ' -(j|g) SILPHROAD$' || :)
 [ "$references" = "$jumps" ] || die 'refusing to modify SILPHROAD with foreign references'
 if [ "$action" = status ]; then

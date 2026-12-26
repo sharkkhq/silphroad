@@ -228,6 +228,10 @@ for attempt in 1 2; do
     client=$!
     wait_for connected
     wait_for seen
+    tun_dev=$(ip -o link show | awk -F': ' '$2 ~ /^sr[0-9]+$/ {print $2; exit}')
+    test -n "$tun_dev"
+    tun_index=$(ip -o link show dev "$tun_dev" | sed -n 's/^\([0-9]*\):.*/\1/p')
+    test -n "$tun_index"
     wait_for ping -c1 -W1 -q 10.10.0.2 >/dev/null
     wait_for peer_ready
     client_cmd > overview.log
@@ -403,6 +407,7 @@ while True:
     fi
     kill "$client"
     wait "$client" || test $? = 143
+    test "$(ip -o link show dev "$tun_dev" | sed -n 's/^\([0-9]*\):.*/\1/p')" = "$tun_index"
     if [ -n "${FIREWALL-}" ]; then
         "$bin" firewall cleanup
         fw_clean_ok
@@ -420,6 +425,7 @@ while True:
         test "$("$bin" pubkey < "$key")" = "$node"
     fi
     client_cmd down
+    if ip link show dev "$tun_dev" >/dev/null 2>&1; then echo 'down left the persistent TUN' >&2; exit 1; fi
     rm -f /run/silphroad-client/.presence
     test ! -e /run/enabled
     client_cmd status | grep -q Disconnected

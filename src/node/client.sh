@@ -84,6 +84,7 @@ Wants=network-online.target
 [Service]
 RuntimeDirectory=silphroad-client
 RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=restart
 WorkingDirectory=/run/silphroad-client
 ExecStart=/var/lib/silphroad/silphroad resume
 Restart=always
@@ -1050,9 +1051,10 @@ if [ "$action" = repair ]; then
 fi
 if [ ! -d "$home" ]; then
     if [ "$action" = ssh-key ]; then die 'not registered; run silphroad up first'; fi
-    if [ "$action" != uninstall ]; then
+    if [ "$action" != uninstall ] && [ "$action" != down ]; then
         { [ "$action" = up ] || [ "$action" = join ]; } && [ -n "$target" ] || die 'not registered; use silphroad up HOST'
     fi
+    if [ "$action" = down ] && [ ! -f "$mesh_unit" ]; then die 'not registered; use silphroad up HOST'; fi
     mkdir -m 700 "$home"
 fi
 [ "$(stat -c '%u:%a' "$home")" = 0:700 ] && [ ! -L "$home" ] || die "expected a private root-owned $home"
@@ -1062,6 +1064,22 @@ flock -n 9 || die 'another client command is running; interrupt any pending up a
 profile_files='node.key identity profile assignment ssh_user.pub'
 private_dir() {
     [ -d "$1" ] && [ ! -L "$1" ] && [ "$(stat -c '%u:%a' "$1")" = 0:700 ] || die "expected a private root-owned $1"
+}
+capture_tun() {
+    tun_name=
+    if [ -f "$runtime/local.info" ] && [ ! -L "$runtime/local.info" ]; then
+        read -r tun_slot tun_road tun_name < "$runtime/local.info" || :
+    fi
+    if [ -z "$tun_name" ]; then tun_name=${SILPHROAD_IFACE-}; fi
+}
+remove_tun() {
+    if [ -z "$tun_name" ]; then capture_tun; fi
+    if [ -n "$tun_name" ]; then
+        "$self" tun-cleanup "$tun_name" || die 'cannot remove persistent tunnel'
+    elif [ -f assignment ] && [ ! -L assignment ]; then
+        read -r tun_road tun_version tun_slot < assignment || die 'cannot read tunnel assignment'
+        "$self" tun-cleanup --slot "$tun_slot" || die 'cannot remove persistent tunnel'
+    fi
 }
 clear_runtime() {
     [ ! -L "$runtime" ] || die 'unsafe runtime directory'
@@ -1124,6 +1142,13 @@ remove_profile() {
     (cd "$1" && rm -f $profile_files)
     rmdir "$1"
 }
+if [ "$action" = down ] && [ -f "$mesh_unit" ]; then
+    capture_tun
+    systemctl disable --now silphroad-mesh.service
+    remove_tun
+    echo 'Disconnected'
+    exit 0
+fi
 if [ "$action" = leave ] || [ "$action" = switch ] || [ "$action" = uninstall ]; then
     if [ -e profiles ] || [ -L profiles ]; then private_dir profiles; fi
     if [ "$action" = switch ]; then
@@ -1139,6 +1164,7 @@ if [ "$action" = leave ] || [ "$action" = switch ] || [ "$action" = uninstall ];
         [ ! -e "profiles/$current" ] || die "profile $current already exists; refusing to overwrite"
         [ -f identity ] && [ -f node.key ] || die 'incomplete identity; restore from backup before switching'
     fi
+    capture_tun
     if [ "$action" = uninstall ]; then
         if [ -f /etc/systemd/system/silphroad-control.socket ]; then
             systemctl disable --now silphroad-control.socket
@@ -1152,6 +1178,7 @@ if [ "$action" = leave ] || [ "$action" = switch ] || [ "$action" = uninstall ];
         die 'dashboard mesh installed; use uninstall to remove it'
     fi
     if [ -f "$unit" ]; then systemctl disable --now "$service"; fi
+    remove_tun
     "$self" dns-cleanup
     clear_runtime
     remove_ssh
@@ -1200,7 +1227,9 @@ if [ "$action" = down ] || [ "$action" = logout ]; then
     if [ ! -f identity ] && [ ! -f node.key ] && [ ! -f assignment ] && [ ! -f "$unit" ]; then
         die 'not registered; use silphroad up HOST'
     fi
+    capture_tun
     if [ -f "$unit" ]; then systemctl disable --now "$service"; fi
+    remove_tun
     "$self" dns-cleanup || true
     if [ "$action" = logout ]; then
         rm -f "$unit" node.key identity assignment profile .profile silphroad .key .identity .assignment .client ssh_user.pub

@@ -134,7 +134,7 @@ function run(node: *Node): i64
 end
 
 function usage(): *const u8
-	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch | --json] | doctor [PEER] | ping PEER | logs [--follow] [--since TIME] | logout | register NAME | services [--json] | firewall status|apply|cleanup | update [--rollback | --check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices [--json] | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND [--tcp-listen ADDR:PORT] | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] [--tcp-hub ADDR:PORT] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... [--tcp-hub ADDR:PORT] | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
+	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch | --json] | doctor [PEER] | ping PEER | logs [--follow] [--since TIME] | logout | register NAME | services [--json] | firewall status|apply|cleanup | update [--rollback | --check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices [--json] | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND [--tcp-listen ADDR:PORT] | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] [--tcp-hub ADDR:PORT] [--persist-tun|--no-persist-tun] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... [--tcp-hub ADDR:PORT] [--persist-tun] | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
 end
 
 function snapshot(envp: **const u8): i64
@@ -265,6 +265,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		cli.print("  ssh enable | disable | status   Manage incoming Road SSH\n")
 		cli.print("  version | update [--check | --rollback]  Inspect, update or restore the previous client\n")
 		cli.print("  devices [--json]                List devices on the hub\n  approve NAME | remove NAME      Manage devices on the hub\n")
+		cli.print("  client ... [--persist-tun]      Automatic clients preserve their TUN across restarts\n")
 		cli.print("\nFull guide: https://github.com/sharkkhq/silphroad/blob/main/GUIDE.md\n")
 		return 0
 	end
@@ -325,6 +326,13 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		if directory.clean_hosts_file("/etc/hosts") then return 0 end
 		return cli.fail("cannot clean /etc/hosts\n")
 	end
+	if strings.eq(argv[1], "tun-cleanup") then
+		if proc.geteuid() ~= 0 then return cli.fail("tunnel cleanup requires root\n") end
+		if argc == 2 then return iface.cleanup(nil, nil) end
+		if argc == 3 then return iface.cleanup(argv[2], nil) end
+		if argc == 4 and strings.eq(argv[2], "--slot") then return iface.cleanup(nil, argv[3]) end
+		return cli.fail("usage: silphroad tun-cleanup [NAME | --slot SLOT]\n")
+	end
 	if argc == 2 or argc == 3 then
 		if control.allowed(argv[1], argv[2]) or strings.eq(argv[1], "install") or (argc == 2 and strings.eq(argv[1], "resume")) or (argc == 3 and strings.eq(argv[1], "control")) then
 			return control.dispatch(argv[1], argv[2], envp)
@@ -350,13 +358,36 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	local network: mesh.Mesh
 	local tail = argc
 	local tcp_arg: *const u8 = nil
-	if argc >= 3 and strings.eq(argv[argc - 2], "--tcp-hub") then tail = argc - 2; tcp_arg = argv[argc - 1] end
+	local persistence: i64 = -1
+	if argc >= 2 and (strings.eq(argv[1], "client") or strings.eq(argv[1], "service") or strings.eq(argv[1], "mesh-service") or strings.eq(argv[1], "check-client") or strings.eq(argv[1], "mesh") or strings.eq(argv[1], "standalone")) then
+		local i: u64 = 2
+		tail = 2
+		while i < argc do
+			if strings.eq(argv[i], "--persist-tun") then
+				persistence = 1
+			elseif strings.eq(argv[i], "--no-persist-tun") then
+				persistence = 0
+			elseif strings.eq(argv[i], "--tcp-hub") then
+				if tcp_arg ~= nil or i + 1 >= argc then return cli.fail("expected one --tcp-hub ADDR:PORT\n") end
+				i += 1
+				tcp_arg = argv[i]
+			else
+				argv[tail] = argv[i]
+				tail += 1
+			end
+			i += 1
+		end
+		argv[tail] = nil
+	end
 	local check_client = tail == 7 and strings.eq(argv[1], "check-client")
 	local service = tail == 7 and strings.eq(argv[1], "service")
 	local managed_service = service or (tail == 7 and strings.eq(argv[1], "mesh-service"))
-	local independent = argc >= 2 and strings.eq(argv[1], "standalone")
-	local automatic = independent or check_client or managed_service or (tail >= 7 and strings.eq(argv[1], "client"))
+	local independent = tail >= 2 and strings.eq(argv[1], "standalone")
+	local client = tail >= 7 and strings.eq(argv[1], "client")
+	local automatic = independent or check_client or managed_service or client
 	local multi = automatic or (tail >= 10 and strings.eq(argv[1], "mesh"))
+	local persist = not check_client and (managed_service or client or (multi and not independent and persistence == 1) or (independent and persistence == 1))
+	if persistence == 0 then persist = false end
 	local node: Node
 	mem.zero(&node as *u8, sizeof(Node))
 	defer mem.secure_zero(&node as *u8, sizeof(Node))
@@ -377,8 +408,8 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		local dir = osfs.open_ro(".")
 		if dir < 0 then return cli.fail("cannot open profile directory\n") end
 		local view: views.Manifest
-		local rc = standalone.run(dir, argc, argv, &view, key)
-		if rc ~= 0 or argc ~= 4 or not strings.eq(argv[2], "run") then return rc end
+		local rc = standalone.run(dir, tail, argv, &view, key)
+		if rc ~= 0 or tail ~= 4 or not strings.eq(argv[2], "run") then return rc end
 		if not mesh.configure_standalone(&network, &view, key) then return cli.fail("invalid standalone routes\n") end
 	elseif multi then
 		mem.zero(&network as *u8, sizeof(mesh.Mesh))
@@ -424,7 +455,6 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 			bind.port = port as u16
 		end
 		if network.hub.family == udp.AF_IPV4 and network.hub.ip[0] == 10 and network.hub.ip[1] == 10 and network.hub.ip[2] == 0 then return cli.fail("hub is within the tunnel subnet\n") end
-		if not iface.available() then return cli.fail("10.10.0.0/24 overlaps an existing route or cannot be checked\n") end
 	elseif not udp.addr_parse(argv[3], strings.len(argv[3]), &bind) or bind.port == 0 or (bind.family ~= node.endpoint.family and not (multi and bind.family == udp.AF_IPV4 and node.endpoint.family == udp.AF_IPV6 and bind.ip[0] == 0 and bind.ip[1] == 0 and bind.ip[2] == 0 and bind.ip[3] == 0)) then return cli.fail("invalid UDP bind address\n") end
 	if multi and bind.family == udp.AF_IPV4 and node.endpoint.family == udp.AF_IPV6 then udp.addr_any6(bind.port, &bind) end
 	local check: [32]u8
@@ -444,15 +474,38 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	if udp.bind_addr(&node.socket, &bind) < 0 then return cli.fail("UDP bind failed\n") end
 	defer udp.close(&node.socket)
 	if udp.set_nonblock(&node.socket, true) < 0 then return cli.fail("cannot set nonblocking UDP\n") end
+	local selected: [16]u8
+	mem.zero(&selected[0], 16)
 	local cfg: tun.TunConfig
 	mem.zero(&cfg as *u8, sizeof(tun.TunConfig))
-	if managed_service or independent then
-		cfg.name = ("sr%d" as *const u8) as u64
-		cfg.name_len = 4
+	if managed_service or client or (independent and persist) then
+		if not iface.select_name(network.road, network.slot, &network.ours.ip[0], envp, &selected[0]) then return cli.fail("cannot select persistent tunnel name\n") end
+		cfg.name = (&selected[0] as *const u8) as u64
+		cfg.name_len = strings.len(&selected[0]) as u32
+	elseif independent then
+		local explicit = cli.getenv(envp, "SILPHROAD_IFACE")
+		if explicit ~= nil and explicit[0] ~= 0 then
+			if not iface.valid_name(explicit) then return cli.fail("invalid interface name\n") end
+			cfg.name = explicit as u64
+			cfg.name_len = strings.len(explicit) as u32
+		else
+			cfg.name = ("sr%d" as *const u8) as u64
+			cfg.name_len = 4
+		end
 	elseif not automatic then
 		cfg.name = argv[2] as u64
 		cfg.name_len = strings.len(argv[2]) as u32
 		if cfg.name_len == 0 then return cli.fail("empty interface name\n") end
+	end
+	if automatic and not check_client then
+		local route_name: *const u8 = nil
+		if selected[0] ~= 0 and not strings.eq(&selected[0], "sr%d") then route_name = &selected[0] end
+		if independent and not persist then route_name = nil end
+		if not iface.available(route_name, &network.ours.ip[0]) then return cli.fail("10.10.0.0/24 overlaps an existing route or cannot be checked\n") end
+	elseif check_client then
+		if not iface.available(nil, &network.ours.ip[0]) then return cli.fail("10.10.0.0/24 overlaps an existing route or cannot be checked\n") end
+	elseif multi and persist then
+		if not iface.available(argv[2], &network.ours.ip[0]) then return cli.fail("10.10.0.0/24 overlaps an existing route or cannot be checked\n") end
 	end
 	cfg.flags = tun.TUN_NONBLOCK
 	if tun.open(&node.device, &cfg) < 0 then return cli.fail("cannot open TUN (check name and CAP_NET_ADMIN)\n") end
@@ -465,10 +518,11 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	if multi then req[4] = mesh.MTU as u32 end
 	if osfs.ioctl(node.socket.fd as i64, 0x8922, &req[0] as u64) < 0 then return cli.fail("cannot set interface MTU\n") end
 	if check_client then return 0 end
-	if automatic and iface.activate(node.socket.fd as i64, &req[0], &network.ours.ip[0]) ~= 0 then return 1 end
+	if (automatic or (multi and persist)) and iface.activate(node.socket.fd as i64, &req[0], &network.ours.ip[0]) ~= 0 then return 1 end
 	if managed_service and not control.start_firewall(&req[0] as *const u8, network.ours.ip[3], envp) then
 		return cli.fail("cannot apply Road firewall policy\n")
 	end
+	if (persist or persistence == 0) and not check_client and not iface.persist(&node.device, persist) then return cli.fail("cannot set tunnel persistence\n") end
 	if managed_service and not admin.publish_identity(network.slot, network.road, &req[0] as *const u8) then return cli.fail("cannot publish local identity\n") end
 	if multi then
 		mem.copy(&network.iface_name[0], &req[0] as *const u8, 16)

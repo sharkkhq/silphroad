@@ -98,11 +98,11 @@ if [ ! -c /dev/net/tun ]; then
     echo 'Device: /dev/net/tun unavailable; check kernel TUN support and device access'
 fi
 if addresses=$(ip -o -4 addr show up 2>/dev/null); then
-    links=$(printf '%s\n' "$addresses" | awk '$2~/^sr[0-9]+$/ && $4~/^10\.10\.0\.[1-9][0-9]*\/24$/ {
+    links=$(printf '%s\n' "$addresses" | awk '$4~/^10\.10\.0\.[1-9][0-9]*\/24$/ {
         sub("/24$","",$4); split($4,a,"."); if (a[4]<=254) print $2, $4
     }')
     case $links in
-        '') echo 'TUN: no active srN Road address; run silphroad up or check silphroad logs';;
+        '') echo 'TUN: no active Road address; run silphroad up or check silphroad logs';;
         *'
 '*) echo 'TUN: unknown (multiple Road interfaces); inspect ip -4 addr';;
         *)

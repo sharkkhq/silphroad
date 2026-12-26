@@ -32,7 +32,7 @@ else
 $(error Unsupported architecture: $(ARCH))
 endif
 
-.PHONY: all road link test node integration mesh-integration windows-test dashboard-test install-integration _force_version
+.PHONY: all road link test node integration mesh-integration tun-persistence windows-test dashboard-test install-integration _force_version
 .PHONY: dashboard preview firewall-integration up-integration operator-integration dns-ssh-integration update-integration release-artifacts
 .PHONY: check release-artifacts-all ci-test standalone-integration diagnostics-integration
 all: road link node
@@ -130,6 +130,9 @@ integration: node
 
 mesh-integration: node
 	sh tests/mesh.sh
+
+tun-persistence: node
+	sh tests/tun_persist.sh
 
 standalone-integration: node
 	bash tests/standalone.sh

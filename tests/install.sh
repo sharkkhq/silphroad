@@ -90,7 +90,7 @@ for attempt in 1 2; do
     rm -f /run/silphroad-client/firewall.link
     test ! -e /run/silphroad-client/offers
 done
-ip route add blackhole 10.10.0.0/24
+ip route add blackhole 10.10.0.0/24 metric 10
 if timeout 5 $start < "$key" 2>err; then exit 1; fi
 grep -q 'overlaps an existing route' err
 echo 'PASS: installer digest, enrollment, identity, native setup, restart and route conflicts'

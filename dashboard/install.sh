@@ -52,6 +52,7 @@ Wants=network-online.target
 
 [Service]
 RuntimeDirectory=silphroad-client
+RuntimeDirectoryPreserve=restart
 ExecStart=$bin mesh-service $hub $pub $road $version $slot
 ExecStopPost=$bin firewall cleanup
 StandardInput=file:$key
