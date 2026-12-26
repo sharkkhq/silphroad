@@ -7,7 +7,7 @@ import "std/net/udp.asm" as udp
 
 export const MAX_FRAME: usize = 1282
 export const QUEUE: usize = 8
-const FRAME: usize = MAX_FRAME + 2
+const FRAME_STRIDE: usize = MAX_FRAME + 2
 
 export struct Stream
 	fd: i64
@@ -20,7 +20,7 @@ export struct Stream
 	got: usize
 	header: [2]u8
 	rx: [MAX_FRAME]u8
-	out: [QUEUE * FRAME]u8
+	out: [QUEUE * FRAME_STRIDE]u8
 end
 
 region text
@@ -97,7 +97,7 @@ end
 export function put(s: *Stream, data: *const u8, n: usize): bool
 	if s.fd < 0 or n == 0 or n > MAX_FRAME then return false end
 	if s.used == QUEUE then return false end
-	local off = s.tail * FRAME
+	local off = s.tail * FRAME_STRIDE
 	s.out[off] = (n >> 8) as u8
 	s.out[off + 1] = n as u8
 	mem.copy(&s.out[off + 2], data, n)
@@ -109,7 +109,7 @@ end
 export function flush(s: *Stream): bool
 	if s.fd < 0 then return false end
 	while s.used > 0 do
-		local off = s.head * FRAME
+		local off = s.head * FRAME_STRIDE
 		local n = ((s.out[off] as usize) << 8) | (s.out[off + 1] as usize)
 		local sent = net.send_some(s.fd, &s.out[off + s.start], n + 2 - s.start)
 		if sent == -11 or sent == -4 then return true end
