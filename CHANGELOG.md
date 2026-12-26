@@ -7,12 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-26
+
 ### Added
 - `silphroad doctor [PEER]` checks local health and peer visibility. `silphroad ping PEER` measures encrypted round trips over the direct or relay path without ICMP.
-- `status --json`, `services --json` and hub `devices --json` provide machine-readable snapshots for integrations.
+- Versioned local JSON snapshots (`api_version: 1`) for `status --json`, `services --json`, and hub `devices --json`, plus read-only `silphroad events --json [--once]` NDJSON change notifications.
+- Everyday Road workflows: `create`, `hub init`, `invite`, `join` (signed expiring invitations with pinned hub key, Road ID, and explicit approval), `repair`, `update --rollback` (SHA-256 and ELF64 verified), `switch`, `leave`, and `uninstall`.
+- Encrypted TCP relay fallback with automatic migration back to healthy UDP, per-route Path MTU discovery/fallback, and IPv6 hub and peer endpoints.
+- Adaptive direct-path probing with per-peer RTT/jitter tracking, subsecond active direct-to-relay failover, bounded UDP/TUN packet draining with telemetry, and Linux `rtnetlink` roaming recovery.
+- Persistent managed TUN interfaces (`TUNSETPERSIST`) across daemon restarts and updates, with verified Road-ownership cleanup on explicit `down`, `leave`, and `uninstall`.
 - Fresh CLI installs remember GitHub Releases for `update` and `update --check`. Administrators can select GitHub with `sudo silphroad update --set-url --github`.
 - Pass a hub to the GitHub installer to start interactive enrollment immediately after installation.
-- Run `silphroad` for an overview, `silphroad status --watch` for live changes or `silphroad logs` to inspect the system journal.
+- Run `silphroad` for a default overview showing active peer paths, latency, services, and device totals; `silphroad status --watch` for live changes; or `silphroad logs` to inspect the system journal.
 
 ## [0.2.1] - 2026-12-24
 
