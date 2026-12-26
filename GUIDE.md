@@ -174,7 +174,9 @@ silphroad ping laptop     # Test the encrypted path, not the application
 
 `ping` sends four probes through the running managed client. Use the installed operator account or root (for an invitation install, `sudo /opt/silphroad/silphroad ping 10.10.0.2`). A successful Road ping means the peer answered over its authenticated tunnel. It doesn't mean Abra or SSH is listening. **Relay** is a working path through the hub, not an error. Ordinary `ping` can fail independently if the host firewall blocks ICMP. Update both clients before testing: older peers don't answer Road pings, even when other traffic works. The hub doesn't need an upgrade.
 
-### JSON snapshots for integrations
+### JSON snapshots and local events for integrations
+
+`status --json` and `services --json` include `api_version: 1` and, when published by the local client, `address`, `interface` and `road` (decimal ID string). `silphroad events --json --once` prints one NDJSON `snapshot` combining both objects at the top level, including `hub_transport` and nullable peer `rtt_ms`, `jitter_ms` and `path_mtu`. Omit `--once` to keep reading. Every half second the reader checks local runtime files; changes can coalesce. Each subsequent line is an invalidation such as `{"api_version":1,"event":"peer_changed"}`. Refresh status for `peer_changed` or `connectivity_changed`, services for `services_changed`. No network requests, control socket or write privileges are needed.
 
 Use `--json` instead of parsing terminal output. On success stdout is one JSON object with no terminal styling. Check the exit code before parsing and ignore additional fields. Slots are zero-based; `address` is the corresponding Road IPv4 address. JSON is an interchange format, not a configuration file.
 

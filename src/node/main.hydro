@@ -251,6 +251,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		cli.print("  doctor [PEER]                   Check client and peer health\n")
 		cli.print("  ping PEER                       Measure encrypted round trips and path\n")
 		cli.print("  services [--json]               List advertised peer services\n")
+		cli.print("  events --json [--once]          Stream local changes or print one snapshot\n")
 		cli.print("  register NAME                   Register a local service\n")
 		cli.print("  ssh [user@]HOST                 Connect to a Road device\n")
 		cli.print("  ssh enable | disable | status   Manage incoming Road SSH\n")
@@ -269,9 +270,10 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		return ping.run(argv[2])
 	end
 	if argc == 3 and strings.eq(argv[1], "status") and strings.eq(argv[2], "--watch") then return overview(true, envp) end
-	if argc == 3 and strings.eq(argv[2], "--json") then
-		if strings.eq(argv[1], "status") then return admin.json_status() end
-		if strings.eq(argv[1], "services") then return admin.json_services() end
+	if argc >= 3 and strings.eq(argv[2], "--json") then
+		if argc == 3 and strings.eq(argv[1], "status") then return admin.client_json(true, false, false) end
+		if argc == 3 and strings.eq(argv[1], "services") then return admin.client_json(false, true, false) end
+		if strings.eq(argv[1], "events") and (argc == 3 or (argc == 4 and strings.eq(argv[3], "--once"))) then return admin.client_json(true, true, argc == 3) end
 	end
 	if argc >= 2 and strings.eq(argv[1], "logs") then return logs(argc, argv, envp) end
 	if argc == 2 and (strings.eq(argv[1], "version") or strings.eq(argv[1], "--version") or strings.eq(argv[1], "-V")) then
@@ -441,6 +443,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	if managed_service and not control.start_firewall(&req[0] as *const u8, network.ours.ip[3], envp) then
 		return cli.fail("cannot apply Road firewall policy\n")
 	end
+	if managed_service and not admin.publish_identity(network.slot, network.road, &req[0] as *const u8) then return cli.fail("cannot publish local identity\n") end
 	if multi then
 		mem.copy(&network.iface_name[0], &req[0] as *const u8, 16)
 		network.iface_name[15] = 0

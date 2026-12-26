@@ -164,6 +164,7 @@ test -n "$proto"
 python3 - "$sw" "$proto" <<'PY'
 import json, sys
 d = json.load(open("status.json"))
+assert d.pop('api_version') == 1
 assert list(d) == ["software_version", "protocol", "service_version", "hub_version", "hub_connected", "hub_transport", "presence_fresh", "dns", "peers"], list(d)
 assert d["software_version"] == sys.argv[1]
 assert d["protocol"] == int(sys.argv[2])
@@ -176,20 +177,21 @@ PY
 "$bin" services --json > services.json
 python3 - <<'PY'
 import json
-assert json.load(open("services.json")) == {"available": False, "services": []}
+assert json.load(open("services.json")) == {"api_version": 1, "available": False, "services": []}
 PY
 
 : > /run/silphroad-client/services
 "$bin" services --json > services.json
 python3 - <<'PY'
 import json
-assert json.load(open("services.json")) == {"available": True, "services": []}
+assert json.load(open("services.json")) == {"api_version": 1, "available": True, "services": []}
 PY
 printf '10.10.0.2 abra tcp 7742\n10.10.0.3 dns-1 udp 5353\n' > /run/silphroad-client/services
 "$bin" services --json > services.json
 python3 - <<'PY'
 import json
 d = json.load(open("services.json"))
+assert d.pop('api_version') == 1
 assert list(d) == ["available", "services"]
 assert d["available"] is True
 assert d["services"] == [
@@ -293,6 +295,22 @@ assert d['hub_transport'] == 'tcp'
 assert [p.get('path_mtu') for p in d['peers']] == [1080, 960, None]
 PY
 
+printf '5 18446744073709551615 sr2\n' > /run/silphroad-client/local.info
+printf '10.10.0.2 http tcp 80\n' > /run/silphroad-client/services
+python3 - "$bin" <<'PY'
+import json, subprocess, sys
+bin = sys.argv[1]
+def get(*args):
+    return json.loads(subprocess.check_output([bin, *args]))
+snapshot = get('events', '--json', '--once')
+for data in snapshot, get('services', '--json'), get('status', '--json'):
+    assert data['api_version'] == 1
+    assert (data['address'], data['interface'], data['road']) == ('10.10.0.6', 'sr2', '18446744073709551615')
+assert snapshot['event'] == 'snapshot' and snapshot['hub_transport'] == 'tcp'
+assert snapshot['services'][0]['name'] == 'http'
+assert snapshot['peers'][0] == dict(slot=0, address='10.10.0.1', name='workstation', path='direct', rtt_ms=32, jitter_ms=7, path_mtu=1080)
+assert snapshot['peers'][2]['rtt_ms'] is None
+PY
 printf 'none 0 hosts\n' > /run/silphroad-client/dns.info
 "$bin" status --json > status.json
 python3 - <<'PY'
@@ -362,5 +380,18 @@ assert d["presence_fresh"] is False and d["hub_connected"] is False
 assert d["service_version"] is None and d["hub_version"] is None
 assert d["dns"] == {"mode": "none", "address": None, "port": None}
 assert d["peers"] == []
+PY
+python3 - "$bin" <<'PY'
+import json, signal, struct, subprocess, sys, time
+signal.alarm(8)
+with subprocess.Popen([sys.argv[1], 'events', '--json'], stdout=subprocess.PIPE) as proc:
+    try:
+        assert json.loads(proc.stdout.readline())['event'] == 'snapshot'
+        with open('/run/silphroad-client/.presence','wb') as f:
+            f.write(struct.pack('<QQBB', int(time.time())+10, 1, 1, 2)+bytes(254))
+        open('/run/silphroad-client/services', 'w').close()
+        assert {json.loads(proc.stdout.readline())['event'] for _ in range(3)} == {'connectivity_changed', 'peer_changed', 'services_changed'}
+    finally:
+        proc.terminate()
 PY
 EOF

@@ -737,44 +737,75 @@ function _metrics(s: *JsonSink, t: *const cli.Telemetry)
 	_sink_byte(s, 125)
 end
 
-export function json_status(): i64
-	local sink: JsonSink
-	_sink_init(&sink)
-	local p: cli.Presence
-	mem.zero(&p as *u8, sizeof(cli.Presence))
-	local fresh = _read_presence("/run/silphroad-client/.presence", &p)
+export function publish_identity(slot: usize, road: u64, name: *const u8): bool
+	local path = "local.info"
+	local tmp: [64]u8
+	local fd = directory._open_temp(path, &tmp[0])
+	if fd < 0 then return false end
+	local w: directory.Writer
+	directory._writer_init(&w, fd)
+	directory._writer_u64(&w, slot as u64)
+	directory._writer_byte(&w, 32)
+	directory._writer_u64(&w, road)
+	directory._writer_byte(&w, 32)
+	directory._writer_bytes(&w, name, strings.len(name))
+	directory._writer_byte(&w, 10)
+	return directory._finish_atomic(fd, &tmp[0], path, directory._writer_flush(&w)) == 0
+end
+
+function _identity(s: *JsonSink)
+	local buf: [64]u8
+	local n: usize = 0
+	if not _read_text("/run/silphroad-client/local.info", &buf[0], 64, &n) or n < 6 or buf[n - 1] ~= 10 then return end
+	local a, found = strings.find_byte(&buf[0], n, 32)
+	local slot: u64 = 0
+	if not found or not _parse_dec(&buf[0], a, 0, 253, &slot) then return end
+	local b, ok = strings.find_byte(&buf[a + 1], n - a - 1, 32)
+	local road: u64 = 0
+	if not ok or not _parse_dec(&buf[a + 1], b, 1, 0xffffffffffffffff, &road) then return end
+	local start = a + b + 2
+	if start + 1 >= n or n - start > 16 then return end
+	_sink_lit(s, ",\"address\":")
+	_emit_address(s, slot as usize)
+	_sink_lit(s, ",\"interface\":")
+	_sink_string(s, &buf[start], n - start - 1)
+	_sink_lit(s, ",\"road\":")
+	_sink_u64_string(s, road)
+end
+
+function _status(sink: *JsonSink, p: *cli.Presence, fresh: bool, event: bool)
 	local c_ver: directory.VersionEntry
 	local h_ver: directory.VersionEntry
 	mem.zero(&c_ver as *u8, sizeof(directory.VersionEntry))
 	mem.zero(&h_ver as *u8, sizeof(directory.VersionEntry))
 	local have_ver = directory.read_client_version_info("/run/silphroad-client/version.info", &c_ver, &h_ver)
 	local connected = fresh and p.connected
-	_sink_lit(&sink, "{\"software_version\":")
+	_sink_lit(sink, ",\"software_version\":")
 	local full = ver.full()
-	_sink_string(&sink, full, strings.len(full))
-	_sink_lit(&sink, ",\"protocol\":")
-	_sink_u64(&sink, ver.protocol())
-	_sink_lit(&sink, ",\"service_version\":")
+	_sink_string(sink, full, strings.len(full))
+	_sink_lit(sink, ",\"protocol\":")
+	_sink_u64(sink, ver.protocol())
+	_sink_lit(sink, ",\"service_version\":")
 	if fresh and have_ver and c_ver.len > 0 then
-		_sink_string(&sink, &c_ver.text[0], c_ver.len as usize)
+		_sink_string(sink, &c_ver.text[0], c_ver.len as usize)
 	else
-		_sink_null(&sink)
+		_sink_null(sink)
 	end
-	_sink_lit(&sink, ",\"hub_version\":")
+	_sink_lit(sink, ",\"hub_version\":")
 	if connected and have_ver and h_ver.len > 0 then
-		_sink_string(&sink, &h_ver.text[0], h_ver.len as usize)
+		_sink_string(sink, &h_ver.text[0], h_ver.len as usize)
 	else
-		_sink_null(&sink)
+		_sink_null(sink)
 	end
-	_sink_lit(&sink, ",\"hub_connected\":")
-	_sink_bool(&sink, connected)
-	_sink_lit(&sink, ",\"hub_transport\":")
-	if fresh and p.hub_transport == 1 then _sink_lit(&sink, "\"tcp\"") else _sink_lit(&sink, "\"udp\"") end
-	_sink_lit(&sink, ",\"presence_fresh\":")
-	_sink_bool(&sink, fresh)
-	_sink_lit(&sink, ",\"dns\":")
-	_dns_json(&sink, fresh)
-	_sink_lit(&sink, ",\"peers\":[")
+	_sink_lit(sink, ",\"hub_connected\":")
+	_sink_bool(sink, connected)
+	_sink_lit(sink, ",\"hub_transport\":")
+	if fresh and p.hub_transport == 1 then _sink_lit(sink, "\"tcp\"") else _sink_lit(sink, "\"udp\"") end
+	_sink_lit(sink, ",\"presence_fresh\":")
+	_sink_bool(sink, fresh)
+	_sink_lit(sink, ",\"dns\":")
+	_dns_json(sink, fresh)
+	_sink_lit(sink, ",\"peers\":[")
 	if fresh then
 		local names: [32768]u8
 		local names_len: usize = 0
@@ -783,69 +814,134 @@ export function json_status(): i64
 		local i: usize = 0
 		while i < state.SLOTS do
 			if p.peers[i] ~= 0 then
-				if not first then _sink_byte(&sink, 44) end
+				if not first then _sink_byte(sink, 44) end
 				first = false
-				_sink_lit(&sink, "{\"slot\":")
-				_sink_u64(&sink, i as u64)
-				_sink_lit(&sink, ",\"address\":")
-				_emit_address(&sink, i)
-				_sink_lit(&sink, ",\"name\":")
+				_sink_lit(sink, "{\"slot\":")
+				_sink_u64(sink, i as u64)
+				_sink_lit(sink, ",\"address\":")
+				_emit_address(sink, i)
+				_sink_lit(sink, ",\"name\":")
 				local name_ptr: *const u8 = nil
 				local name_len: usize = 0
 				if have_names and _find_peer_name(&names[0], names_len, i, &name_ptr, &name_len) and state.valid_name(name_ptr, name_len) then
-					_sink_string(&sink, name_ptr, name_len)
+					_sink_string(sink, name_ptr, name_len)
 				else
-					_sink_null(&sink)
+					_sink_null(sink)
 				end
-				_sink_lit(&sink, ",\"path\":")
-				if p.peers[i] == 2 then _sink_lit(&sink, "\"direct\"") else _sink_lit(&sink, "\"relay\"") end
+				_sink_lit(sink, ",\"path\":")
+				if p.peers[i] == 2 then _sink_lit(sink, "\"direct\"") else _sink_lit(sink, "\"relay\"") end
 				if p.path_mtu[i] ~= 0 then
-					_sink_lit(&sink, ",\"path_mtu\":")
-					_sink_u64(&sink, p.path_mtu[i] as u64)
+					_sink_lit(sink, ",\"path_mtu\":")
+					_sink_u64(sink, p.path_mtu[i] as u64)
 				end
+				if event and p.path_mtu[i] == 0 then _sink_lit(sink, ",\"path_mtu\":null") end
+				if event and not p.observed[i] then _sink_lit(sink, ",\"rtt_ms\":null,\"jitter_ms\":null") end
 				if p.observed[i] then
-					_sink_lit(&sink, ",\"rtt_ms\":")
-					_sink_u64(&sink, p.rtt_ms[i] as u64)
-					_sink_lit(&sink, ",\"jitter_ms\":")
-					_sink_u64(&sink, p.jitter_ms[i] as u64)
+					_sink_lit(sink, ",\"rtt_ms\":")
+					_sink_u64(sink, p.rtt_ms[i] as u64)
+					_sink_lit(sink, ",\"jitter_ms\":")
+					_sink_u64(sink, p.jitter_ms[i] as u64)
 				end
-				_sink_byte(&sink, 125)
+				_sink_byte(sink, 125)
 			end
 			i += 1
 		end
 	end
-	_sink_byte(&sink, 93)
-	if fresh then _metrics(&sink, &p.metrics) end
+	_sink_byte(sink, 93)
+	if fresh then _metrics(sink, &p.metrics) end
+end
+
+function _snapshot(status: bool, services: bool, p: *cli.Presence, fresh: bool): i64
+	local sink: JsonSink
+	_sink_init(&sink)
+	local fd: i64 = -2
+	local first = true
+	if services then
+		local flags = (sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC | sys.O_NONBLOCK) as i32
+		fd = osfs.openat(sys.AT_FDCWD as i32, "/run/silphroad-client/services", flags, 0) as i64
+		if fd < 0 and fd ~= -2 then return cli.fail("cannot open peer services\n") end
+	end
+	defer if fd >= 0 then osfs.close(fd) end
+	if fd >= 0 then
+		if not _scan_services(fd, &sink, false, &first) then return cli.fail("invalid peer services\n") end
+		if osfs.seek(fd, 0, 0) ~= 0 then return cli.fail("cannot read peer services\n") end
+	end
+	_sink_lit(&sink, "{\"api_version\":1")
+	if status and services then _sink_lit(&sink, ",\"event\":\"snapshot\"") end
+	_identity(&sink)
+	if status then _status(&sink, p, fresh, services) end
+	if services then
+		_sink_lit(&sink, ",\"available\":")
+		_sink_bool(&sink, fd >= 0)
+		_sink_lit(&sink, ",\"services\":[")
+		if fd >= 0 and not _scan_services(fd, &sink, true, &first) then return cli.fail("cannot emit peer services\n") end
+		_sink_byte(&sink, 93)
+	end
 	_sink_lit(&sink, "}\n")
 	return _sink_finish(&sink)
 end
 
-// Stable service directory snapshot:
-// {available, services: [{slot, address, name, protocol, port}]}
-export function json_services(): i64
-	local flags: i32 = (sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC) as i32
-	local fd = osfs.openat(sys.AT_FDCWD as i32, "/run/silphroad-client/services", flags, 0) as i64
-	if fd == -2 then
-		local sink: JsonSink
-		_sink_init(&sink)
-		_sink_lit(&sink, "{\"available\":false,\"services\":[]}\n")
-		return _sink_finish(&sink)
-	end
-	if fd < 0 then return cli.fail("cannot open peer services\n") end
+// Compare content, not atomic replacements, periodic lease renewals or traffic counters.
+function _fingerprint(path: *const u8): u64
+	local flags = (sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC | sys.O_NONBLOCK) as i32
+	local fd = osfs.openat(sys.AT_FDCWD as i32, path, flags, 0) as i64
+	if fd < 0 then return 0 end
 	defer osfs.close(fd)
-	local sink: JsonSink
-	_sink_init(&sink)
-	local first = true
-	if not _scan_services(fd, &sink, false, &first) then return cli.fail("invalid peer services\n") end
-	if osfs.seek(fd, 0, 0) ~= 0 then return cli.fail("cannot read peer services\n") end
-	_sink_lit(&sink, "{\"available\":true,\"services\":[")
-	first = true
-	if not _scan_services(fd, &sink, true, &first) then
-		if sink.err then return cli.fail("cannot write JSON output\n") end
-		return cli.fail("invalid peer services\n")
+	local h: u64 = 14695981039346656037
+	local buf: [4096]u8
+	while true do
+		local n = osfs.read(fd, &buf[0], 4096)
+		if n == EINTR then continue end
+		if n < 0 then return 0 end
+		if n == 0 then break end
+		local i: usize = 0
+		while i < (n as usize) do
+			h = (h ^ (buf[i] as u64)) * 1099511628211
+			i += 1
+		end
 	end
-	_sink_lit(&sink, "]}\n")
-	return _sink_finish(&sink)
+	return h
+end
+
+export function client_json(status: bool, services: bool, watch: bool): i64
+	local previous: cli.Presence
+	local was_fresh = false
+	local names: u64 = 0
+	local offers: u64 = 0
+	local identity: u64 = 0
+	local initial = true
+	while true do
+		local p: cli.Presence
+		mem.zero(&p as *u8, sizeof(cli.Presence))
+		local fresh = status and _read_presence("/run/silphroad-client/.presence", &p)
+		if not watch then return _snapshot(status, services, &p, fresh) end
+		if not fresh then mem.zero(&p as *u8, sizeof(cli.Presence)) end
+		local peers = _fingerprint("/run/silphroad-client/peers")
+		local advertised = _fingerprint("/run/silphroad-client/services")
+		local current = _fingerprint("/run/silphroad-client/local.info")
+		if initial then
+			if _snapshot(true, true, &p, fresh) ~= 0 then return 1 end
+			initial = false
+		else
+			local sink: JsonSink
+			_sink_init(&sink)
+			if fresh ~= was_fresh or p.connected ~= previous.connected or p.hub_transport ~= previous.hub_transport or current ~= identity then
+				_sink_lit(&sink, "{\"api_version\":1,\"event\":\"connectivity_changed\"}\n")
+			end
+			if peers ~= names or not mem.eq(&p.peers[0], &previous.peers[0], state.SLOTS) or not mem.eq(&p.rtt_ms[0] as *const u8, &previous.rtt_ms[0] as *const u8, sizeof(cli.Presence) - offsetof(cli.Presence, rtt_ms)) then
+				_sink_lit(&sink, "{\"api_version\":1,\"event\":\"peer_changed\"}\n")
+			end
+			if advertised ~= offers then _sink_lit(&sink, "{\"api_version\":1,\"event\":\"services_changed\"}\n") end
+			if _sink_finish(&sink) ~= 0 then return 1 end
+		end
+		mem.copy(&previous as *u8, &p as *const u8, sizeof(cli.Presence))
+		was_fresh = fresh
+		names = peers
+		offers = advertised
+		identity = current
+		if clock.sleep_ns(500000000) < 0 then return cli.fail("cannot wait for events\n") end
+	end
+	return 0
 end
 
 // Stable hub snapshot matching the dashboard Road schema without configuration:
