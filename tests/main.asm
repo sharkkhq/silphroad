@@ -46,6 +46,7 @@ import "version.asm" as ver
 import "interface.asm" as iface
 import "rtnetlink.asm" as rtnetlink
 import "mesh.asm" as mesh
+import "relay_tcp.asm" as relay_tcp
 import "mesh_tests.asm" as mesh_tests
 import "tests.asm" as suite
 
@@ -114,9 +115,11 @@ emit ver.text
 emit iface.text
 emit iface.rodata
 emit rtnetlink.text
+emit relay_tcp.text
 emit mesh.text
 emit mesh.rodata
 emit mesh_tests.text
+emit mesh_tests.rodata
 emit suite.text
 align host.PAGE_SIZE
 text_end:

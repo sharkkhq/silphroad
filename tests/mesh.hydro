@@ -2,7 +2,12 @@ module_version 0, 1, 0
 
 import "std/mem.asm" as mem
 import "std/net/udp.asm" as udp
+import "std/os/poll.asm" as poll
+import "std/os/fs.asm" as osfs
 import "mesh.asm" as mesh
+import "transport.asm" as transport
+import "relay_tcp.asm" as tcp
+import "std/os/net.asm" as net
 
 region text
 
@@ -19,6 +24,66 @@ function bound_port(fd: i64): u16
 	]=]
 	if result ~= 0 then return 0 end
 	return ((addr[2] as u16) << 8) | (addr[3] as u16)
+end
+
+function reply(m: *mesh.Mesh, sink: *udp.UdpSocket, dst: *udp.UdpAddr, now: u64, buf: *u8): bool
+	local r = &m.routes[0]
+	local plain: [1200]u8
+	mem.zero(&plain[0], r.probe_size)
+	mem.copy(&plain[0], &r.probe[0], 16)
+	plain[0] = 4
+	local wire: [1280]u8
+	local n = transport.seal(&r.link.current, &plain[0], r.probe_size, &wire[2], 1278)
+	if n <= 0 then return false end
+	wire[0] = 252
+	wire[1] = 0
+	if udp.send_to(sink, dst, &wire[0], (n as usize) + 2) ~= (n + 2) as isize then return false end
+	return mesh.incoming(m, now, buf)
+end
+
+function frames(): i64
+	local addr: udp.UdpAddr
+	udp.addr_ipv4(127, 0, 0, 1, 0, &addr)
+	local listener = tcp.listen(&addr)
+	if listener < 0 then return 40 end
+	defer osfs.close(listener)
+	addr.port = bound_port(listener)
+	if addr.port == 0 then return 41 end
+	local fd = tcp.open(&addr)
+	if fd < 0 then return 42 end
+	defer osfs.close(fd)
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then return 43 end
+	defer poll.close(&loop)
+	if poll.add(&loop, listener, poll.POLL_READ, 1) < 0 then return 44 end
+	local event: poll.PollEvent
+	if poll.wait(&loop, &event, 1, 1000) ~= 1 then return 45 end
+	local accepted = net.tcp_accept(listener, 1)
+	if accepted < 0 then return 46 end
+	local stream: tcp.Stream
+	tcp.init(&stream)
+	stream.fd = accepted
+	defer tcp.close(&stream)
+	local data: [6]u8
+	data[0] = 0
+	data[1] = 4
+	data[2] = 11
+	data[3] = 12
+	data[4] = 13
+	data[5] = 14
+	if net.send_some(fd, &data[0], 1) ~= 1 then return 47 end
+	if tcp.read(&stream) ~= -11 then return 48 end
+	if net.send_some(fd, &data[1], 1) ~= 1 then return 49 end
+	if tcp.read(&stream) ~= -11 then return 50 end
+	if net.send_some(fd, &data[2], 2) ~= 2 then return 51 end
+	if tcp.read(&stream) ~= -11 then return 52 end
+	if net.send_some(fd, &data[4], 2) ~= 2 then return 53 end
+	if tcp.read(&stream) ~= 4 or not mem.eq(&stream.rx[0], &data[2], 4) then return 54 end
+	if not tcp.send(&stream, &data[2], 4) then return 55 end
+	local got: [6]u8
+	local n = net.recv_some(fd, &got[0], 6)
+	if n ~= 6 or not mem.eq(&got[0], &data[0], 6) then return 56 end
+	return 0
 end
 
 export function run(): i64
@@ -88,7 +153,62 @@ export function run(): i64
 	if m.control.retry ~= now + 5000 or m.next_map ~= 0 or m.control.keepalive ~= 0 then return 18 end
 	if not r.probe_inflight or r.probe_sent_at ~= now or m.metrics.active_probes ~= 1 then return 19 end
 	if not mesh.incoming(&m, now + 10, &buf[0]) or m.metrics.active_probes ~= 0 then return 20 end
-	return 0
+
+	local v6: udp.UdpAddr
+	if not udp.addr_parse("[2001:db8::1]:51800", 19, &v6) or not mesh.endpoint_valid(&v6) then return 21 end
+	if not mesh.fallback(&m, "[::1]:443") or not m.tcp_enabled or m.tcp_hub.family ~= udp.AF_IPV6 then return 22 end
+	if mesh.fallback(&m, "0.0.0.0:443") then return 23 end
+
+	local sink: udp.UdpSocket
+	local sink_addr: udp.UdpAddr
+	udp.addr_ipv4(127, 0, 0, 1, 0, &sink_addr)
+	if udp.bind_addr(&sink, &sink_addr) < 0 then return 24 end
+	defer udp.close(&sink)
+	sink_addr.port = bound_port(sink.fd as i64)
+	if udp.set_nonblock(&sink, true) < 0 then return 25 end
+	mem.zero(r as *u8, sizeof(mesh.Route))
+	r.wanted = true
+	r.path_mtu = mesh.MTU
+	r.expires = 999999
+	r.deadline = 999999
+	r.link.expires = 999999
+	r.link.keepalive = 999999
+	r.link.current.local_index = 1
+	r.link.current.remote_index = 1
+	mem.copy(&r.endpoint as *u8, &sink_addr as *const u8, sizeof(udp.UdpAddr))
+	m.tcp_enabled = false
+	m.next_map = 999999
+	m.control.expires = 999999
+	m.control.keepalive = 999999
+	m.control.retry = 999999
+	m.metrics.active_probes = 0
+	local t: u64 = 30000
+	r.next_mtu = 999999
+	if not mesh.tick(&m, t) or r.probe_size ~= 16 then return 26 end
+	if not reply(&m, &sink, &addr, t, &buf[0]) then return 26 end
+	r.next_mtu = 0
+	r.next_probe = 0
+	if not mesh.tick(&m, t) or r.probe_size ~= 1200 then return 26 end
+	t += 1000
+	if not mesh.tick(&m, t) then return 27 end
+	r.next_probe = 0
+	if not mesh.tick(&m, t) or r.probe_size ~= 1200 then return 28 end
+	t += 1000
+	if not mesh.tick(&m, t) or r.probe_size ~= 16 then return 29 end
+	if not reply(&m, &sink, &addr, t, &buf[0]) then return 30 end
+	if r.mtu_test ~= 1080 or r.path_mtu ~= 1200 then return 31 end
+	if not mesh.tick(&m, t) or r.probe_size ~= 1080 then return 32 end
+	t += 1000
+	if not mesh.tick(&m, t) then return 33 end
+	r.next_probe = 0
+	if not mesh.tick(&m, t) or r.probe_size ~= 1080 then return 34 end
+	t += 1000
+	if not mesh.tick(&m, t) or r.probe_size ~= 16 then return 35 end
+	if not reply(&m, &sink, &addr, t, &buf[0]) then return 36 end
+	if r.mtu_test ~= 960 or r.path_mtu ~= 1200 then return 37 end
+	if not mesh.tick(&m, t) or r.probe_size ~= 960 then return 38 end
+	if not reply(&m, &sink, &addr, t, &buf[0]) or r.path_mtu ~= 960 or r.mtu_test ~= 0 then return 39 end
+	return frames()
 end
 
 end

@@ -74,7 +74,7 @@ check_alive() {
 
 wait_hub() {
 	i=0
-	until ip netns exec hub ss -Hlun 'sport = :51800' | grep -q '192\.0\.2\.1:51800'; do
+	until ip netns exec hub ss -Hlun 'sport = :51800' | grep -q ':51800'; do
 		if ! is_running "$hub_pid"; then
 			echo 'hub exited before binding UDP socket' >&2
 			exit 1
@@ -221,9 +221,10 @@ road invite 1 > /run/road/inv1
 road invite 2 > /run/road/inv2
 road enroll 0 "$pub0" 192.0.2.200:40000 < /run/road/inv0
 road enroll 1 "$pub1" 192.0.2.201:40001 < /run/road/inv1
-(cd /run/road && exec ip netns exec hub "$bin" hub 192.0.2.1:51800 < /run/hub.key 2>/run/hub.err) &
+(cd /run/road && exec ip netns exec hub "$bin" hub '[::]:51800' --tcp-listen 192.0.2.1:443 < /run/hub.key 2>/run/hub.err) &
 hub_pid=$!
 wait_hub
+[ "$(ip netns exec hub "$bin" hub-key '[::1]:51800')" = "$hub_pub" ]
 
 join_node() {
 	ip netns exec n2 "$bin" join 192.0.2.12:0 192.0.2.1:51800 "$hub_pub" "$1" 2 /run/road/inv2 < /run/n2.key
@@ -263,7 +264,7 @@ table ip nat_test {
 NFT
 
 # Start three mesh nodes in isolated namespaces.
-ip netns exec n0 "$bin" client 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 < /run/n0.key 2>/run/n0.err &
+ip netns exec n0 "$bin" client 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 --tcp-hub 192.0.2.1:443 < /run/n0.key 2>/run/n0.err &
 n0_pid=$!
 
 ip netns exec n1 "$bin" mesh sr0 192.0.2.11:51821 192.0.2.1:51800 "$hub_pub" 42 "$ver" 1 0 2 < /run/n1.key 2>/run/n1.err &
@@ -280,6 +281,40 @@ configure_tun n2 2
 wait_mesh 15
 check_full_mesh
 check_alive
+
+# Block only n0's UDP control traffic and all direct peer traffic. n0 must
+# authenticate and relay through TCP, then migrate back when UDP is restored.
+block_direct
+ip netns exec n0 nft -f - <<'NFT'
+table ip mesh_udp_hub {
+	chain input { type filter hook input priority 0; policy accept; iifname "eth0" ip saddr 192.0.2.1 udp sport 51800 drop; }
+}
+NFT
+for _ in $(seq 1 75); do
+	if ip netns exec hub ss -Htn 'sport = :443' | grep -q '192.0.2.1:443'; then break; fi
+	sleep .2
+done
+if ! ip netns exec hub ss -Htn 'sport = :443' | grep -q '192.0.2.1:443'; then
+	ip netns exec hub ss -Htan >&2
+	ip netns exec n0 ss -Htan >&2
+	cat /run/n0.err >&2
+	cat /run/hub.err >&2
+	echo 'TCP fallback connection not observed' >&2
+	exit 1
+fi
+wait_mesh 15
+check_full_mesh
+ip netns exec n0 nft delete table ip mesh_udp_hub
+for _ in $(seq 1 75); do
+	if ! ip netns exec hub ss -Htn 'sport = :443' | grep -q '192.0.2.1:443'; then break; fi
+	sleep .2
+done
+if ip netns exec hub ss -Htn 'sport = :443' | grep -q '192.0.2.1:443'; then
+	echo 'TCP relay did not migrate back to UDP' >&2
+	exit 1
+fi
+unblock_direct
+wait_mesh 15
 
 # 2. Block direct peer-to-peer UDP; nodes must fall back to hub relay
 # and carry full-size MTU-1200 packets through the double-encapsulated relay.
@@ -345,5 +380,5 @@ road grant 1 0
 wait_mesh 25
 check_full_mesh
 check_alive
-echo 'PASS: remote enrollment, three-node mesh, NAT, relay fallback, direct upgrade, revocation and outage recovery'
+echo 'PASS: remote enrollment, IPv6 hub, TCP fallback/migration, three-node mesh, NAT, relay fallback, direct upgrade, revocation and outage recovery'
 ISOLATED

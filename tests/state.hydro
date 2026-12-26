@@ -128,7 +128,7 @@ export function run(): i64
 	_endpoint(192, 0, 2, 10, 0, &bad_port_ep)
 	local bad_family_ep: udp.UdpAddr
 	_endpoint(192, 0, 2, 10, 51820, &bad_family_ep)
-	bad_family_ep.family = udp.AF_IPV6
+	bad_family_ep.family = 99
 	local v = s.version
 
 	if state.enroll(&s, state.SLOTS, &invite_a[0], &key_a[0], &ep_a) ~= state.ERR_INVALID then return 24 end
@@ -320,6 +320,13 @@ export function run(): i64
 	if state.issue_pair(&s, 5, 200, 2000, &m) ~= state.OK then return 162 end
 	s.version = saved_version
 	if state.grant(&s, 200, LAST_SLOT) ~= state.OK then return 163 end
+	local v6: udp.UdpAddr
+	if not udp.addr_parse("[2001:db8::1]:51820", 19, &v6) then return 164 end
+	local vs: state.State
+	if state.init(&vs, 99) ~= state.OK then return 165 end
+	local vi: [32]u8
+	mem.copy(&vi[0], &vs.slots[0].invitation[0], 32)
+	if state.enroll(&vs, 0, &vi[0], &key_a[0], &v6) ~= state.OK or not udp.addr_eq(&vs.slots[0].endpoint, &v6) then return 166 end
 	return 0
 end
 

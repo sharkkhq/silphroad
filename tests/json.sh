@@ -164,11 +164,11 @@ test -n "$proto"
 python3 - "$sw" "$proto" <<'PY'
 import json, sys
 d = json.load(open("status.json"))
-assert list(d) == ["software_version", "protocol", "service_version", "hub_version", "hub_connected", "presence_fresh", "dns", "peers"], list(d)
+assert list(d) == ["software_version", "protocol", "service_version", "hub_version", "hub_connected", "hub_transport", "presence_fresh", "dns", "peers"], list(d)
 assert d["software_version"] == sys.argv[1]
 assert d["protocol"] == int(sys.argv[2])
 assert d["service_version"] is None and d["hub_version"] is None
-assert d["hub_connected"] is False and d["presence_fresh"] is False
+assert d["hub_connected"] is False and d["presence_fresh"] is False and d["hub_transport"] == "udp"
 assert list(d["dns"]) == ["mode", "address", "port"]
 assert d["dns"] == {"mode": "none", "address": None, "port": None}
 assert d["peers"] == []
@@ -271,10 +271,26 @@ import json
 d = json.load(open('status.json'))
 keys = 'direct_tx direct_rx relay_tx relay_rx udp_again udp_drops tun_again tun_drops path_failovers active_probes'.split()
 assert d['telemetry'] == dict(zip(keys, range(1, 11))), d
+assert d['hub_transport'] == 'udp'
 p, q, r = d['peers']
 assert (p['rtt_ms'], p['jitter_ms']) == (32, 7)
 assert (q['rtt_ms'], q['jitter_ms']) == (0, 0)
 assert 'rtt_ms' not in r and 'jitter_ms' not in r
+PY
+
+python3 - <<'PY'
+import struct
+with open('/run/silphroad-client/.presence', 'r+b') as f:
+    f.seek(2638)
+    f.write(bytes([1, 0]))
+    f.write(struct.pack('<H', 1080) + struct.pack('<H', 960) + bytes(252 * 2) + bytes(4))
+PY
+"$bin" status --json > status.json
+python3 - <<'PY'
+import json
+d = json.load(open('status.json'))
+assert d['hub_transport'] == 'tcp'
+assert [p.get('path_mtu') for p in d['peers']] == [1080, 960, None]
 PY
 
 printf 'none 0 hosts\n' > /run/silphroad-client/dns.info
