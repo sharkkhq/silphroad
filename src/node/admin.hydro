@@ -751,7 +751,7 @@ export function summary(): i64
 	local named = _read_text("/run/silphroad-client/peers", &names[0], 32768, &len)
 	local sink: JsonSink
 	_sink_init(&sink)
-	if p.connected then _sink_lit(&sink, "Connected\n") else _sink_lit(&sink, "Reconnecting\n") end
+	if p.connected then _sink_lit(&sink, "Hub: Connected\n") else _sink_lit(&sink, "Hub: Reconnecting\n") end
 	local own = _identity(nil)
 	local online: u64 = 0
 	local total: u64 = 0
@@ -763,10 +763,12 @@ export function summary(): i64
 		if (known and i ~= own) or p.peers[i] ~= 0 then total += 1 end
 		if p.peers[i] ~= 0 then
 			online += 1
-			if known then _sink_bytes(&sink, name, n) else
-				_sink_lit(&sink, "10.10.0.")
-				_sink_u64(&sink, (i + 1) as u64)
+			if known then
+				_sink_bytes(&sink, name, n)
+				_sink_lit(&sink, "  ")
 			end
+			_sink_lit(&sink, "10.10.0.")
+			_sink_u64(&sink, (i + 1) as u64)
 			if p.peers[i] == 2 then _sink_lit(&sink, "  Direct") else _sink_lit(&sink, "  Relay") end
 			if p.observed[i] then
 				_sink_lit(&sink, "  ")
@@ -980,6 +982,19 @@ function _fingerprint(path: *const u8): u64
 	return h
 end
 
+function _peers_changed(a: *const cli.Presence, b: *const cli.Presence): bool
+	local i: usize = 0
+	while i < state.SLOTS do
+		if a.peers[i] ~= b.peers[i] then return true end
+		if a.peers[i] ~= 0 then
+			if a.path_mtu[i] ~= b.path_mtu[i] or a.observed[i] ~= b.observed[i] then return true end
+			if a.observed[i] and (a.rtt_ms[i] ~= b.rtt_ms[i] or a.jitter_ms[i] ~= b.jitter_ms[i]) then return true end
+		end
+		i += 1
+	end
+	return false
+end
+
 export function client_json(status: bool, services: bool, watch: bool): i64
 	local previous: cli.Presence
 	local was_fresh = false
@@ -1005,8 +1020,7 @@ export function client_json(status: bool, services: bool, watch: bool): i64
 			if fresh ~= was_fresh or p.connected ~= previous.connected or p.hub_transport ~= previous.hub_transport or current ~= identity then
 				_sink_lit(&sink, "{\"api_version\":1,\"event\":\"connectivity_changed\"}\n")
 			end
-			previous.hub_transport = p.hub_transport
-			if peers ~= names or not mem.eq(&p.peers[0], &previous.peers[0], state.SLOTS) or not mem.eq(&p.rtt_ms[0] as *const u8, &previous.rtt_ms[0] as *const u8, sizeof(cli.Presence) - offsetof(cli.Presence, rtt_ms)) then
+			if peers ~= names or _peers_changed(&p, &previous) then
 				_sink_lit(&sink, "{\"api_version\":1,\"event\":\"peer_changed\"}\n")
 			end
 			if advertised ~= offers then _sink_lit(&sink, "{\"api_version\":1,\"event\":\"services_changed\"}\n") end

@@ -298,9 +298,9 @@ PY
 printf '10.10.0.1 chat tcp 80\n10.10.0.1 ssh tcp 22\n' > /run/silphroad-client/services
 printf '3 10.10.0.4 offline\n' >> /run/silphroad-client/peers
 "$bin" > summary
-grep -Fxq 'Connected' summary
-grep -Fxq 'workstation  Direct  32 ms  Chat · SSH' summary
-grep -Fxq 'laptop  Relay  0 ms' summary
+grep -Fxq 'Hub: Connected' summary
+grep -Fxq 'workstation  10.10.0.1  Direct  32 ms  Chat · SSH' summary
+grep -Fxq 'laptop  10.10.0.2  Relay  0 ms' summary
 grep -Fxq '3 of 4 devices online' summary
 printf '5 18446744073709551615 sr2\n' > /run/silphroad-client/local.info
 printf '10.10.0.2 http tcp 80\n' > /run/silphroad-client/services
@@ -398,6 +398,10 @@ with subprocess.Popen([sys.argv[1], 'events', '--json'], stdout=subprocess.PIPE)
             f.write(struct.pack('<QQBB', int(time.time())+10, 1, 1, 2)+bytes(254))
         open('/run/silphroad-client/services', 'w').close()
         assert {json.loads(proc.stdout.readline())['event'] for _ in range(3)} == {'connectivity_changed', 'peer_changed', 'services_changed'}
+        with open('/run/silphroad-client/.presence','r+b') as f:
+            f.seek(17)
+            f.write(b'\x01')
+        assert json.loads(proc.stdout.readline()) == {'api_version':1, 'event':'peer_changed'}
     finally:
         proc.terminate()
 PY
