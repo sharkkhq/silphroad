@@ -62,7 +62,6 @@ emit linux.text
 emit proc.text
 emit lifecycle.text
 emit control.text
-emit control.rodata
 emit clock.text
 emit net.text
 emit poll.text
@@ -70,7 +69,6 @@ emit tun.text
 emit udp.text
 emit net_dns.text
 emit codec.text
-emit codec.rodata
 emit random.text
 emit blake2s.text
 emit fe.text
@@ -84,52 +82,61 @@ emit membership.text
 emit state.text
 emit maps.text
 emit store.text
-emit store.rodata
 emit cli.text
-emit cli.rodata
 emit parse.text
 emit json.text
 emit json.text_writer
 emit ping.text
-emit ping.rodata
 emit admin.text
-emit admin.rodata
 emit join.text
-emit join.rodata
 emit directory.text
-emit directory.rodata
 emit road_dns.text
-emit road_dns.rodata
 emit ssh.text
-emit ssh.rodata
 emit relay_tcp.text
 emit hub.text
-emit hub.rodata
 emit services.text
-emit services.rodata
 emit mesh.text
-emit mesh.rodata
 emit rtnetlink.text
 emit iface.text
-emit iface.rodata
 emit sha256.text
 emit sha512.text
-emit sha512.rodata
 emit ed25519.text
-emit ed25519.rodata
 emit manifest.text
-emit manifest.rodata
 emit standalone.text
-emit standalone.rodata
 emit node.text
-emit node.rodata
 emit stun.text
 emit crc32.text
-emit crc32.rodata
 emit discovery.text
-emit discovery.rodata
 emit ver.text
+align 16
+emit control.rodata
+emit codec.rodata
+emit store.rodata
+emit cli.rodata
+emit ping.rodata
+emit admin.rodata
+emit join.rodata
+emit directory.rodata
+emit road_dns.rodata
+emit ssh.rodata
+emit hub.rodata
+emit services.rodata
+emit mesh.rodata
+emit iface.rodata
+emit sha512.rodata
+emit ed25519.rodata
+emit manifest.rodata
+emit standalone.rodata
+emit node.rodata
+emit crc32.rodata
+emit discovery.rodata
 align host.PAGE_SIZE
 text_end:
 emit host.footer
 mem_end:
+// Keep std/os/linux_proc.asm's align 4 between _sc_dev_null and find_on_path
+// live when spawn_capture and find_on_path are used without spawn_io on aarch64.
+if_arch aarch64
+	assert (proc.spawn_io & 3) == 0
+	assert (proc.find_on_path & 3) == 0
+end
