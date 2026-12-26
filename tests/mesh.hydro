@@ -41,6 +41,43 @@ export function run(): i64
 	end
 	if not mesh.incoming(&m, 100, &buf[0]) or m.metrics.udp_drops ~= 64 or m.metrics.udp_again ~= 0 then return 4 end
 	if not mesh.incoming(&m, 100, &buf[0]) or m.metrics.udp_drops ~= 66 or m.metrics.udp_again ~= 1 then return 5 end
+
+	// Loop encrypted challenges back through the real receiver. Suppress
+	// unrelated map refreshes and keepalives until we need a relay packet.
+	local r = &m.routes[0]
+	r.wanted = true
+	r.expires = 99999
+	r.deadline = 99999
+	r.link.expires = 99999
+	r.link.keepalive = 99999
+	r.link.current.local_index = 1
+	r.link.current.remote_index = 1
+	m.control.expires = 99999
+	m.control.keepalive = 99999
+	m.next_map = 99999
+	mem.copy(&r.endpoint as *u8, &addr as *const u8, sizeof(udp.UdpAddr))
+	mem.copy(&m.hub as *u8, &addr as *const u8, sizeof(udp.UdpAddr))
+	if not mesh.tick(&m, 20000) or r.probe_size ~= mesh.MTU then return 6 end
+	if not mesh.incoming(&m, 20020, &buf[0]) or r.rtt_ms ~= 20 or r.direct_until ~= 0 then return 7 end
+	if not mesh.tick(&m, 20220) or r.probe_size ~= 16 then return 8 end
+	if not mesh.incoming(&m, 20260, &buf[0]) or r.rtt_ms ~= 40 or r.jitter_ms ~= 5 then return 9 end
+	if r.direct_until <= 20260 or r.next_probe < 25220 or m.metrics.active_probes ~= 0 then return 10 end
+
+	r.last_tx = 20260
+	local now: u64 = 20360
+	while now < 21260 and r.direct_until ~= 0 do
+		if not mesh.tick(&m, now) then return 11 end
+		now += 100
+	end
+	if r.direct_until ~= 0 or m.metrics.path_failovers ~= 1 or r.probe_misses ~= 2 then return 12 end
+	r.link.keepalive = 0
+	if not mesh.tick(&m, now) or m.metrics.relay_tx ~= 1 then return 13 end
+	// Late replies cannot restore direct; require two fresh confirmations.
+	if not mesh.incoming(&m, now, &buf[0]) or r.direct_until ~= 0 then return 14 end
+	now = r.next_probe
+	if not mesh.tick(&m, now) or not mesh.incoming(&m, now + 10, &buf[0]) or r.direct_until ~= 0 then return 15 end
+	now = r.next_probe
+	if not mesh.tick(&m, now) or not mesh.incoming(&m, now + 10, &buf[0]) or r.direct_until <= now then return 16 end
 	return 0
 end
 

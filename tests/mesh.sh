@@ -2,8 +2,8 @@
 # Three-node mesh + separate Road hub integration test in isolated namespaces.
 # Exercises remote enrollment, source NAT and stale enrolled endpoints (forcing
 # hub-observed endpoints), full MTU-1200 pings across all pairs, direct-path
-# block -> hub relay fallback (6s) -> direct restore -> hub block (<20s) to
-# prove direct upgrade (2s probes), and live pair revocation (5s map refresh).
+# block -> hub relay fallback -> direct restore -> hub block (<20s) to
+# prove direct upgrade, and live pair revocation (5s map refresh).
 exec unshare -Urnm sh -eu <<'ISOLATED'
 mount --make-rprivate /
 mount -t tmpfs tmpfs /run
@@ -281,14 +281,14 @@ wait_mesh 15
 check_full_mesh
 check_alive
 
-# 2. Block direct peer-to-peer UDP; nodes must fall back to hub relay after 6s
+# 2. Block direct peer-to-peer UDP; nodes must fall back to hub relay
 # and carry full-size MTU-1200 packets through the double-encapsulated relay.
 block_direct
 wait_mesh 15
 check_full_mesh
 check_alive
 
-# 3. Restore direct connectivity, allow 2s direct probes and a 5s map refresh
+# 3. Restore direct connectivity, allow direct probes and a 5s map refresh
 # while the hub is still reachable, then blackhole the hub for <20s to prove
 # all pairs upgraded back to direct paths using hub-observed endpoints.
 unblock_direct
