@@ -315,12 +315,33 @@ export function sign_invite(body: *const u8): i64
 	return 0
 end
 
-export function valid_invite(token: *const u8): bool
+export function check_invite(token: *const u8): i64
 	local n = strings.len(token)
-	if n <= 133 or not mem.eq(token, "sr1:", 4) or token[n - 129] ~= 58 then return false end
+	if n <= 133 or not mem.eq(token, "sr1:", 4) then return cli.fail("invalid invitation\n") end
+	// sr1:profile:host:port:road:expiry:hub_key:signer_and_signature
+	local field: [7]usize
+	field[0] = 4
+	local i: usize = 0
+	while i < 6 do
+		local start = field[i]
+		if start >= n then return cli.fail("incomplete invitation\n") end
+		local len, found = strings.find_byte(&token[start], n - start, 58)
+		if not found or len == 0 then return cli.fail("invalid invitation field\n") end
+		field[i + 1] = start + len + 1
+		i += 1
+	end
+	if n - field[6] ~= 128 or field[6] - field[5] ~= 45 then return cli.fail("invalid invitation length\n") end
 	local signed: [96]u8
-	local size, ok = codec.base64_decode(&token[n - 128], 128, &signed[0], 96)
-	return ok and size == 96 and ed.verify(&signed[32], token, n - 129, &signed[0])
+	local size, ok = codec.base64_decode(&token[field[6]], 128, &signed[0], 96)
+	if not ok or size ~= 96 or not ed.verify(&signed[32], token, field[6] - 1, &signed[0]) then return cli.fail("invalid invitation signature\n") end
+	local hub_key: [32]u8
+	if not cli.decode(&token[field[5]], &hub_key[0]) or hub_key[31] >= 128 then return cli.fail("invalid hub key\n") end
+	local road, valid = fmt.parse_u64(&token[field[3]], field[4] - field[3] - 1)
+	if not valid or road == 0 or token[field[3]] == 48 then return cli.fail("invalid invitation Road ID\n") end
+	local expiry, parsed = fmt.parse_u64(&token[field[4]], field[5] - field[4] - 1)
+	local now = clock.clock_realtime_ns() / 1000000000
+	if not parsed or now == 0 or expiry <= now then return cli.fail("invitation expired or invalid system clock\n") end
+	return 0
 end
 
 // Discovery is not authentication. The operator must verify this first pin.

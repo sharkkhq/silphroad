@@ -283,7 +283,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 	if argc == 3 and strings.eq(argv[1], "sign-invite") then return join.sign_invite(argv[2]) end
 	if argc == 3 and strings.eq(argv[1], "join") then
-		if not join.valid_invite(argv[2]) then return cli.fail("invalid invitation\n") end
+		if join.check_invite(argv[2]) ~= 0 then return 1 end
 		return control.dispatch("join", argv[2], envp)
 	end
 	if strings.eq(argv[1], "doctor") then

@@ -42,6 +42,10 @@ reject "$bin" invite --ttl -1
 token=$("$bin" invite)
 reject "$bin" join broken
 reject "$bin" join "${token/office/tampered}"
+grep -q 'invalid invitation signature' /run/output
+body=${token%:*}
+reject "$bin" join "$("$bin" sign-invite "${body%:*}:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" < invite.key)"
+grep -q 'invalid hub key' /run/output
 expired=$("$bin" invite --ttl 1)
 sleep 1
 reject "$bin" join "$expired"
@@ -113,7 +117,8 @@ cp "$state/node.key" /run/home.key
 cmp /run/office.key "$state/node.key"
 cmp /run/home.key "$state/profiles/home/node.key"
 "$bin" leave --purge
-test ! -e "$state/node.key" && test ! -e "$state/profiles/office"
+test ! -e "$state/node.key"
+test ! -e "$state/profiles/office"
 "$bin" switch home
 cmp /run/home.key "$state/node.key"
 touch /etc/systemd/system/silphroad-control{.socket,@.service}
@@ -121,6 +126,7 @@ touch /etc/systemd/system/silphroad-control{.socket,@.service}
 cmp /run/home.key "$state/node.key"
 for file in "$installed" "$state/silphroad" /etc/systemd/system/silphroad-{control.socket,control@.service,client.service} /etc/ssh/ssh_config.d/50-silphroad.conf; do test ! -e "$file"; done
 "$bin" uninstall --purge
-test ! -e "$state/node.key" && test ! -e "$state/identity"
+test ! -e "$state/node.key"
+test ! -e "$state/identity"
 test -f hub.key && test -f road.db
 ISOLATED

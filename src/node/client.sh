@@ -5,7 +5,7 @@ PATH=/usr/sbin:/usr/bin:/sbin:/bin
 LC_ALL=C
 export PATH LC_ALL
 self=$1 action=$2 target=${3-}
-unset expected
+unset expected CDPATH
 home=/var/lib/silphroad
 bin=$home/silphroad
 unit=/etc/systemd/system/silphroad-client.service
@@ -539,14 +539,10 @@ if [ "$action" = invite ]; then
 fi
 if [ "$action" = join ]; then
     case $target in *[!a-zA-Z0-9.:_+/=-]*) die 'invalid invitation';; esac
-    IFS=: read -r format profile host port expected expires pin signature <<EOF
+    IFS=: read -r _ profile host port expected _ pin _ <<EOF
 $target
 EOF
     profile_name "$profile"
-    case $expected in ''|0*|*[!0-9]*) die 'invalid Road ID';; esac
-    case $expires in ''|0*|*[!0-9]*) die 'invalid invitation expiry';; esac
-    [ "$expires" -gt "$(date +%s)" ] || die 'invitation expired'
-    [ "${#pin}" = 44 ] && [ "${#signature}" = 128 ] || die 'invalid invitation'
     server=$host:$port
     parse_server
     target=$server
