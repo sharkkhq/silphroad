@@ -4,7 +4,7 @@
 // 10.10.0.1..254. Slots 0 and 1 keep the original eager invitation behaviour;
 // every later slot starts without an invitation until invite() installs one.
 // Each slot holds one random 32-byte single-use invitation that is erased when
-// redeemed to enroll a nonzero public key and a unicast IPv4 UDP endpoint.
+// redeemed to enroll a nonzero public key and a unicast IPv4 or IPv6 UDP endpoint.
 // Approval and explicit directed visibility grants use membership.visible
 // before a per-pair network map is issued; a grant for viewer A to peer B says
 // nothing about B to A. A slot dials every lower-numbered peer and listens for
@@ -95,14 +95,7 @@ function _set_grant(s: *State, viewer: usize, peer: usize, on: bool)
 end
 
 function _valid_endpoint(endpoint: *const udp.UdpAddr): bool
-	if endpoint.family ~= udp.AF_IPV4 then
-		return false
-	end
-	if endpoint.port == 0 then
-		return false
-	end
-	local first = endpoint.ip[0]
-	return first > 0 and first < 224
+	return maps.endpoint_valid(endpoint)
 end
 
 function _valid_key(key: *const u8): bool

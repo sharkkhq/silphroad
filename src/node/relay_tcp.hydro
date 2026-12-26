@@ -1,0 +1,155 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/os/net.asm" as net
+import "std/os/fs.asm" as osfs
+import "std/net/udp.asm" as udp
+
+export const MAX_FRAME: usize = 1282
+export const QUEUE: usize = 8
+const FRAME: usize = MAX_FRAME + 2
+
+export struct Stream
+	fd: i64
+	used: usize
+	size: usize
+	head: usize
+	tail: usize
+	start: usize
+	prefix: usize
+	got: usize
+	header: [2]u8
+	rx: [MAX_FRAME]u8
+	out: [QUEUE * FRAME]u8
+end
+
+region text
+
+function socket(domain: i64): i64
+	local rc: i64 = 0
+	local kind: i64 = 0x80001 // SOCK_NONBLOCK | SOCK_CLOEXEC | SOCK_STREAM
+	asm portable (in(a = domain @ abi.arg0, b = kind @ abi.arg1, c = 0 @ abi.arg2), out(v = rc @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			sys_trap 41
+		elseif_arch aarch64
+			sys_trap 198
+		end
+	]=]
+	return rc
+end
+
+function connect(fd: i64, addr: *const u8, n: i64): i64
+	local rc: i64 = 0
+	asm portable (in(a = fd @ abi.arg0, b = addr @ abi.arg1, c = n @ abi.arg2), out(v = rc @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			sys_trap 42
+		elseif_arch aarch64
+			sys_trap 203
+		end
+	]=]
+	return rc
+end
+
+export function open(addr: *const udp.UdpAddr): i64
+	if addr.family == udp.AF_IPV4 then return net.tcp_connect_nonblock(udp.addr_to_u32(addr), addr.port) end
+	if addr.family ~= udp.AF_IPV6 then return -1 end
+	local fd = socket(10)
+	if fd < 0 then return fd end
+	net.set_sockopt(fd, 6, 1, 1)
+	local sa: [28]u8
+	mem.zero(&sa[0], 28)
+	sa[0] = 10
+	sa[2] = (addr.port >> 8) as u8
+	sa[3] = addr.port as u8
+	mem.copy(&sa[8], &addr.ip[0], 16)
+	local rc = connect(fd, &sa[0], 28)
+	if rc < 0 and rc ~= -115 and rc ~= -11 and rc ~= -4 then
+		osfs.close(fd)
+		return rc
+	end
+	return fd
+end
+
+export function listen(addr: *const udp.UdpAddr): i64
+	local fd: i64 = -1
+	if addr.family == udp.AF_IPV4 then
+		fd = net.tcp_listen(udp.addr_to_u32(addr), addr.port, 64)
+	elseif addr.family == udp.AF_IPV6 then
+		fd = net.tcp_listen6(&addr.ip[0], addr.port, 64)
+	end
+	if fd >= 0 and net.set_nonblock(fd, 1) ~= 0 then
+		osfs.close(fd)
+		return -1
+	end
+	return fd
+end
+
+export function init(s: *Stream)
+	mem.zero(s as *u8, sizeof(Stream))
+	s.fd = -1
+end
+
+export function close(s: *Stream)
+	if s.fd >= 0 then osfs.close(s.fd) end
+	init(s)
+end
+
+export function put(s: *Stream, data: *const u8, n: usize): bool
+	if s.fd < 0 or n == 0 or n > MAX_FRAME then return false end
+	if s.used == QUEUE then return false end
+	local off = s.tail * FRAME
+	s.out[off] = (n >> 8) as u8
+	s.out[off + 1] = n as u8
+	mem.copy(&s.out[off + 2], data, n)
+	s.tail = (s.tail + 1) % QUEUE
+	s.used += 1
+	return true
+end
+
+export function flush(s: *Stream): bool
+	if s.fd < 0 then return false end
+	while s.used > 0 do
+		local off = s.head * FRAME
+		local n = ((s.out[off] as usize) << 8) | (s.out[off + 1] as usize)
+		local sent = net.send_some(s.fd, &s.out[off + s.start], n + 2 - s.start)
+		if sent == -11 or sent == -4 then return true end
+		if sent <= 0 then return false end
+		s.start += sent as usize
+		if s.start < n + 2 then return true end
+		s.start = 0
+		s.head = (s.head + 1) % QUEUE
+		s.used -= 1
+	end
+	return true
+end
+
+export function send(s: *Stream, data: *const u8, n: usize): bool
+	if not put(s, data, n) then return false end
+	return flush(s)
+end
+
+// Returns one whole frame per call; the caller owns its copy until the next read.
+export function read(s: *Stream): isize
+	if s.fd < 0 then return -1 end
+	while true do
+		if s.prefix < 2 then
+			local n = net.recv_some(s.fd, &s.header[s.prefix], 2 - s.prefix)
+			if n <= 0 then return n end
+			s.prefix += n as usize
+			if s.prefix < 2 then continue end
+			s.size = ((s.header[0] as usize) << 8) | (s.header[1] as usize)
+			if s.size == 0 or s.size > MAX_FRAME then return -1 end
+		end
+		local n = net.recv_some(s.fd, &s.rx[s.got], s.size - s.got)
+		if n <= 0 then return n end
+		s.got += n as usize
+		if s.got < s.size then continue end
+		local result = s.got
+		s.got = 0
+		s.prefix = 0
+		s.size = 0
+		return result as isize
+	end
+end
+
+end

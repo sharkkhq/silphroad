@@ -30,8 +30,11 @@ export struct Presence
 	rtt_ms: [state.SLOTS]u32
 	jitter_ms: [state.SLOTS]u32
 	observed: [state.SLOTS]bool
+	hub_transport: u8
+	path_mtu: [state.SLOTS]u16
 end
 
+export const PRESENCE_PHASE1: usize = ((offsetof(Presence, hub_transport) + 7) / 8) * 8
 export const PRESENCE_BASE: usize = offsetof(Presence, metrics)
 
 export struct Peer

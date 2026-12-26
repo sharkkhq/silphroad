@@ -1,7 +1,7 @@
 // src/road/map.hydro — Trusted Road map validation.
 // Maps come from trusted admin/control state; valid() enforces Road isolation,
 // monotonic versioning, Unix-second expiry, node key binding, distinct IPv4
-// tunnel addresses and a reachable non-zero-port peer UDP endpoint.
+// tunnel addresses and a reachable non-zero-port IPv4 or IPv6 peer UDP endpoint.
 
 module_version 0, 1, 0
 
@@ -44,7 +44,7 @@ function _tunnel_addr_valid(a: *const udp.UdpAddr): bool
 	return a.ip[0] > 0 and a.ip[0] < 224 and a.ip[0] ~= 127
 end
 
-function _endpoint_valid(a: *const udp.UdpAddr): bool
+export function endpoint_valid(a: *const udp.UdpAddr): bool
 	if a.port == 0 then
 		return false
 	end
@@ -78,6 +78,16 @@ function _endpoint_valid(a: *const udp.UdpAddr): bool
 	return false
 end
 
+export function endpoint_normalize(a: *udp.UdpAddr)
+	if a.family ~= udp.AF_IPV6 then return end
+	local i: usize = 0
+	while i < 10 do if a.ip[i] ~= 0 then return end; i += 1 end
+	if a.ip[10] ~= 255 or a.ip[11] ~= 255 then return end
+	local v: [4]u8
+	mem.copy(&v[0], &a.ip[12], 4)
+	udp.addr_ipv4(v[0], v[1], v[2], v[3], a.port, a)
+end
+
 export function valid(m: *const Map, road_id: u64, local_key: *const u8, now: u64, min_version: u64): bool
 	if m == nil or local_key == nil then
 		return false
@@ -106,7 +116,7 @@ export function valid(m: *const Map, road_id: u64, local_key: *const u8, now: u6
 	if _ipv4_eq(&m.ours, &m.theirs) then
 		return false
 	end
-	return _endpoint_valid(&m.endpoint)
+	return endpoint_valid(&m.endpoint)
 end
 
 end

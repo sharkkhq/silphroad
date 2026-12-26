@@ -1,6 +1,7 @@
 module_version 0, 1, 0
 
 import "std/os/fs.asm" as osfs
+import "std/net/udp.asm" as udp
 import "std/mem.asm" as mem
 import "rtnetlink.asm" as rtnetlink
 import "cli.asm" as cli
@@ -87,6 +88,10 @@ export function available(): bool
 end
 
 export function activate(fd: i64, req: *u32, ip: *const u8): i64
+	local ctl: udp.UdpSocket
+	if udp.open(&ctl) < 0 then return cli.fail("cannot open tunnel control socket\n") end
+	defer udp.close(&ctl)
+	fd = ctl.fd as i64
 	// Linux ifreq union: sockaddr_in for address/netmask, then interface flags.
 	req[4] = 2
 	mem.copy(&req[5] as *u8, ip, 4)

@@ -134,7 +134,7 @@ function run(node: *Node): i64
 end
 
 function usage(): *const u8
-	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch | --json] | doctor [PEER] | ping PEER | logs [--follow] [--since TIME] | logout | register NAME | services [--json] | firewall status|apply|cleanup | update [--check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices [--json] | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
+	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch | --json] | doctor [PEER] | ping PEER | logs [--follow] [--since TIME] | logout | register NAME | services [--json] | firewall status|apply|cleanup | update [--check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices [--json] | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND [--tcp-listen ADDR:PORT] | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] [--tcp-hub ADDR:PORT] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... [--tcp-hub ADDR:PORT] | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
 end
 
 function snapshot(envp: **const u8): i64
@@ -314,17 +314,21 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	if argc == 2 and strings.eq(argv[1], "connections") then return admin.connections() end
 	if argc >= 2 and strings.eq(argv[1], "road") then return admin.run(argc, argv) end
 	if argc == 4 and strings.eq(argv[1], "discover") then return discovery.discover(argv[2], argv[3]) end
-	if argc == 3 and strings.eq(argv[1], "hub") then return hub.run(argv[2]) end
+	if argc == 3 and strings.eq(argv[1], "hub") then return hub.run(argv[2], cli.getenv(envp, "SILPHROAD_TCP_LISTEN")) end
+	if argc == 5 and strings.eq(argv[1], "hub") and strings.eq(argv[3], "--tcp-listen") then return hub.run(argv[2], argv[4]) end
 	if argc == 3 and strings.eq(argv[1], "hub-key") then return join.discover(argv[2]) end
 	if argc == 5 and (strings.eq(argv[1], "request") or strings.eq(argv[1], "lookup")) then return join.run(argv) end
 	if argc == 8 and strings.eq(argv[1], "join") then return join.run(argv) end
 	local network: mesh.Mesh
-	local check_client = argc == 7 and strings.eq(argv[1], "check-client")
-	local service = argc == 7 and strings.eq(argv[1], "service")
-	local managed_service = service or (argc == 7 and strings.eq(argv[1], "mesh-service"))
+	local tail = argc
+	local tcp_arg: *const u8 = nil
+	if argc >= 3 and strings.eq(argv[argc - 2], "--tcp-hub") then tail = argc - 2; tcp_arg = argv[argc - 1] end
+	local check_client = tail == 7 and strings.eq(argv[1], "check-client")
+	local service = tail == 7 and strings.eq(argv[1], "service")
+	local managed_service = service or (tail == 7 and strings.eq(argv[1], "mesh-service"))
 	local independent = argc >= 2 and strings.eq(argv[1], "standalone")
-	local automatic = independent or check_client or managed_service or (argc >= 7 and strings.eq(argv[1], "client"))
-	local multi = automatic or (argc >= 10 and strings.eq(argv[1], "mesh"))
+	local automatic = independent or check_client or managed_service or (tail >= 7 and strings.eq(argv[1], "client"))
+	local multi = automatic or (tail >= 10 and strings.eq(argv[1], "mesh"))
 	local node: Node
 	mem.zero(&node as *u8, sizeof(Node))
 	defer mem.secure_zero(&node as *u8, sizeof(Node))
@@ -355,7 +359,9 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		if network.invited and osfs.chdir("/run/silphroad-client") ~= 0 then return cli.fail("cannot enter client runtime directory\n") end
 		local start: u64 = 4
 		if automatic then start = 2 end
-		if not mesh.configure(&network, argc - start, &argv[start]) then return cli.fail("invalid mesh configuration or key\n") end
+		if not mesh.configure(&network, tail - start, &argv[start]) then return cli.fail("invalid mesh configuration or key\n") end
+		if tcp_arg == nil then tcp_arg = cli.getenv(envp, "SILPHROAD_TCP_HUB") end
+		if tcp_arg ~= nil and tcp_arg[0] ~= 0 and not mesh.fallback(&network, tcp_arg) then return cli.fail("invalid TCP hub address\n") end
 		key = &network.control.private_key[0]
 		mem.copy(&node.link.public_peer[0], &network.control.public_peer[0], 32)
 		node.endpoint.family = network.hub.family
@@ -383,17 +389,30 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	local bind: udp.UdpAddr
 	if automatic then
 		udp.addr_ipv4(0, 0, 0, 0, 0, &bind)
+		udp.addr_any6(0, &bind)
 		if independent then
 			local port = cli.number(argv[3])
 			if port == 0 or port > 65535 then return cli.fail("invalid UDP port\n") end
 			bind.port = port as u16
 		end
-		if network.hub.ip[0] == 10 and network.hub.ip[1] == 10 and network.hub.ip[2] == 0 then return cli.fail("hub is within the tunnel subnet\n") end
+		if network.hub.family == udp.AF_IPV4 and network.hub.ip[0] == 10 and network.hub.ip[1] == 10 and network.hub.ip[2] == 0 then return cli.fail("hub is within the tunnel subnet\n") end
 		if not iface.available() then return cli.fail("10.10.0.0/24 overlaps an existing route or cannot be checked\n") end
-	elseif not udp.addr_parse(argv[3], strings.len(argv[3]), &bind) or bind.port == 0 or bind.family ~= node.endpoint.family then return cli.fail("invalid UDP bind address\n") end
+	elseif not udp.addr_parse(argv[3], strings.len(argv[3]), &bind) or bind.port == 0 or (bind.family ~= node.endpoint.family and not (multi and bind.family == udp.AF_IPV4 and node.endpoint.family == udp.AF_IPV6 and bind.ip[0] == 0 and bind.ip[1] == 0 and bind.ip[2] == 0 and bind.ip[3] == 0)) then return cli.fail("invalid UDP bind address\n") end
+	if multi and bind.family == udp.AF_IPV4 and node.endpoint.family == udp.AF_IPV6 then udp.addr_any6(bind.port, &bind) end
 	local check: [32]u8
 	defer mem.secure_zero(&check[0], 32)
 	if not independent and not x25519.shared_secret(&check[0], key, &node.link.public_peer[0]) then return cli.fail("invalid peer key\n") end
+	if multi and bind.family == udp.AF_IPV4 then
+		if udp.open_dual(&node.socket) < 0 then return cli.fail("UDP bind failed\n") end
+		local mapped: [16]u8
+		mem.zero(&mapped[0], 16)
+		mapped[10] = 255
+		mapped[11] = 255
+		mem.copy(&mapped[12], &bind.ip[0], 4)
+		udp.addr_ipv6(&mapped[0], bind.port, &bind)
+	elseif multi and bind.family == udp.AF_IPV6 then
+		if udp.open_dual(&node.socket) < 0 then return cli.fail("UDP bind failed\n") end
+	end
 	if udp.bind_addr(&node.socket, &bind) < 0 then return cli.fail("UDP bind failed\n") end
 	defer udp.close(&node.socket)
 	if udp.set_nonblock(&node.socket, true) < 0 then return cli.fail("cannot set nonblocking UDP\n") end

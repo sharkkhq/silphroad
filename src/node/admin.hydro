@@ -112,7 +112,7 @@ function _read_presence(path: *const u8, p: *cli.Presence): bool
 	if now >= p.until_sec or p.until_sec > now + 12 or flag[0] > 1 then return false end
 	local i: usize = 0
 	while i < state.SLOTS do
-		if p.peers[i] > 2 then return false end
+		if p.peers[i] > 2 or p.hub_transport > 1 or p.path_mtu[i] > 1200 then return false end
 		i += 1
 	end
 	return true
@@ -456,7 +456,7 @@ function _read_report(path: *const u8, p: *cli.Presence): bool
 	end
 	defer osfs.close(fd)
 	local size = osfs.handle_size(fd) as usize
-	if size == cli.PRESENCE_BASE then
+	if size == cli.PRESENCE_BASE or size == cli.PRESENCE_PHASE1 then
 		mem.zero(&dst[size], sizeof(cli.Presence) - size)
 	elseif size ~= sizeof(cli.Presence) then
 		cli.fail("invalid connection report size\n")
@@ -472,6 +472,7 @@ function _read_report(path: *const u8, p: *cli.Presence): bool
 		end
 		off += n as usize
 	end
+	if size == cli.PRESENCE_PHASE1 then p.hub_transport = 0 end
 	return true
 end
 
@@ -767,6 +768,8 @@ export function json_status(): i64
 	end
 	_sink_lit(&sink, ",\"hub_connected\":")
 	_sink_bool(&sink, connected)
+	_sink_lit(&sink, ",\"hub_transport\":")
+	if fresh and p.hub_transport == 1 then _sink_lit(&sink, "\"tcp\"") else _sink_lit(&sink, "\"udp\"") end
 	_sink_lit(&sink, ",\"presence_fresh\":")
 	_sink_bool(&sink, fresh)
 	_sink_lit(&sink, ",\"dns\":")
@@ -796,6 +799,10 @@ export function json_status(): i64
 				end
 				_sink_lit(&sink, ",\"path\":")
 				if p.peers[i] == 2 then _sink_lit(&sink, "\"direct\"") else _sink_lit(&sink, "\"relay\"") end
+				if p.path_mtu[i] ~= 0 then
+					_sink_lit(&sink, ",\"path_mtu\":")
+					_sink_u64(&sink, p.path_mtu[i] as u64)
+				end
 				if p.observed[i] then
 					_sink_lit(&sink, ",\"rtt_ms\":")
 					_sink_u64(&sink, p.rtt_ms[i] as u64)

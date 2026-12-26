@@ -291,9 +291,10 @@ end
 // Discovery is not authentication. The operator must verify this first pin.
 export function discover(text: *const u8): i64
 	local dst: udp.UdpAddr
-	if not udp.addr_parse(text, strings.len(text), &dst) or dst.family ~= udp.AF_IPV4 or dst.port == 0 then return cli.fail("invalid hub address\n") end
+	if not udp.addr_parse(text, strings.len(text), &dst) or dst.port == 0 then return cli.fail("invalid hub address\n") end
 	local bind: udp.UdpAddr
 	udp.addr_ipv4(0, 0, 0, 0, 0, &bind)
+	if dst.family == udp.AF_IPV6 then udp.addr_any6(0, &bind) end
 	local socket: udp.UdpSocket
 	if udp.bind_addr(&socket, &bind) < 0 then return cli.fail("cannot open UDP\n") end
 	defer udp.close(&socket)
@@ -337,11 +338,12 @@ export function run(argv: **const u8): i64
 	end
 	local bind: udp.UdpAddr
 	local hub_addr: udp.UdpAddr
-	if not udp.addr_parse(bind_text, strings.len(bind_text), &bind) or
-		not udp.addr_parse(hub_text, strings.len(hub_text), &hub_addr) then
+	if not udp.addr_parse(hub_text, strings.len(hub_text), &hub_addr) then return cli.fail("invalid UDP bind or hub address\n") end
+	if not invited and hub_addr.family == udp.AF_IPV6 then bind_text = "[::]:0" end
+	if not udp.addr_parse(bind_text, strings.len(bind_text), &bind) then
 		return cli.fail("invalid UDP bind or hub address\n")
 	end
-	if hub_addr.port == 0 or bind.family ~= hub_addr.family or bind.family ~= udp.AF_IPV4 then
+	if hub_addr.port == 0 or bind.family ~= hub_addr.family then
 		return cli.fail("invalid UDP bind or hub address\n")
 	end
 	local hub_key: [32]u8
