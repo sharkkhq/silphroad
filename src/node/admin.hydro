@@ -12,12 +12,18 @@ import "std/os/time.asm" as clock
 import "std/abi/linux.asm" as sys
 import "cli.asm" as cli
 import "state.asm" as state
+import "services.asm" as offers
 import "store.asm" as store
 import "map.asm" as maps
 import "directory.asm" as directory
 import "version.asm" as ver
 
 const EINTR: isize = -4
+
+struct Labels
+	text: [offers.SNAPSHOT_MAX]u8
+	len: usize
+end
 
 struct JsonSink
 	buf: [4096]u8
@@ -666,7 +672,7 @@ function _parse_service_line(line: *const u8, len: usize, out_slot: *usize, out_
 	return true
 end
 
-function _scan_services(fd: i64, sink: *JsonSink, writing: bool, first: *bool): bool
+function _scan_services(fd: i64, sink: *JsonSink, writing: bool, first: *bool, labels: *Labels): bool
 	local buf: [4096]u8
 	local line: [96]u8
 	local used: usize = 0
@@ -685,7 +691,22 @@ function _scan_services(fd: i64, sink: *JsonSink, writing: bool, first: *bool): 
 				local tcp: bool = false
 				local port: u64 = 0
 				if not _parse_service_line(&line[0], used, &slot, &name_off, &name_len, &tcp, &port) then return false end
-				if writing then
+				if labels ~= nil then
+					local row = &labels[slot]
+					if row.len + 4 + name_len > offers.SNAPSHOT_MAX then return false end
+					if row.len > 0 then
+						mem.copy(&row.text[row.len], " · ", 4)
+						row.len += 4
+					end
+					local name = &line[name_off]
+					if name_len == 3 and mem.eq(name, "ssh", 3) then
+						mem.copy(&row.text[row.len], "SSH", 3)
+					else
+						mem.copy(&row.text[row.len], name, name_len)
+						if name[0] >= 97 and name[0] <= 122 then row.text[row.len] -= 32 end
+					end
+					row.len += name_len
+				elseif writing then
 					if not first.* then _sink_byte(sink, 44) end
 					first.* = false
 					_sink_lit(sink, "{\"slot\":")
@@ -711,6 +732,60 @@ function _scan_services(fd: i64, sink: *JsonSink, writing: bool, first: *bool): 
 		end
 	end
 	return used == 0
+end
+
+export function summary(): i64
+	local p: cli.Presence
+	if not _read_presence("/run/silphroad-client/.presence", &p) then return -1 end
+	local labels: [state.SLOTS]Labels
+	mem.zero(&labels[0] as *u8, sizeof(Labels) * state.SLOTS)
+	local flags = (sys.O_RDONLY | sys.O_NOFOLLOW | sys.O_CLOEXEC | sys.O_NONBLOCK) as i32
+	local fd = osfs.openat(sys.AT_FDCWD as i32, "/run/silphroad-client/services", flags, 0) as i64
+	if fd >= 0 then
+		local ok = _scan_services(fd, nil, false, nil, &labels[0])
+		osfs.close(fd)
+		if not ok then return cli.fail("invalid peer services\n") end
+	elseif fd ~= -2 then return cli.fail("cannot read peer services\n") end
+	local names: [32768]u8
+	local len: usize = 0
+	local named = _read_text("/run/silphroad-client/peers", &names[0], 32768, &len)
+	local sink: JsonSink
+	_sink_init(&sink)
+	if p.connected then _sink_lit(&sink, "Connected\n") else _sink_lit(&sink, "Reconnecting\n") end
+	local own = _identity(nil)
+	local online: u64 = 0
+	local total: u64 = 0
+	local i: usize = 0
+	while i < state.SLOTS do
+		local name: *const u8 = nil
+		local n: usize = 0
+		local known = named and _find_peer_name(&names[0], len, i, &name, &n) and state.valid_name(name, n)
+		if (known and i ~= own) or p.peers[i] ~= 0 then total += 1 end
+		if p.peers[i] ~= 0 then
+			online += 1
+			if known then _sink_bytes(&sink, name, n) else
+				_sink_lit(&sink, "10.10.0.")
+				_sink_u64(&sink, (i + 1) as u64)
+			end
+			if p.peers[i] == 2 then _sink_lit(&sink, "  Direct") else _sink_lit(&sink, "  Relay") end
+			if p.observed[i] then
+				_sink_lit(&sink, "  ")
+				_sink_u64(&sink, p.rtt_ms[i] as u64)
+				_sink_lit(&sink, " ms")
+			end
+			if labels[i].len > 0 then
+				_sink_lit(&sink, "  ")
+				_sink_bytes(&sink, &labels[i].text[0], labels[i].len)
+			end
+			_sink_byte(&sink, 10)
+		end
+		i += 1
+	end
+	_sink_u64(&sink, online)
+	_sink_lit(&sink, " of ")
+	_sink_u64(&sink, total)
+	_sink_lit(&sink, " devices online\n")
+	return _sink_finish(&sink)
 end
 
 function _metrics(s: *JsonSink, t: *const cli.Telemetry)
@@ -753,24 +828,26 @@ export function publish_identity(slot: usize, road: u64, name: *const u8): bool
 	return directory._finish_atomic(fd, &tmp[0], path, directory._writer_flush(&w)) == 0
 end
 
-function _identity(s: *JsonSink)
+function _identity(s: *JsonSink): usize
 	local buf: [64]u8
 	local n: usize = 0
-	if not _read_text("/run/silphroad-client/local.info", &buf[0], 64, &n) or n < 6 or buf[n - 1] ~= 10 then return end
+	if not _read_text("/run/silphroad-client/local.info", &buf[0], 64, &n) or n < 6 or buf[n - 1] ~= 10 then return state.SLOTS end
 	local a, found = strings.find_byte(&buf[0], n, 32)
 	local slot: u64 = 0
-	if not found or not _parse_dec(&buf[0], a, 0, 253, &slot) then return end
+	if not found or not _parse_dec(&buf[0], a, 0, 253, &slot) then return state.SLOTS end
 	local b, ok = strings.find_byte(&buf[a + 1], n - a - 1, 32)
 	local road: u64 = 0
-	if not ok or not _parse_dec(&buf[a + 1], b, 1, 0xffffffffffffffff, &road) then return end
+	if not ok or not _parse_dec(&buf[a + 1], b, 1, 0xffffffffffffffff, &road) then return state.SLOTS end
 	local start = a + b + 2
-	if start + 1 >= n or n - start > 16 then return end
+	if start + 1 >= n or n - start > 16 then return state.SLOTS end
+	if s == nil then return slot as usize end
 	_sink_lit(s, ",\"address\":")
 	_emit_address(s, slot as usize)
 	_sink_lit(s, ",\"interface\":")
 	_sink_string(s, &buf[start], n - start - 1)
 	_sink_lit(s, ",\"road\":")
 	_sink_u64_string(s, road)
+	return slot as usize
 end
 
 function _status(sink: *JsonSink, p: *cli.Presence, fresh: bool, event: bool)
@@ -863,7 +940,7 @@ function _snapshot(status: bool, services: bool, p: *cli.Presence, fresh: bool):
 	end
 	defer if fd >= 0 then osfs.close(fd) end
 	if fd >= 0 then
-		if not _scan_services(fd, &sink, false, &first) then return cli.fail("invalid peer services\n") end
+		if not _scan_services(fd, &sink, false, &first, nil) then return cli.fail("invalid peer services\n") end
 		if osfs.seek(fd, 0, 0) ~= 0 then return cli.fail("cannot read peer services\n") end
 	end
 	_sink_lit(&sink, "{\"api_version\":1")
@@ -874,7 +951,7 @@ function _snapshot(status: bool, services: bool, p: *cli.Presence, fresh: bool):
 		_sink_lit(&sink, ",\"available\":")
 		_sink_bool(&sink, fd >= 0)
 		_sink_lit(&sink, ",\"services\":[")
-		if fd >= 0 and not _scan_services(fd, &sink, true, &first) then return cli.fail("cannot emit peer services\n") end
+		if fd >= 0 and not _scan_services(fd, &sink, true, &first, nil) then return cli.fail("cannot emit peer services\n") end
 		_sink_byte(&sink, 93)
 	end
 	_sink_lit(&sink, "}\n")
@@ -928,6 +1005,7 @@ export function client_json(status: bool, services: bool, watch: bool): i64
 			if fresh ~= was_fresh or p.connected ~= previous.connected or p.hub_transport ~= previous.hub_transport or current ~= identity then
 				_sink_lit(&sink, "{\"api_version\":1,\"event\":\"connectivity_changed\"}\n")
 			end
+			previous.hub_transport = p.hub_transport
 			if peers ~= names or not mem.eq(&p.peers[0], &previous.peers[0], state.SLOTS) or not mem.eq(&p.rtt_ms[0] as *const u8, &previous.rtt_ms[0] as *const u8, sizeof(cli.Presence) - offsetof(cli.Presence, rtt_ms)) then
 				_sink_lit(&sink, "{\"api_version\":1,\"event\":\"peer_changed\"}\n")
 			end

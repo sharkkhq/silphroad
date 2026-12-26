@@ -73,7 +73,7 @@ build/manifest_tests.asm: tests/manifest.hydro build/manifest.asm
 build/cli.asm: src/node/cli.hydro build/state.asm
 build/directory.asm: src/node/directory.hydro build/state.asm build/transport.asm
 build/dns.asm: src/node/dns.hydro build/directory.asm
-build/admin.asm: src/node/admin.hydro build/store.asm build/cli.asm build/directory.asm build/version.asm
+build/admin.asm: src/node/admin.hydro build/services.asm build/store.asm build/cli.asm build/directory.asm build/version.asm
 build/join.asm: src/node/join.hydro build/peer.asm build/cli.asm build/state.asm
 build/relay_tcp.asm: src/node/relay_tcp.hydro
 build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm build/directory.asm build/version.asm build/relay_tcp.asm

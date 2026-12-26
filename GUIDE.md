@@ -119,6 +119,8 @@ Compare the displayed key with the one on the device before confirming, or refre
 
 ### Inbound connections on Linux
 
+With a fresh connection report, `silphroad` shows hub connectivity, online peers, Direct/Relay paths, measured RTT and advertised services. The count covers known remote devices in the local directory and active unnamed peers, not every member on the hub. Use `status` for diagnostics.
+
 **Service discovery:** run `silphroad services` to list `ADDRESS NAME PROTOCOL PORT` from active peers. `silphroad status` reports local exceptions and registered listeners. Interactive clients exchange advertisements over existing encrypted peer sessions, including relayed paths. The hub does not need upgrading. Discovery is informational, not a substitute for application authentication.
 
 After `sudo silphroad install` and `silphroad reup`, **Abra registers by binding TCP 7742 on the exact Road IPv4 address as the installed operator**. No Abra extension is required. Applications can also call `silphroad register abra` after binding for immediate registration and confirmation. Only a preconfigured service with a matching listener can register; callers cannot request arbitrary ports. The client checks Linux socket tables every two seconds outside the packet loop, restores registrations on restart and removes exceptions when the listener disappears. Wildcard, loopback and other users' sockets do not register. This matches a UID and endpoint, not an executable; any process with the same UID can provide that service.

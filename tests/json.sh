@@ -295,6 +295,13 @@ assert d['hub_transport'] == 'tcp'
 assert [p.get('path_mtu') for p in d['peers']] == [1080, 960, None]
 PY
 
+printf '10.10.0.1 chat tcp 80\n10.10.0.1 ssh tcp 22\n' > /run/silphroad-client/services
+printf '3 10.10.0.4 offline\n' >> /run/silphroad-client/peers
+"$bin" > summary
+grep -Fxq 'Connected' summary
+grep -Fxq 'workstation  Direct  32 ms  Chat · SSH' summary
+grep -Fxq 'laptop  Relay  0 ms' summary
+grep -Fxq '3 of 4 devices online' summary
 printf '5 18446744073709551615 sr2\n' > /run/silphroad-client/local.info
 printf '10.10.0.2 http tcp 80\n' > /run/silphroad-client/services
 python3 - "$bin" <<'PY'
