@@ -134,7 +134,7 @@ function run(node: *Node): i64
 end
 
 function usage(): *const u8
-	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch | --json] | doctor [PEER] | ping PEER | logs [--follow] [--since TIME] | logout | register NAME | services [--json] | firewall status|apply|cleanup | update [--rollback | --check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices [--json] | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub BIND [--tcp-listen ADDR:PORT] | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] [--tcp-hub ADDR:PORT] [--persist-tun|--no-persist-tun] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... [--tcp-hub ADDR:PORT] [--persist-tun] | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
+	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch | --json] | doctor [PEER] | report [--unredacted] | completion bash|zsh|fish | ping PEER | logs [--follow] [--since TIME] | logout | register NAME | services [--json] | firewall status|apply|cleanup | update [--rollback | --check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] [--release-key PATH] [--require-signature] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices [--json] | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub init|status|restart|update|backup|restore | hub BIND [--tcp-listen ADDR:PORT] | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] [--tcp-hub ADDR:PORT] [--persist-tun|--no-persist-tun] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... [--tcp-hub ADDR:PORT] [--persist-tun] | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
 end
 
 function snapshot(envp: **const u8): i64
@@ -248,6 +248,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	if argc == 2 and (strings.eq(argv[1], "help") or strings.eq(argv[1], "--help") or strings.eq(argv[1], "-h")) then
 		cli.print("usage: silphroad [command]\n\nWith no arguments, show status and services.\n\n")
 		cli.print("  create NAME | hub init [--dir PATH] [--name NAME]  Initialize a managed Road\n")
+		cli.print("  hub status|restart|update|backup|restore  Operate an initialized hub\n")
 		cli.print("  invite [--ttl SECONDS] | join TOKEN  Share or accept a pinned invitation\n")
 		cli.print("  install [USER]                  Set up the local operator (requires root)\n")
 		cli.print("  up [HOST[:PORT]]                Join or reconnect to a Road\n")
@@ -257,6 +258,8 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		cli.print("  status [--watch | --json]       Show status once or every two seconds\n")
 		cli.print("  logs [--follow] [--since TIME]  Read the client journal as your user\n")
 		cli.print("  doctor [PEER]                   Check client and peer health\n")
+		cli.print("  report [--unredacted]           Print a diagnostic bundle (secrets always excluded)\n")
+		cli.print("  completion bash|zsh|fish        Print shell completion\n")
 		cli.print("  ping PEER                       Measure encrypted round trips and path\n")
 		cli.print("  services [--json]               List advertised peer services\n")
 		cli.print("  events --json [--once]          Stream local changes or print one snapshot\n")
@@ -264,12 +267,23 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		cli.print("  ssh [user@]HOST                 Connect to a Road device\n")
 		cli.print("  ssh enable | disable | status   Manage incoming Road SSH\n")
 		cli.print("  version | update [--check | --rollback]  Inspect, update or restore the previous client\n")
+		cli.print("  update [--release-key PATH] [--require-signature]  Verify a signed release manifest\n")
 		cli.print("  devices [--json]                List devices on the hub\n  approve NAME | remove NAME      Manage devices on the hub\n")
 		cli.print("  client ... [--persist-tun]      Automatic clients preserve their TUN across restarts\n")
 		cli.print("\nFull guide: https://github.com/sharkkhq/silphroad/blob/main/GUIDE.md\n")
 		return 0
 	end
 	if argc >= 3 and strings.eq(argv[1], "hub") and strings.eq(argv[2], "init") then return control.init_hub(argc, argv, envp) end
+	if argc >= 3 and strings.eq(argv[1], "hub") and (strings.eq(argv[2], "status") or strings.eq(argv[2], "restart") or strings.eq(argv[2], "update") or strings.eq(argv[2], "backup") or strings.eq(argv[2], "restore") or strings.eq(argv[2], "--dir")) then return control.dispatch_hub(argc, argv, envp) end
+	if strings.eq(argv[1], "report") then
+		if argc == 2 then return control.dispatch("report", nil, envp) end
+		if argc == 3 and strings.eq(argv[2], "--unredacted") then return control.dispatch("report", argv[2], envp) end
+		return cli.fail("usage: silphroad report [--unredacted]\n")
+	end
+	if strings.eq(argv[1], "completion") then
+		if argc == 3 and (strings.eq(argv[2], "bash") or strings.eq(argv[2], "zsh") or strings.eq(argv[2], "fish")) then return control.dispatch("completion", argv[2], envp) end
+		return cli.fail("usage: silphroad completion bash|zsh|fish\n")
+	end
 	if argc == 2 and strings.eq(argv[1], "repair") then return control.dispatch("repair", nil, envp) end
 	if argc == 3 and strings.eq(argv[1], "switch") then return control.dispatch("switch", argv[2], envp) end
 	if strings.eq(argv[1], "leave") or strings.eq(argv[1], "uninstall") then

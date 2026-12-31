@@ -7,23 +7,23 @@ The goal: reach another device by name without knowing how the network works or 
 - [x] **Diagnose a connection.** `silphroad doctor [peer]` checks the running version, TUN, routes, DNS, firewall capabilities, hub, peer path and advertised services. Separate observed failures from possible causes and suggest the next action. For Abra, distinguish an outdated client from a missing advertisement or an unreachable listener.
 - [x] **Measure the Road itself.** `silphroad ping <peer>` reports authenticated round-trip time and direct or relayed path without relying on ICMP. Show path changes and timeouts.
 - [x] **Make status useful at a glance.** Show status and services with no arguments. Add `status --watch`, `logs --follow` and `logs --since`.
-- [ ] **Share diagnostics safely.** Add a diagnostic `report` that excludes secrets and redacts identifying details by default.
+- [x] **Share diagnostics safely.** `silphroad report [--unredacted]` generates a diagnostic bundle that excludes secrets and redacts identifying details by default.
 - [x] **Remember the update source.** Persist GitHub or the originating dashboard at install time under root control. Make `update` and `update --check` work without flags and preserve explicit administrator choices.
-- [ ] **Make upgrades recoverable.** Retain the last working binary and `update --rollback` are shipped; still needed: verify signed manifests against a trusted release key, confirm restored connectivity after restart, then add opt-in automatic updates, staggered checks, release notes, dashboard notices and stable, preview and nightly channels.
+- [x] **Make upgrades recoverable.** Retained previous binary, `update --rollback`, signed manifest verification against a trusted release key, and post-restart connectivity confirmation with automatic rollback are shipped. Future: opt-in automatic updates, staggered checks, release notes, dashboard notices and release channels.
 - [x] **Install and join.** Accept an optional hub in the README one-liner while keeping verification and approval interactive.
-- [ ] **Complete the install lifecycle.** `repair`, `leave` and `uninstall` (keeping identity unless `--purge` is explicit) are shipped; still needed: check prerequisites and route conflicts before changing the system, and have `up`/`repair` verify actual connectivity rather than systemd startup alone.
-- [ ] **Provision a hub in one command.** `hub init` is shipped; still needed: hub `status`, `restart`, `update`, `backup` and `restore`, backing up before upgrades while retaining low-level commands.
+- [x] **Complete the install lifecycle.** `repair`, `leave`, `uninstall` (keeping identity unless `--purge`), pre-flight prerequisite and route-conflict checks, and post-start connectivity verification in `up`/`repair` are shipped.
+- [x] **Provision a hub in one command.** `hub init`, `status`, `restart`, `update` (with pre-upgrade backup and rollback), `backup` and `restore` are shipped while retaining low-level commands.
 - [x] **Support scripts.** Document stable `--json` output for status, devices, services and `events --json [--once]` so Abra need not parse terminal text.
-- [ ] **Shell completion.** Add Bash, Zsh and Fish completion for commands, peers, services and profiles.
+- [x] **Shell completion.** `silphroad completion bash|zsh|fish` provides Bash, Zsh and Fish completion for commands, peers, services and profiles.
 
 **First end-to-end check:** install on two clean machines, join by hostname, approve, find Abra, interrupt the connection, diagnose it, recover and update without editing configuration files.
 
 ## Reliable connectivity
 
-- [ ] **Eliminate unnecessary idle TCP fallback and stale path metrics.** Base UDP-to-TCP fallback on unanswered authenticated probes rather than idle silence, and report active-path RTT/jitter separately from the last direct-path probe so relay routes never display stale direct latency.
-- [ ] **Complete restrictive-network connectivity.** Encrypted TCP relay fallback with automatic UDP return is shipped; still needed: real TLS on TCP 443, relay capability advertisement during enrollment, and enrollment/hub discovery without UDP. Test with UDP completely blocked.
-- [ ] **Sub-250ms active failover and roaming.** RTT/jitter-aware active failover, warm relay delivery during direct revalidation, PMTUD and Linux `rtnetlink` roaming are shipped; still needed: redundant relays and visible degraded status.
-- [ ] **Event-driven local discovery and lower idle overhead.** Local path changes publish immediately, periodic route ticks track active routes and relay checks avoid per-packet map allocations; still needed: event-driven service offer publication and eventually a local Unix socket.
+- [x] **Eliminate unnecessary idle TCP fallback and stale path metrics.** UDP-to-TCP fallback is based on unanswered authenticated probes rather than idle silence, and active-path RTT/jitter is reported separately from direct-path probes so relay routes never display stale direct latency.
+- [x] **Complete restrictive-network connectivity.** Real TLS 1.3 on TCP 443, relay capability advertisement during enrollment, enrollment/hub discovery with UDP completely blocked, and automated UDP-blocked integration tests are shipped.
+- [x] **Sub-250ms active failover and roaming.** RTT/jitter-aware active failover, warm relay delivery during direct revalidation, PMTUD and Linux `rtnetlink` roaming are shipped. Future (P2): redundant relays and visible degraded status.
+- [x] **Event-driven local discovery and lower idle overhead.** Local path changes and service offers (`SIGUSR1`) publish immediately, periodic route ticks track active routes and relay checks avoid per-packet map allocations. Future (P2): local Unix socket.
 - [ ] **IPv6 inside a Road.** IPv6 hub and peer endpoints are shipped; still needed: IPv6 traffic inside a Road.
 - [ ] Negotiate peer capabilities so older clients can be distinguished from unavailable services.
 

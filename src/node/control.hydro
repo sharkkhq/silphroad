@@ -70,6 +70,10 @@ export function start_firewall(name: *const u8, octet: u8, envp: **const u8): bo
 end
 
 function run(action: *const u8, target: *const u8, remote: bool, operator: *const u8, envp: **const u8): i64
+	return run_extra(action, target, remote, operator, envp, nil, nil)
+end
+
+function run_extra(action: *const u8, target: *const u8, remote: bool, operator: *const u8, envp: **const u8, marker: *const u8, key: *const u8): i64
 	local path: [4096]u8
 	local n = osfs.readlinkat(-100, "/proc/self/exe", &path[0], 4096)
 	if n <= 0 or n >= 4096 then return cli.fail("cannot resolve client executable\n") end
@@ -84,7 +88,10 @@ function run(action: *const u8, target: *const u8, remote: bool, operator: *cons
 	args[6] = target
 	args[7] = nil
 	args[8] = nil
-	if strings.eq(action, "doctor") then
+	if marker ~= nil then
+		args[7] = marker
+		args[8] = key
+	elseif strings.eq(action, "doctor") then
 		args[2] = lifecycle.doctor()
 		args[3] = &path[0]
 		args[4] = target
@@ -99,7 +106,7 @@ function run(action: *const u8, target: *const u8, remote: bool, operator: *cons
 		args[2] = lifecycle.installer()
 		args[5] = target
 		args[6] = nil
-	elseif strings.eq(action, "hub-init") then
+	elseif strings.eq(action, "hub-init") or strings.eq(action, "hub-ops") then
 		args[7] = operator
 	elseif remote then
 		if target == nil then args[6] = "" end
@@ -257,11 +264,46 @@ function _valid_source_arg(s: *const u8): bool
 end
 
 function _update_usage(): i64
-	return cli.fail("usage: silphroad update [--rollback | --check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE]\n")
+	return cli.fail("usage: silphroad update [--rollback | --check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] [--release-key PATH] [--require-signature]\n")
 end
 
 export function dispatch_update(argc: u64, argv: **const u8, envp: **const u8): i64
 	local is_root = proc.geteuid() == 0
+	local key: *const u8 = nil
+	local require = false
+	local pos: u64 = 2
+	while pos < argc do
+		if strings.eq(argv[pos], "--release-key") then
+			if key ~= nil or pos + 1 >= argc or argv[pos + 1][0] == 0 then return _update_usage() end
+			pos += 1
+			key = argv[pos]
+		elseif strings.eq(argv[pos], "--require-signature") then
+			if require then return _update_usage() end
+			require = true
+		else
+			pos += 1
+			continue
+		end
+		local j = pos
+		if key ~= nil and strings.eq(argv[pos - 1], "--release-key") then j = pos - 1 end
+		local remove: u64 = pos - j + 1
+		while j + remove < argc do argv[j] = argv[j + remove]; j += 1 end
+		argc -= remove
+		argv[argc] = nil
+		pos = 2
+	end
+	if key ~= nil or require then
+		if not is_root then return cli.fail("administrator privileges required\n") end
+		local marker = "signed"
+		if require then marker = "require-signature" end
+		if argc == 2 then return run_extra("update", nil, false, "", envp, marker, key) end
+		if argc == 3 and strings.eq(argv[2], "--check") then return run_extra("update-check", nil, false, "", envp, marker, key) end
+		if argc == 3 and strings.eq(argv[2], "--force") then return run_extra("update-force", nil, false, "", envp, marker, key) end
+		if argc == 3 and _valid_source_arg(argv[2]) then return run_extra("update", argv[2], false, "", envp, marker, key) end
+		if argc == 4 and strings.eq(argv[2], "--check") and _valid_source_arg(argv[3]) then return run_extra("update-check", argv[3], false, "", envp, marker, key) end
+		if argc == 4 and strings.eq(argv[2], "--force") and _valid_source_arg(argv[3]) then return run_extra("update-force", argv[3], false, "", envp, marker, key) end
+		return _update_usage()
+	end
 	if argc == 2 then
 		if is_root then return run("update", nil, false, "", envp) end
 		return request("update", nil, envp, false)
@@ -328,7 +370,32 @@ export function init_hub(argc: u64, argv: **const u8, envp: **const u8): i64
 	return run("hub-init", dir, false, name, envp)
 end
 
+export function dispatch_hub(argc: u64, argv: **const u8, envp: **const u8): i64
+	local cmd: *const u8 = nil
+	local arg: *const u8 = nil
+	local dir: *const u8 = nil
+	local i: u64 = 2
+	while i < argc do
+		if strings.eq(argv[i], "--dir") then
+			if dir ~= nil or i + 1 >= argc or argv[i + 1][0] == 0 then return cli.fail("expected --dir PATH\n") end
+			i += 1
+			dir = argv[i]
+		elseif cmd == nil then
+			cmd = argv[i]
+		elseif arg == nil then
+			arg = argv[i]
+		else return cli.fail("usage: silphroad hub status|restart|update [SOURCE]|backup [FILE]|restore FILE\n") end
+		i += 1
+	end
+	if cmd == nil then return cli.fail("usage: silphroad hub status|restart|update [SOURCE]|backup [FILE]|restore FILE\n") end
+	if not (strings.eq(cmd, "status") or strings.eq(cmd, "restart") or strings.eq(cmd, "update") or strings.eq(cmd, "backup") or strings.eq(cmd, "restore")) then return cli.fail("usage: silphroad hub status|restart|update [SOURCE]|backup [FILE]|restore FILE\n") end
+	if (strings.eq(cmd, "status") or strings.eq(cmd, "restart")) and arg ~= nil then return cli.fail("hub status and restart take no argument\n") end
+	if dir ~= nil and osfs.chdir(dir) ~= 0 then return cli.fail("cannot enter hub directory\n") end
+	return run("hub-ops", cmd, false, arg, envp)
+end
+
 export function dispatch(action: *const u8, target: *const u8, envp: **const u8): i64
+	if strings.eq(action, "report") or strings.eq(action, "completion") then return run(action, target, false, "", envp) end
 	if strings.eq(action, "create") then return run("hub-init", ".", false, target, envp) end
 	if strings.eq(action, "invite") then return run(action, target, false, "", envp) end
 	if strings.eq(action, "doctor") then return run(action, target, false, "", envp) end

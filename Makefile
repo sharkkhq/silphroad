@@ -124,6 +124,7 @@ test: build/tests node
 	bash tests/doctor.sh
 	bash tests/json.sh
 	bash tests/everyday.sh
+	sh tests/p1_ops.sh
 
 integration: node
 	sh tests/tunnel.sh
@@ -145,6 +146,7 @@ up-integration: dashboard
 	bash tests/up.sh
 
 diagnostics-integration: dashboard
+	sh tests/p1_ops.sh
 	DIAGNOSTICS=1 OPERATOR=1 bash tests/up.sh
 
 firewall-integration: dashboard

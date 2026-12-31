@@ -352,6 +352,43 @@ parse_manifest() {
     [ "${#manifest_sha}" = 64 ] || die 'invalid sha256 in manifest'
     case $manifest_sha in *[!0-9a-f]*) die 'invalid sha256 in manifest';; esac
 }
+release_key() {
+    rk_key=${release_key_arg:-${SILPHROAD_RELEASE_KEY:-}}
+    if [ -z "$rk_key" ] && { [ -e /var/lib/silphroad/release.pub ] || [ -L /var/lib/silphroad/release.pub ]; }; then rk_key=/var/lib/silphroad/release.pub; fi
+    if [ -z "$rk_key" ]; then
+        [ "$release_required" = 1 ] && die 'signature required but no trusted release key configured'
+        return 0
+    fi
+    [ -f "$rk_key" ] && [ ! -L "$rk_key" ] && [ -r "$rk_key" ] || die "invalid trusted release key: $rk_key"
+    if [ "$rk_key" = /var/lib/silphroad/release.pub ] && [ "$(stat -c '%u:%a' "$rk_key")" != 0:644 ] && [ "$(stat -c '%u:%a' "$rk_key")" != 0:600 ]; then die 'unsafe trusted release key'; fi
+    command -v openssl >/dev/null 2>&1 || die 'missing openssl for release signature verification'
+    release_required=1
+}
+verify_manifest() {
+    vm_manifest=$1 vm_url=$2 vm_remote=$3
+    parse_manifest "$vm_manifest"
+    if [ "$release_required" != 1 ]; then return 0; fi
+    vm_sig=$(mktemp) || die 'cannot stage manifest signature'
+    if [ "$vm_remote" = 1 ]; then
+        if ! curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --max-redirs 5 --connect-timeout 15 --max-time 60 "$vm_url.sig" -o "$vm_sig"; then
+            if ! curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --max-redirs 5 --connect-timeout 15 --max-time 60 "$vm_url.signature" -o "$vm_sig"; then
+                rm -f "$vm_sig"; die 'cannot download signed manifest signature'
+            fi
+        fi
+    else
+        [ -f "$vm_url.sig" ] && [ ! -L "$vm_url.sig" ] && cp "$vm_url.sig" "$vm_sig" || { rm -f "$vm_sig"; die 'missing manifest signature'; }
+    fi
+    vm_size=$(wc -c < "$vm_sig") || die 'cannot read manifest signature'
+    [ "$vm_size" -gt 0 ] && [ "$vm_size" -le 4096 ] || { rm -f "$vm_sig"; die 'invalid manifest signature size'; }
+    if [ "$vm_size" != 64 ] && [ "$vm_size" != 256 ] && [ "$vm_size" != 384 ] && [ "$vm_size" != 512 ]; then
+        if ! openssl base64 -d -A -in "$vm_sig" -out "$vm_sig.raw" 2>/dev/null; then rm -f "$vm_sig" "$vm_sig.raw"; die 'invalid manifest signature encoding'; fi
+        mv -f "$vm_sig.raw" "$vm_sig" || die 'cannot decode manifest signature'
+    fi
+    if openssl pkeyutl -verify -pubin -inkey "$rk_key" -rawin -in "$vm_manifest" -sigfile "$vm_sig" >/dev/null 2>&1 || openssl dgst -sha256 -verify "$rk_key" -signature "$vm_sig" "$vm_manifest" >/dev/null 2>&1; then
+        rm -f "$vm_sig"; return 0
+    fi
+    rm -f "$vm_sig"; die 'manifest signature verification failed'
+}
 read_pinned_url_from() {
     rp_dir=$1
     rp_f=$rp_dir/update-url
@@ -430,6 +467,7 @@ do_update_check() {
         return 0
     fi
     detect_arch
+    release_key
     command -v sha256sum >/dev/null || die 'missing sha256sum'
     stage '1/2' 'Checking installed client'
     uc_cur_sha=$(sha256sum "$uc_bin" | awk '{print $1}')
@@ -449,7 +487,8 @@ do_update_check() {
                 || die "cannot download $uc_src/version.json"
             uc_label=$uc_src
         fi
-        parse_manifest "$upd_tmp1"
+        if [ "$uc_src" = --github ]; then uc_manifest_url='https://github.com/sharkkhq/silphroad/releases/latest/download/version.json'; else uc_manifest_url="$uc_src/version.json"; fi
+        verify_manifest "$upd_tmp1" "$uc_manifest_url" 1
         rm -f "$upd_tmp1"
         upd_tmp1=
         echo "Available: $manifest_ver ($uc_label)"
@@ -468,6 +507,14 @@ swapped_usr=0 swapped_home=0 swapped_opt=0 swapped_unit=0
 client_was_active=0 mesh_was_active=0
 control=${4-}
 operator_uid=${5-}
+release_required=0
+release_key_arg=
+if [ "$control" = signed ] || [ "$control" = require-signature ]; then
+    if [ "$control" = require-signature ]; then release_required=1; fi
+    release_key_arg=${5-}
+    control=
+fi
+if [ "$action" = hub-ops ] && [ "${4-}" = --dir ]; then control=; fi
 upd_cleanup() {
     uc_rc=$?
     for uc_f in "$upd_tmp1" "$upd_tmp2" "$upd_tmp3" "$bak_usr" "$bak_home" "$bak_opt" "$bak_unit"; do
@@ -483,6 +530,311 @@ set_upd_traps() {
     trap 'exit 130' INT
     trap 'exit 143' TERM
 }
+# The operational commands are available without entering the operator handler.
+report_sanitize() {
+    awk -v redact="$1" -v names="$report_names" '
+    function field(s, key,    re, m, a, out) {
+        re="\"" key "\"[[:space:]]*:[[:space:]]*\"[^\"]*\""
+        out=""
+        while (match(s, re)) {
+            m=substr(s,RSTART,RLENGTH); a=substr(s,1,RSTART-1); s=substr(s,RSTART+RLENGTH)
+            sub(/:[[:space:]]*"[^"]*"/, ":\"[REDACTED]\"", m)
+            out = out a m
+        }
+        return out s
+    }
+    function clean(s,    t) {
+        t=s
+        gsub(/(https?:\/\/)[^ "]+/, "[REDACTED]", t)
+        gsub(/[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/, "[REDACTED]", t)
+        gsub(/[0-9A-Fa-f]*:[0-9A-Fa-f:]+/, "[REDACTED]", t)
+        return t
+    }
+    {
+        line=$0
+        if (line ~ /-----BEGIN [A-Z ]*PRIVATE KEY-----/ || line ~ /[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][ _-]*[Kk][Ee][Yy]/) {
+            if (line ~ /"[a-z_]+"[[:space:]]*:/) {
+                gsub(/"(token|secret|password|private_key|invite|invitation|key)"[[:space:]]*:[[:space:]]*"[^"]*"/, "\"[REDACTED]\":\"[REDACTED]\"", line)
+                if (line ~ /[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Rr][Ii][Vv][Aa][Tt][Ee][ _-]*[Kk][Ee][Yy]/) line="[REDACTED sensitive line]"
+            } else line="[REDACTED sensitive line]"
+        }
+        gsub(/[A-Za-z0-9+\/_-]{43}=?/, "[REDACTED]", line)
+        if (redact == 1) {
+            line=clean(line)
+            for (i=1; i<=13; i++) line=field(line, (i==1 ? "name" : i==2 ? "hostname" : i==3 ? "host" : i==4 ? "domain" : i==5 ? "server" : i==6 ? "endpoint" : i==7 ? "interface" : i==8 ? "user" : i==9 ? "username" : i==10 ? "profile" : i==11 ? "address" : i==12 ? "ip" : "source"))
+            if (match(line, /^[[:space:]]*(Peer|Host|Hostname|Device|Node|Server|Hub):[[:space:]]*[^[:space:]]+/)) {
+                m=substr(line, RSTART, RLENGTH)
+                sub(/:[[:space:]]*[^[:space:]]+$/, ": [REDACTED]", m)
+                line=substr(line, 1, RSTART-1) m substr(line, RSTART+RLENGTH)
+            }
+            gsub(/[A-Za-z0-9_-]*[A-Za-z_-][A-Za-z0-9_-]*([.][A-Za-z0-9_-]+)+/, "[REDACTED]", line)
+            n=split(names, known, " ")
+            for (i=1; i<=n; i++) if (length(known[i])>1) gsub(known[i], "[REDACTED]", line)
+        }
+        print line
+    }'
+}
+report_command() {
+    printf '\n== %s ==\n' "$1"
+    shift
+    if "$@" 2>&1; then :; else printf 'unavailable (command failed)\n'; fi
+}
+completion() {
+    case $1 in
+        bash) cat <<'COMPLETION'
+_silphroad_words() {
+    case "$1" in
+        peers) if [ -r /run/silphroad-client/peers ]; then awk 'NF==3 {print $3}' /run/silphroad-client/peers; fi;;
+        services) if [ -r /run/silphroad-client/services ]; then awk 'NF==4 {print $2}' /run/silphroad-client/services; fi;;
+        profiles) if [ -d /var/lib/silphroad/profiles ]; then for p in /var/lib/silphroad/profiles/*; do [ -d "$p" ] && printf '%s\n' "${p##*/}"; done; fi;;
+    esac
+}
+_silphroad() {
+    local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} cmd=${COMP_WORDS[1]} words=
+    if [ "$COMP_CWORD" -eq 1 ]; then words='help version install up reup down status doctor ping logs logout register services firewall update ssh devices approve remove standalone genkey pubkey road discover hub join client service mesh-service check-client mesh managed dial listen create invite switch leave repair uninstall report completion events connections';
+    else case "$cmd" in
+        hub) words='init status restart update backup restore';;
+        completion) words='bash zsh fish';;
+        report) words='--unredacted';;
+        status) words='--watch --json';;
+        logs) words='--follow --since';;
+        services|devices) words='--json';;
+        events) words='--json --once';;
+        update) words='--rollback --check --force --set-url --clear-url --github --release-key --require-signature';;
+        ssh) words='enable disable status'; [ "$prev" = ssh ] && words="$words $(_silphroad_words peers)";;
+        doctor|ping|approve|remove) words=$(_silphroad_words peers);;
+        switch) words=$(_silphroad_words profiles);;
+        register) words=$(_silphroad_words services);;
+        firewall) words='status apply cleanup';;
+        road) words='init policy version status invite enroll approve grant revoke map';;
+        standalone) words='init invite export import run status devices allow deny remove';;
+        leave|uninstall) words='--purge';;
+    esac; fi
+    if [ "$prev" = --dir ]; then COMPREPLY=($(compgen -d -- "$cur")); return; fi
+    if [ "$cmd" = hub ] && [ "$prev" = init ]; then words='--dir --name'; fi
+    COMPREPLY=($(compgen -W "$words" -- "$cur"))
+}
+complete -F _silphroad silphroad
+COMPLETION
+        ;;
+        zsh) cat <<'COMPLETION'
+#compdef silphroad
+_silphroad() {
+    local -a candidates; local cmd=${words[2]} prev=${words[CURRENT-1]}
+    if (( CURRENT == 2 )); then
+        candidates=(help version install up reup down status doctor ping logs logout register services firewall update ssh devices approve remove standalone genkey pubkey road discover hub join client service mesh-service check-client mesh managed dial listen create invite switch leave repair uninstall report completion events connections)
+    else case "$cmd" in
+        hub) candidates=(init status restart update backup restore);;
+        completion) candidates=(bash zsh fish);;
+        report) candidates=(--unredacted);;
+        status) candidates=(--watch --json);;
+        logs) candidates=(--follow --since);;
+        services|devices) candidates=(--json);;
+        events) candidates=(--json --once);;
+        update) candidates=(--rollback --check --force --set-url --clear-url --github --release-key --require-signature);;
+        ssh) candidates=(enable disable status);;
+        doctor|ping|approve|remove|ssh) if [[ -r /run/silphroad-client/peers ]]; then candidates+=("${(@f)$(awk 'NF==3 {print $3}' /run/silphroad-client/peers)}"); fi;;
+        register) if [[ -r /run/silphroad-client/services ]]; then candidates=("${(@f)$(awk 'NF==4 {print $2}' /run/silphroad-client/services)}"); fi;;
+        switch) if [[ -d /var/lib/silphroad/profiles ]]; then candidates=(/var/lib/silphroad/profiles/*(/:t)); fi;;
+        firewall) candidates=(status apply cleanup);;
+        road) candidates=(init policy version status invite enroll approve grant revoke map);;
+        standalone) candidates=(init invite export import run status devices allow deny remove);;
+        leave|uninstall) candidates=(--purge);;
+    esac; fi
+    if [[ $cmd == hub && $prev == init ]]; then candidates=(--dir --name); fi
+    _describe 'silphroad' candidates
+}
+compdef _silphroad silphroad
+COMPLETION
+        ;;
+        fish) cat <<'COMPLETION'
+function __silphroad_peers
+    if test -r /run/silphroad-client/peers
+        awk 'NF==3 {print $3}' /run/silphroad-client/peers
+    end
+end
+function __silphroad_services
+    if test -r /run/silphroad-client/services
+        awk 'NF==4 {print $2}' /run/silphroad-client/services
+    end
+end
+function __silphroad_profiles
+    if test -d /var/lib/silphroad/profiles
+        for p in /var/lib/silphroad/profiles/*
+            if test -d "$p"; basename "$p"; end
+        end
+    end
+end
+complete -c silphroad -f
+complete -c silphroad -n '__fish_use_subcommand' -a 'help version install up reup down status doctor ping logs logout register services firewall update ssh devices approve remove standalone genkey pubkey road discover hub join client service mesh-service check-client mesh managed dial listen create invite switch leave repair uninstall report completion events connections'
+complete -c silphroad -n '__fish_seen_subcommand_from hub' -a 'init status restart update backup restore'
+complete -c silphroad -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'
+complete -c silphroad -n '__fish_seen_subcommand_from report' -a '--unredacted'
+complete -c silphroad -n '__fish_seen_subcommand_from status services devices' -a '--json'
+complete -c silphroad -n '__fish_seen_subcommand_from status' -a '--watch'
+complete -c silphroad -n '__fish_seen_subcommand_from logs' -a '--follow --since'
+complete -c silphroad -n '__fish_seen_subcommand_from events' -a '--json --once'
+complete -c silphroad -n '__fish_seen_subcommand_from update' -a '--rollback --check --force --set-url --clear-url --github --release-key --require-signature'
+complete -c silphroad -n '__fish_seen_subcommand_from doctor ping approve remove ssh' -a '(__silphroad_peers)'
+complete -c silphroad -n '__fish_seen_subcommand_from ssh' -a 'enable disable status'
+complete -c silphroad -n '__fish_seen_subcommand_from register' -a '(__silphroad_services)'
+complete -c silphroad -n '__fish_seen_subcommand_from switch' -a '(__silphroad_profiles)'
+complete -c silphroad -n '__fish_seen_subcommand_from firewall' -a 'status apply cleanup'
+complete -c silphroad -n '__fish_seen_subcommand_from road' -a 'init policy version status invite enroll approve grant revoke map'
+complete -c silphroad -n '__fish_seen_subcommand_from standalone' -a 'init invite export import run status devices allow deny remove'
+complete -c silphroad -n '__fish_seen_subcommand_from leave uninstall' -a '--purge'
+COMPLETION
+        ;;
+        *) die 'usage: silphroad completion bash|zsh|fish';;
+    esac
+}
+if [ "$action" = completion ]; then completion "$target"; exit 0; fi
+if [ "$action" = report ]; then
+    [ -z "$target" ] || [ "$target" = --unredacted ] || die 'usage: silphroad report [--unredacted]'
+    redact=1; if [ "$target" = --unredacted ]; then redact=0; fi
+    report_names=
+    if [ -r /run/silphroad-client/peers ]; then report_names=$(awk 'NF==3 && $3~/^[a-z0-9-]+$/ {printf "%s ",$3}' /run/silphroad-client/peers); fi
+    if [ -f "$home/identity" ] && [ ! -L "$home/identity" ]; then
+        read -r report_server report_pin report_name < "$home/identity" || :
+        report_names="$report_names ${report_name-} ${report_server%%:*}"
+    fi
+    {
+        report_command version "$self" version
+        report_command 'OS/kernel' uname -srm
+        if [ -r /etc/os-release ]; then report_command OS cat /etc/os-release; fi
+        report_command 'unit status' systemctl status --no-pager -l "$service" silphroad-mesh.service silphroad-hub.service
+        report_command doctor "$self" doctor
+        report_command 'status JSON' "$self" status --json
+        report_command 'peers JSON' "$self" status --json
+        report_command 'services JSON' "$self" services --json
+        if command -v journalctl >/dev/null 2>&1; then
+            report_command logs journalctl --no-pager -n 100 -u "$service" -u silphroad-mesh.service -u silphroad-hub.service
+        fi
+    } | report_sanitize "$redact"
+    exit 0
+fi
+hub_files='road.db hub.key invite.key hub.info silphroad-hub.service'
+hub_safe() {
+    [ -d "$1" ] && [ ! -L "$1" ] || die "invalid hub directory: $1"
+    [ "$(stat -c %u "$1")" = "$(id -u)" ] && [ "$(stat -c %a "$1")" = 700 ] || die 'use a private hub directory (mode 0700)'
+}
+hub_file() {
+    [ ! -L "$1" ] && [ ! -d "$1" ] || die "unsafe hub file: $1"
+    [ ! -e "$1" ] || { [ -f "$1" ] && [ "$(stat -c '%u:%h' "$1")" = "$(id -u):1" ]; } || die "unsafe hub file: $1"
+}
+hub_backup() {
+    hb_out=$1
+    [ -n "$hb_out" ] || hb_out=hub-backup.tar.gz
+    case $hb_out in /*) ;; *) hb_out=$PWD/$hb_out;; esac
+    [ ! -e "$hb_out" ] && [ ! -L "$hb_out" ] || die "refusing to replace $hb_out"
+    hb_parent=${hb_out%/*}; [ -n "$hb_parent" ] || hb_parent=/
+    [ -d "$hb_parent" ] && [ ! -L "$hb_parent" ] || die "invalid backup directory: $hb_parent"
+    hb_tmp=$(mktemp "$hb_parent/.silphroad-backup.XXXXXXXX") || die 'cannot create hub backup'
+    hb_list=
+    for hb_f in $hub_files; do hub_file "$hb_f"; if [ -e "$hb_f" ]; then hb_list="${hb_list-} $hb_f"; fi; done
+    [ -f road.db ] && [ -f hub.key ] || die 'hub backup requires road.db and hub.key'
+    if ! tar -czf "$hb_tmp" $hb_list || ! chmod 600 "$hb_tmp" || ! mv -T "$hb_tmp" "$hb_out"; then
+        rm -f "$hb_tmp"; die 'cannot write hub backup'
+    fi
+    printf '%s\n' "$hb_out"
+}
+hub_restore() {
+    hr_in=$1
+    [ -f "$hr_in" ] && [ ! -L "$hr_in" ] && [ -r "$hr_in" ] || die 'cannot read hub backup'
+    hr_tmp=$(mktemp -d "$PWD/.silphroad-restore.XXXXXXXX") || die 'cannot stage hub restore'
+    trap 'if [ -n "${hr_tmp-}" ]; then rm -rf "$hr_tmp"; fi' EXIT
+    tar -tzf "$hr_in" > "$hr_tmp/list" || die 'invalid hub backup archive'
+    [ -s "$hr_tmp/list" ] || die 'empty hub backup archive'
+    hr_seen=
+    while IFS= read -r hr_f; do
+        case $hr_f in road.db|hub.key|invite.key|hub.info|silphroad-hub.service) ;; *) die "unsafe hub backup member: $hr_f";; esac
+        case " $hr_seen " in *" $hr_f "*) die "duplicate hub backup member: $hr_f";; esac
+        hr_seen="${hr_seen-} $hr_f"
+    done < "$hr_tmp/list"
+    case $hr_seen in *road.db*) ;; *) die 'hub backup missing road.db';; esac
+    case $hr_seen in *hub.key*) ;; *) die 'hub backup missing hub.key';; esac
+    tar -xzf "$hr_in" -C "$hr_tmp" --no-same-owner --no-same-permissions || die 'cannot extract hub backup'
+    for hr_f in $hr_seen; do
+        [ -f "$hr_tmp/$hr_f" ] && [ ! -L "$hr_tmp/$hr_f" ] && [ "$(stat -c %h "$hr_tmp/$hr_f")" = 1 ] || die "unsafe hub backup member: $hr_f"
+        hub_file "$hr_f"
+    done
+    (cd "$hr_tmp" && "$self" road status >/dev/null) || die 'invalid hub backup database'
+    "$self" pubkey < "$hr_tmp/hub.key" >/dev/null || die 'invalid hub backup key'
+    if [ -f road.db ] && [ -f hub.key ]; then
+        hr_pre=$(mktemp "$PWD/.silphroad-pre-restore.XXXXXXXX") || die 'cannot stage pre-restore backup'
+        rm -f "$hr_pre"
+        hub_backup "$hr_pre" || die 'cannot back up before restore'
+        echo "Pre-restore backup: $hr_pre"
+    fi
+    for hr_f in $hr_seen; do
+        hr_stage=$(mktemp "$PWD/.$hr_f.XXXXXXXX") || die 'cannot stage restored file'
+        if ! cp "$hr_tmp/$hr_f" "$hr_stage" || ! chmod 600 "$hr_stage"; then
+            rm -f "$hr_stage"; die "cannot stage $hr_f (pre-restore backup: ${hr_pre-})"
+        fi
+        mv -T "$hr_stage" "$hr_tmp/.$hr_f.stage" || die 'cannot stage restored file'
+    done
+    for hr_f in $hr_seen; do
+        if ! mv -T "$hr_tmp/.$hr_f.stage" "$hr_f"; then
+            if [ -n "${hr_pre-}" ]; then tar -xzf "$hr_pre" -C "$PWD" --no-same-owner --no-same-permissions || die 'cannot roll back failed restore'; fi
+            die "cannot restore $hr_f (pre-restore backup: ${hr_pre-})"
+        fi
+    done
+    rm -rf "$hr_tmp"; hr_tmp=
+    trap - EXIT
+    echo 'Hub restored.'
+}
+hub_service() {
+    if [ -f silphroad-hub.service ] && [ ! -L silphroad-hub.service ]; then
+        if [ ! -f /etc/systemd/system/silphroad-hub.service ] && [ ! -L /etc/systemd/system/silphroad-hub.service ]; then
+            systemctl link "$PWD/silphroad-hub.service" || die 'cannot link hub service'
+            systemctl daemon-reload || die 'cannot reload systemd'
+        fi
+    fi
+}
+hub_ops() {
+    ho=$1; ho_arg=$2
+    case $ho in status|restart|update|backup|restore) ;; *) die 'usage: silphroad hub status|restart|update|backup|restore';; esac
+    if [ "$ho" = status ]; then
+        [ -z "$ho_arg" ] || die 'hub status takes no argument'
+        "$self" road status || die 'cannot read hub status'
+        if command -v systemctl >/dev/null 2>&1; then
+            if systemctl is-active --quiet silphroad-hub.service 2>/dev/null; then echo 'Hub: active'
+            else echo 'Hub: inactive or not installed'; fi
+        fi
+        return 0
+    fi
+    if [ "$ho" = restart ]; then
+        [ -z "$ho_arg" ] || die 'hub restart takes no argument'
+        hub_service
+        systemctl restart silphroad-hub.service || die 'cannot restart hub service'
+        echo 'Hub restarted.'; return 0
+    fi
+    if [ "$ho" = backup ]; then hub_backup "$ho_arg"; return 0; fi
+    if [ "$ho" = restore ]; then if [ -z "$ho_arg" ]; then ho_arg=hub-backup.tar.gz; fi; hub_restore "$ho_arg"; return 0; fi
+    if [ "$ho" = update ]; then
+        ho_backup=$(mktemp "$PWD/.silphroad-pre-update.XXXXXXXX") || die 'cannot stage hub backup'
+        rm -f "$ho_backup"
+        hub_backup "$ho_backup" || die 'cannot back up hub before update'
+        echo "Pre-update backup: $ho_backup"
+        if [ -n "$ho_arg" ]; then "$self" update "$ho_arg"; else "$self" update; fi || {
+            echo 'Hub update failed; hub data was not changed.' >&2
+            return 1
+        }
+        if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet silphroad-hub.service 2>/dev/null; then
+            if ! systemctl restart silphroad-hub.service; then
+                "$self" update --rollback || die 'cannot roll back hub update'
+                systemctl restart silphroad-hub.service || die 'cannot restart restored hub'
+                die 'hub restart failed; rolled back update'
+            fi
+        fi
+        echo 'Hub update complete.'
+    fi
+}
+if [ "$action" = hub-ops ]; then
+    hub_safe "$PWD"
+    hub_ops "$target" "${4-}"
+    exit 0
+fi
 if [ "$action" = hub-init ]; then
     profile=$4
     profile_name "$profile"
@@ -548,6 +900,84 @@ EOF
     parse_server
     target=$server
 fi
+preflight() {
+    command -v ip >/dev/null 2>&1 || die 'preflight: missing ip (iproute2)'
+    [ -c /dev/net/tun ] && [ -r /dev/net/tun ] && [ -w /dev/net/tun ] || die 'preflight: /dev/net/tun unavailable; check TUN support and access'
+    pf_routes=$(ip -4 route show table all 2>/dev/null) || die 'preflight: cannot check routes for 10.10.0.0/24'
+    pf_list=$(printf '%s\n' "$pf_routes" | awk '
+        function ip2int(s,    b) {
+            if (split(s, b, ".") != 4) return -1
+            return ((b[1]*256 + b[2])*256 + b[3])*256 + b[4]
+        }
+        function overlap(a,    p,n,bits,net,target,minbits,shift) {
+            n=split(a,p,"/"); if(n==1) bits=32; else bits=p[2]+0
+            if(bits==0 || bits>32) return 0
+            net=ip2int(p[1]); if(net<0) return 0
+            target=168427520 # 10.10.0.0
+            minbits=(bits<24 ? bits : 24)
+            shift=2^(32-minbits)
+            return int(net/shift)==int(target/shift)
+        }
+        {
+            kind=""
+            if($1=="local" || $1=="broadcast" || $1=="throw") next
+            if($1=="unicast") { for(i=1;i<NF;i++) $i=$(i+1); NF-- }
+            else if($1=="blackhole" || $1=="unreachable" || $1=="prohibit") {
+                kind=$1; for(i=1;i<NF;i++) $i=$(i+1); NF--
+            }
+            if($1 !~ /^[0-9]+[.][0-9]+[.][0-9]+[.][0-9]+([\/][0-9]+)?$/) next
+            if(overlap($1)) {
+                dev=""
+                for(i=2;i<NF;i++) if($i=="dev") { dev=$(i+1); break }
+                if(kind != "") print $1, kind
+                else print $1, dev
+            }
+        }') || die 'preflight: cannot parse routes'
+    if [ -n "$pf_list" ]; then
+        while IFS=' ' read -r pf_route pf_dev; do
+            [ -n "$pf_dev" ] || die 'preflight: 10.10.0.0/24 overlaps an existing route'
+            case $pf_dev in sr[0-9]*|${SILPHROAD_IFACE:-sr0}) ;; *) die "preflight: 10.10.0.0/24 overlaps an existing route ($pf_route dev $pf_dev)";; esac
+            pf_link=$(ip -d -o link show dev "$pf_dev" 2>/dev/null) || die "preflight: cannot verify Road interface $pf_dev"
+            case " $pf_link " in *' tun type tun '*) ;; *) die "preflight: 10.10.0.0/24 overlaps non-TUN interface $pf_dev";; esac
+            pf_addr=$(ip -o -4 addr show dev "$pf_dev" 2>/dev/null) || die "preflight: cannot verify Road address on $pf_dev"
+            if [ -f "$home/assignment" ] && [ ! -L "$home/assignment" ]; then
+                read -r pf_road pf_version pf_slot < "$home/assignment" || die 'preflight: cannot read assignment'
+                case $pf_slot in ''|*[!0-9]*) die 'preflight: invalid assignment';; esac
+                case " $pf_addr " in *" 10.10.0.$((pf_slot + 1))/24 "*) ;; *) die "preflight: 10.10.0.0/24 overlaps $pf_dev with a different address";; esac
+            fi
+            case $pf_route in 10.10.0.0/24) ;; *) die "preflight: 10.10.0.0/24 overlaps an existing route ($pf_route dev $pf_dev)";; esac
+        done <<EOF
+$pf_list
+EOF
+    fi
+}
+connectivity() {
+    cv_runtime=${1:-/run/silphroad-client}
+    [ -f "$cv_runtime/.presence" ] && [ ! -L "$cv_runtime/.presence" ] || return 1
+    cv_data=$(od -An -v -tu1 -N272 "$cv_runtime/.presence" 2>/dev/null) || return 1
+    printf '%s\n' "$cv_data" | awk -v now="$(date +%s)" '
+        {for(i=1;i<=NF;i++) b[n++]=$i}
+        END { if(n!=272 || b[16]!=1) exit 1; for(i=7;i>=0;i--) expiry=expiry*256+b[i]; if(expiry<=now || expiry>now+12) exit 1; for(i=17;i<271;i++) if(b[i]>2) exit 1; for(i=17;i<271;i++) if(b[i]>0) active++; if(active) printf "%d peer(s) active\n",active; else print "no active peers" }'
+}
+post_connectivity() {
+    pc_runtime=/run/silphroad-client
+    pc_mode=${2:-warn}
+    pc_pid=0
+    if command -v systemctl >/dev/null 2>&1; then pc_pid=$(systemctl show -p MainPID --value "${1:-$service}" 2>/dev/null) || :; fi
+    case $pc_pid in ''|0|*[!0-9]*) pc_pid=0;; esac
+    if [ "$pc_pid" = 0 ]; then
+        if [ "$pc_mode" = strict ]; then echo 'Connectivity: runtime unavailable (no running service report).' >&2; return 1; fi
+        echo 'Connectivity: runtime unavailable (no running service report).'; return 0
+    fi
+    pc_i=0
+    while [ "$pc_i" -lt 8 ]; do
+        if pc_peers=$(connectivity "$pc_runtime"); then echo "Connectivity: hub connected; $pc_peers."; return 0; fi
+        pc_i=$((pc_i + 1)); if [ "$pc_i" -lt 8 ]; then sleep 1; fi
+    done
+    if [ "$pc_mode" = warn ]; then echo 'Connectivity: hub not connected (no fresh service report).' >&2; return 0; fi
+    echo 'Connectivity: hub not connected (no fresh service report).' >&2
+    return 1
+}
 if [ "$action" = update-check-local ]; then
     set_upd_traps
     do_update_check 0 "$target"
@@ -618,6 +1048,7 @@ if [ "$action" = update ] || [ "$action" = update-force ] || [ "$action" = updat
         [ "$action" = update ] && [ -z "$target" ] || die 'administrator privileges required'
     fi
     detect_arch
+    release_key
     for uc_cmd in sha256sum od mktemp stat flock; do
         command -v "$uc_cmd" >/dev/null || die "missing $uc_cmd"
     done
@@ -663,7 +1094,7 @@ if [ "$action" = update ] || [ "$action" = update-force ] || [ "$action" = updat
         curl -qfsSL --proto =https --proto-redir =https --tlsv1.2 --max-redirs 5 --connect-timeout 15 --max-time 60 \
             'https://github.com/sharkkhq/silphroad/releases/latest/download/version.json' -o "$upd_tmp1" \
             || die 'cannot download version manifest from GitHub'
-        parse_manifest "$upd_tmp1"
+        verify_manifest "$upd_tmp1" 'https://github.com/sharkkhq/silphroad/releases/latest/download/version.json' 1
         rm -f "$upd_tmp1"
         upd_tmp1=
         upd_rel=${manifest_url#/}
@@ -680,15 +1111,29 @@ if [ "$action" = update ] || [ "$action" = update-force ] || [ "$action" = updat
         curl -qfsS --proto =https --tlsv1.2 --connect-timeout 15 --max-time 60 \
             "$upd_src/version.json" -o "$upd_tmp1" \
             || die "cannot download $upd_src/version.json"
-        parse_manifest "$upd_tmp1"
+        verify_manifest "$upd_tmp1" "$upd_src/version.json" 1
         rm -f "$upd_tmp1"
         upd_tmp1=
         upd_tmp2=$(mktemp "$upd_stage_dir/.cand.XXXXXXXX") || die 'cannot create temp file'
         curl -qfsS --proto =https --tlsv1.2 --connect-timeout 15 --max-time 300 \
             "${upd_src}${manifest_url}" -o "$upd_tmp2" \
             || die "cannot download ${upd_src}${manifest_url}"
+    elif [ -d "$upd_src" ]; then
+        [ "$control" != control ] || die 'administrator privileges required'
+        [ -f "$upd_src/version.json" ] && [ ! -L "$upd_src/version.json" ] || die 'missing local version manifest'
+        detect_arch
+        upd_remote=1
+        upd_tmp1=$(mktemp "$upd_stage_dir/.manifest.XXXXXXXX") || die 'cannot create temp file'
+        cp "$upd_src/version.json" "$upd_tmp1" || die 'cannot stage local manifest'
+        verify_manifest "$upd_tmp1" "$upd_src/version.json" 0
+        rm -f "$upd_tmp1"; upd_tmp1=
+        upd_tmp2=$(mktemp "$upd_stage_dir/.cand.XXXXXXXX") || die 'cannot create temp file'
+        case $manifest_url in /*) upd_local=$upd_src$manifest_url;; *) die 'invalid local manifest URL';; esac
+        [ -f "$upd_local" ] && [ ! -L "$upd_local" ] || die 'missing local manifest binary'
+        cp "$upd_local" "$upd_tmp2" || die 'cannot stage candidate binary'
     else
         [ "$control" != control ] || die 'administrator privileges required'
+        if [ "$release_required" = 1 ] && [ "$action" != update-rollback ]; then die 'signed manifest required; pass a release directory or HTTPS origin'; fi
         [ -f "$upd_src" ] && [ ! -L "$upd_src" ] && [ -r "$upd_src" ] && [ -s "$upd_src" ] || die "cannot read candidate binary: $upd_src"
         upd_tmp2=$(mktemp "$upd_stage_dir/.cand.XXXXXXXX") || die 'cannot create temp file'
         cp "$upd_src" "$upd_tmp2" || die 'cannot stage candidate binary'
@@ -782,6 +1227,14 @@ if [ "$action" = update ] || [ "$action" = update-force ] || [ "$action" = updat
     stage '3/3' 'Installing client'
     # Ignore SIGPIPE across the critical swap/restart window so client disconnect cannot abort mid-swap.
     trap '' PIPE
+    update_verify=0
+    if [ -f "$home/assignment" ] || [ -f /opt/silphroad/mesh.service ] || [ -f /opt/silphroad/invitation ]; then
+        if connectivity /run/silphroad-client >/dev/null 2>&1; then update_verify=1; fi
+        if command -v systemctl >/dev/null 2>&1; then
+            update_pid=$(systemctl show -p MainPID --value "$service" 2>/dev/null) || :
+            case ${update_pid:-} in ''|0|*[!0-9]*) ;; *) update_verify=1;; esac
+        fi
+    fi
     if [ -f /usr/local/bin/silphroad ] || [ ! -d /opt/silphroad ]; then
         if [ ! -e /usr/local/bin ]; then mkdir -m 755 /usr/local/bin || die 'cannot create /usr/local/bin'; fi
         [ -d /usr/local/bin ] && [ ! -L /usr/local/bin ] || die 'invalid /usr/local/bin'
@@ -819,6 +1272,10 @@ if [ "$action" = update ] || [ "$action" = update-force ] || [ "$action" = updat
             mesh_was_active=1
             systemctl restart silphroad-mesh.service || rollback_update 'cannot restart silphroad-mesh.service'
         fi
+    fi
+    if [ "$update_verify" = 1 ]; then
+        if [ "$client_was_active" = 1 ]; then post_connectivity "$service" strict || rollback_update 'post-restart connectivity verification failed'; fi
+        if [ "$mesh_was_active" = 1 ]; then post_connectivity silphroad-mesh.service strict || rollback_update 'post-restart connectivity verification failed'; fi
     fi
     # Only publish a recovery point after every active service restarted.
     backup=${bak_usr:-${bak_opt:-$bak_home}}
@@ -1039,6 +1496,7 @@ if [ "$action" = ssh-enable ]; then
 fi
 runtime=/run/silphroad-client
 mesh_unit=/etc/systemd/system/silphroad-mesh.service
+if [ "$action" = up ] || [ "$action" = repair ] || [ "$action" = reup ] || [ "$action" = join ]; then preflight; fi
 if [ "$action" = repair ]; then
     "$self" doctor
     if [ -d "$home" ]; then
@@ -1145,7 +1603,7 @@ if [ "$action" = repair ]; then
         write_ssh_client_conf
     fi
     if [ -d "$runtime" ] || [ -f "$unit" ]; then
-        if systemctl is-active --quiet "$service"; then echo 'Client active; runtime unchanged.'; exit 0; fi
+        if systemctl is-active --quiet "$service"; then post_connectivity "$service" warn; echo 'Client active; runtime unchanged.'; exit 0; fi
         case $(systemctl show -p ActiveState --value "$service") in
             inactive|failed) ;;
             *) die 'service state uncertain; leaving runtime untouched';;
@@ -1154,6 +1612,7 @@ if [ "$action" = repair ]; then
     clear_runtime
     if [ -f "$unit" ] && systemctl is-enabled --quiet "$service"; then
         systemctl restart "$service"
+        post_connectivity "$service" warn
         echo 'Restarted enabled client.'
     else
         echo 'Client not enabled; left disconnected.'
@@ -1297,6 +1756,7 @@ if [ "$action" = reup ]; then
     install_unit
     systemctl enable "$service"
     systemctl restart "$service"
+    post_connectivity "$service" warn
     success "Client restarted (10.10.0.$((slot + 1))). Use silphroad status to check connectivity."
     exit 0
 fi
@@ -1395,4 +1855,5 @@ install_bin
 install_unit
 systemctl daemon-reload
 systemctl enable --now "$service"
+post_connectivity "$service" warn
 success "Approved: 10.10.0.$(($4 + 1)). Client started; use silphroad status to check connectivity."
