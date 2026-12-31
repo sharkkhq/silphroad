@@ -404,8 +404,15 @@ class TestFetchSapphire(unittest.TestCase):
     def test_accepts_safe_relative_symlink_tarball(self):
         tag = "v2.0.0"
         top_dir = f"sapphire-{tag}-linux-{self.arch}"
+        hydro_stdlib = (
+            "std/crypto/noise_ikpsk2.hydro",
+            "std/net/stun.hydro",
+            "std/os/tun.asm",
+            "std/net/udp.hydro",
+        )
         tar_bytes = build_tarball(
             top_dir,
+            include_stdlib=hydro_stdlib,
             extra_entries=[
                 (f"{top_dir}/std/math/math3d.hydro", b"// math3d\n", 0o644, "file"),
                 (f"{top_dir}/std/math/math3d_abisysv_x64.hydro", b"math3d.hydro", 0o777, "symlink"),

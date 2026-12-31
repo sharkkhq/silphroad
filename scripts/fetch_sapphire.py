@@ -20,10 +20,10 @@ import urllib.request
 from pathlib import Path, PurePosixPath
 
 REQUIRED_STDLIB = (
-    "std/crypto/noise_ikpsk2.asm",
-    "std/net/stun.asm",
-    "std/os/tun.asm",
-    "std/net/udp.asm",
+    ("std/crypto/noise_ikpsk2.hydro", "std/crypto/noise_ikpsk2.asm"),
+    ("std/net/stun.hydro", "std/net/stun.asm"),
+    ("std/os/tun.asm", "std/os/tun.hydro"),
+    ("std/net/udp.hydro", "std/net/udp.asm"),
 )
 
 GITHUB_HOSTS = frozenset({"github.com", "api.github.com"})
@@ -402,7 +402,11 @@ def validate_toolchain(root: Path) -> tuple[list[str], list[str]]:
     else:
         missing_bins.append("bin/sapphire + bin/hydro (or sapphire + hydro)")
 
-    missing_stdlib = [rel for rel in REQUIRED_STDLIB if not (root / rel).is_file()]
+    missing_stdlib = [
+        " or ".join(alts)
+        for alts in REQUIRED_STDLIB
+        if not any((root / rel).is_file() for rel in alts)
+    ]
     return missing_bins, missing_stdlib
 
 
