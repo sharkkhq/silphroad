@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.4.0] - 2026-12-31
+## [0.3.1] - 2026-12-31
 
 ### Added
 - Linux firewall auto-detection for `firewalld`, native `nftables`, `ufw`, and `iptables`/`ip6tables`, with an optional `backend` override.
