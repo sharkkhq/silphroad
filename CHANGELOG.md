@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-31
+
+### Fixed
+- Accept `.hydro` stdlib modules (`noise_ikpsk2.hydro`, `stun.hydro`, `udp.hydro`) alongside legacy `.asm` modules in `scripts/fetch_sapphire.py` for Sapphire 2.0+ toolchains.
+
 ## [0.3.2] - 2026-12-31
 
 ### Fixed
