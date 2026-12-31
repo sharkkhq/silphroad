@@ -36,7 +36,7 @@ Replace `road.example.com` with your hub's hostname or IP. Compare the **full hu
 
 ## Connect by name
 
-On v0.2.1, use `silphroad status` and `silphroad services` separately. The development build also includes live monitoring and [connection diagnostics](GUIDE.md#monitor-a-client).
+Run `silphroad` with no arguments for an overview of devices, paths, latency and shared services, or use the [monitoring and diagnostics](GUIDE.md#monitor-a-client) commands directly:
 
 ```sh
 silphroad                # Devices, connection paths and shared services

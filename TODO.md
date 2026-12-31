@@ -9,25 +9,27 @@ The goal: reach another device by name without knowing how the network works or 
 - [x] **Make status useful at a glance.** Show status and services with no arguments. Add `status --watch`, `logs --follow` and `logs --since`.
 - [ ] **Share diagnostics safely.** Add a diagnostic `report` that excludes secrets and redacts identifying details by default.
 - [x] **Remember the update source.** Persist GitHub or the originating dashboard at install time under root control. Make `update` and `update --check` work without flags and preserve explicit administrator choices.
-- [ ] **Make upgrades recoverable.** Verify signed manifests against a trusted release key, retain the last working binary, check connectivity after restart and support `update --rollback`. Then add opt-in automatic updates, staggered checks, release notes, dashboard notices and stable, preview and nightly channels.
+- [ ] **Make upgrades recoverable.** Retain the last working binary and `update --rollback` are shipped; still needed: verify signed manifests against a trusted release key, confirm restored connectivity after restart, then add opt-in automatic updates, staggered checks, release notes, dashboard notices and stable, preview and nightly channels.
 - [x] **Install and join.** Accept an optional hub in the README one-liner while keeping verification and approval interactive.
-- [ ] **Complete the install lifecycle.** Check prerequisites and route conflicts before changing the system. Preserve key verification and approval. Add repair and uninstall that clean up integrations but keep identity unless `--purge` is explicit.
-- [ ] **Provision a hub in one command.** `hub init` sets up state, keys, policy and boot services, with optional dashboard and local device enrollment. Add status, restart, update, backup and restore. Back up before upgrades and retain low-level commands.
-- [x] **Support scripts.** Document stable `--json` output for status, devices and services so Abra need not parse terminal text.
+- [ ] **Complete the install lifecycle.** `repair`, `leave` and `uninstall` (keeping identity unless `--purge` is explicit) are shipped; still needed: check prerequisites and route conflicts before changing the system, and have `up`/`repair` verify actual connectivity rather than systemd startup alone.
+- [ ] **Provision a hub in one command.** `hub init` is shipped; still needed: hub `status`, `restart`, `update`, `backup` and `restore`, backing up before upgrades while retaining low-level commands.
+- [x] **Support scripts.** Document stable `--json` output for status, devices, services and `events --json [--once]` so Abra need not parse terminal text.
 - [ ] **Shell completion.** Add Bash, Zsh and Fish completion for commands, peers, services and profiles.
 
 **First end-to-end check:** install on two clean machines, join by hostname, approve, find Abra, interrupt the connection, diagnose it, recover and update without editing configuration files.
 
 ## Reliable connectivity
 
-- [ ] Fall back from direct UDP to relayed UDP to TLS on TCP 443. Preserve end-to-end encryption and return to direct paths when available. Test with UDP completely blocked.
-- [ ] Recover promptly after suspend, Wi-Fi changes and NAT remapping. Add adaptive keepalives, path MTU discovery, redundant relays and visible degraded status.
-- [ ] Support IPv6 endpoints, then IPv6 traffic inside a Road.
+- [ ] **Eliminate unnecessary idle TCP fallback and stale path metrics.** Base UDP-to-TCP fallback on unanswered authenticated probes rather than idle silence, and report active-path RTT/jitter separately from the last direct-path probe so relay routes never display stale direct latency.
+- [ ] **Complete restrictive-network connectivity.** Encrypted TCP relay fallback with automatic UDP return is shipped; still needed: real TLS on TCP 443, relay capability advertisement during enrollment, and enrollment/hub discovery without UDP. Test with UDP completely blocked.
+- [ ] **Sub-250ms active failover and roaming.** Adaptive probing, PMTUD and Linux `rtnetlink` roaming are shipped; still needed: RTT/jitter-aware failure detection, warm relay delivery while revalidating questionable direct paths, redundant relays and visible degraded status.
+- [ ] **Event-driven local discovery and lower idle overhead.** Replace polling chains with immediate local change publication (and eventually a local Unix socket), track active routes instead of scanning all 254 slots, and avoid per-packet map allocations in relay checks.
+- [ ] **IPv6 inside a Road.** IPv6 hub and peer endpoints are shipped; still needed: IPv6 traffic inside a Road.
 - [ ] Negotiate peer capabilities so older clients can be distinguished from unavailable services.
 
 ## Independent Roads
 
-- [ ] Replace manual package transfers with `create`, `invite` and `join`. Support expiring single-use invitations, local pairing, explicit approval and offline enrollment.
+- [ ] **Standalone invitations and pairing.** Managed `create`, `invite` and `join` with signed expiring invitations and pinned hub keys are shipped; still needed: replace manual standalone package transfers with offline/local pairing and explicit approval.
 - [ ] Replicate signed per-device membership views, including revocations and offline catch-up. Reject rollback, surface conflicting revisions and explain when disconnected devices can still use stale permissions.
 - [ ] Add LAN discovery, peer introductions, NAT traversal and optional rendezvous and relay services with no membership authority.
 - [ ] Bring boot persistence, operator controls, DNS integration, verified SSH, Abra, firewall management and version reporting to standalone mode.
@@ -42,13 +44,13 @@ The goal: reach another device by name without knowing how the network works or 
 
 ## Networking
 
-- [ ] Configurable subnets and managed or standalone profiles with `roads` and `switch`. Detect route conflicts before activation. Isolate DNS, SSH trust and firewall state before allowing concurrent Roads.
+- [ ] **Configurable subnets and concurrent Roads.** Profile `switch` is shipped; still needed: configurable subnets, route-conflict detection before activation, and isolated DNS, SSH trust and firewall state for concurrent Roads.
 - [ ] Subnet routers for devices that cannot run Silph Road. Require administrator approval and client opt-in for advertised routes.
 - [ ] Explicit exit-node selection and `exit off`. Restore local routing and DNS predictably on disconnect.
 
 ## Administration
 
-- [ ] Portable managed invitations with pinned hub identity, expiration, QR codes and deep links. Keep device approval separate.
+- [ ] **Portable invitations and QR/deep links.** Managed signed invitations with pinned hub identity and expiration are shipped; still needed: QR codes and deep links while keeping device approval separate.
 - [ ] Groups, tags and dashboard policy presets. Bind service permissions to device identity, not reusable IP addresses. Scope SSH grants to destination users.
 - [ ] Guest expiry, device ownership, key rotation, quarantine, delegated administrators and an audit history for logins and policy changes.
 
