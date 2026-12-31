@@ -66,6 +66,10 @@ def build_tarball(
                 info.type = tarfile.SYMTYPE
                 info.linkname = data.decode("utf-8")
                 tf.addfile(info)
+            elif kind == "hardlink":
+                info.type = tarfile.LNKTYPE
+                info.linkname = data.decode("utf-8")
+                tf.addfile(info)
             else:
                 info.size = len(data)
                 info.mode = mode
@@ -336,8 +340,99 @@ class TestFetchSapphire(unittest.TestCase):
                 ["--out", str(out_dir), "--server-url", srv.base_url, "--allow-insecure-local"]
             )
             self.assertNotEqual(res.returncode, 0)
+            self.assertIn("unsafe symlink", res.stderr.lower())
+            self.assertFalse(out_dir.exists())
+
+    def test_rejects_escaping_relative_symlink_tarball(self):
+        tag = "v0.29.0"
+        top_dir = f"sapphire-{tag}-linux-{self.arch}"
+        tar_bytes = build_tarball(
+            top_dir,
+            extra_entries=[(f"{top_dir}/std/escape_link", b"../../../etc/passwd", 0o777, "symlink")],
+        )
+        routes, tar_name = self._make_release_routes(api_prefix="/api/v1", tag=tag, tarball_bytes=tar_bytes)
+
+        with MockForgeServer(routes) as srv:
+            rel_json = json.dumps(
+                {
+                    "tag_name": tag,
+                    "assets": [
+                        {"name": tar_name, "browser_download_url": f"{srv.base_url}/dl/{tar_name}"},
+                        {"name": "SHA256SUMS", "browser_download_url": f"{srv.base_url}/dl/SHA256SUMS"},
+                    ],
+                }
+            ).encode("utf-8")
+            srv.routes["/api/v1/repos/sharkkhq/sapphire/releases/latest"] = (200, "application/json", rel_json)
+
+            out_dir = self.tmp_path / "escape-symlink"
+            res = run_fetch(
+                ["--out", str(out_dir), "--server-url", srv.base_url, "--allow-insecure-local"]
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("escaping staging root", res.stderr.lower())
+            self.assertFalse(out_dir.exists())
+
+    def test_rejects_hardlink_tarball(self):
+        tag = "v0.29.0"
+        top_dir = f"sapphire-{tag}-linux-{self.arch}"
+        tar_bytes = build_tarball(
+            top_dir,
+            extra_entries=[(f"{top_dir}/evil_hardlink", f"{top_dir}/bin/sapphire".encode("utf-8"), 0o644, "hardlink")],
+        )
+        routes, tar_name = self._make_release_routes(api_prefix="/api/v1", tag=tag, tarball_bytes=tar_bytes)
+
+        with MockForgeServer(routes) as srv:
+            rel_json = json.dumps(
+                {
+                    "tag_name": tag,
+                    "assets": [
+                        {"name": tar_name, "browser_download_url": f"{srv.base_url}/dl/{tar_name}"},
+                        {"name": "SHA256SUMS", "browser_download_url": f"{srv.base_url}/dl/SHA256SUMS"},
+                    ],
+                }
+            ).encode("utf-8")
+            srv.routes["/api/v1/repos/sharkkhq/sapphire/releases/latest"] = (200, "application/json", rel_json)
+
+            out_dir = self.tmp_path / "hardlink"
+            res = run_fetch(
+                ["--out", str(out_dir), "--server-url", srv.base_url, "--allow-insecure-local"]
+            )
+            self.assertNotEqual(res.returncode, 0)
             self.assertIn("unsupported tar member", res.stderr.lower())
             self.assertFalse(out_dir.exists())
+
+    def test_accepts_safe_relative_symlink_tarball(self):
+        tag = "v2.0.0"
+        top_dir = f"sapphire-{tag}-linux-{self.arch}"
+        tar_bytes = build_tarball(
+            top_dir,
+            extra_entries=[
+                (f"{top_dir}/std/math/math3d.hydro", b"// math3d\n", 0o644, "file"),
+                (f"{top_dir}/std/math/math3d_abisysv_x64.hydro", b"math3d.hydro", 0o777, "symlink"),
+            ],
+        )
+        routes, tar_name = self._make_release_routes(api_prefix="/api/v1", tag=tag, tarball_bytes=tar_bytes)
+
+        with MockForgeServer(routes) as srv:
+            rel_json = json.dumps(
+                {
+                    "tag_name": tag,
+                    "assets": [
+                        {"name": tar_name, "browser_download_url": f"{srv.base_url}/dl/{tar_name}"},
+                        {"name": "SHA256SUMS", "browser_download_url": f"{srv.base_url}/dl/SHA256SUMS"},
+                    ],
+                }
+            ).encode("utf-8")
+            srv.routes["/api/v1/repos/sharkkhq/sapphire/releases/latest"] = (200, "application/json", rel_json)
+
+            out_dir = self.tmp_path / "safe-symlink"
+            res = run_fetch(
+                ["--out", str(out_dir), "--server-url", srv.base_url, "--allow-insecure-local"]
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            link_path = out_dir / "std" / "math" / "math3d_abisysv_x64.hydro"
+            self.assertTrue(link_path.is_symlink())
+            self.assertEqual(link_path.read_text(encoding="utf-8"), "// math3d\n")
 
     def test_rejects_non_https_without_allow_insecure_local(self):
         out_dir = self.tmp_path / "no-https"

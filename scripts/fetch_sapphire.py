@@ -313,10 +313,11 @@ def safe_extract_tarball(tarball_path: Path, extract_dir: Path) -> Path:
             raise FetchError(f"tarball exceeds {MAX_TAR_MEMBERS} members")
 
         validated: list[tuple[tarfile.TarInfo, str]] = []
+        symlinks: list[tuple[tarfile.TarInfo, str, str]] = []
         total_bytes = 0
         for m in members:
-            if not (m.isfile() or m.isdir()):
-                raise FetchError(f"refusing unsupported tar member type (non-file/non-dir): {m.name}")
+            if not (m.isfile() or m.isdir() or m.issym()):
+                raise FetchError(f"refusing unsupported tar member type (non-file/non-dir/non-symlink): {m.name}")
             name = m.name
             if not name or name.startswith("/") or name.startswith("\\") or os.path.isabs(name):
                 raise FetchError(f"refusing absolute tar member path: {name}")
@@ -325,11 +326,20 @@ def safe_extract_tarball(tarball_path: Path, extract_dir: Path) -> Path:
             parts = PurePosixPath(name).parts
             if any(part == ".." for part in parts):
                 raise FetchError(f"refusing path traversal in tar member: {name}")
-            target = os.path.realpath(os.path.join(extract_root, *parts))
+            target = os.path.normpath(os.path.join(extract_root, *parts))
             if target != extract_root and not target.startswith(extract_root + os.sep):
                 raise FetchError(f"refusing tar member escaping staging root: {name}")
-            if m.isfile() and target == extract_root:
-                raise FetchError(f"refusing regular file targeting extraction root: {name}")
+            if (m.isfile() or m.issym()) and target == extract_root:
+                raise FetchError(f"refusing tar member targeting extraction root: {name}")
+            if m.issym():
+                linkname = m.linkname
+                if not linkname or linkname.startswith("/") or linkname.startswith("\\") or os.path.isabs(linkname) or "\\" in linkname:
+                    raise FetchError(f"refusing unsafe symlink target in tar member {name}: {linkname}")
+                resolved_link = os.path.normpath(os.path.join(os.path.dirname(target), linkname))
+                if not resolved_link.startswith(extract_root + os.sep):
+                    raise FetchError(f"refusing symlink escaping staging root: {name} -> {linkname}")
+                symlinks.append((m, target, linkname))
+                continue
             if m.isfile():
                 total_bytes += max(m.size, 0)
                 if total_bytes > MAX_EXTRACTED_BYTES:
@@ -356,6 +366,21 @@ def safe_extract_tarball(tarball_path: Path, extract_dir: Path) -> Path:
                         dst.write(chunk)
                 mode = 0o755 if (m.mode & 0o111) else 0o644
                 os.chmod(target, mode)
+
+        for m, target, linkname in symlinks:
+            parent = os.path.dirname(target)
+            os.makedirs(parent, exist_ok=True)
+            real_parent = os.path.realpath(parent)
+            if real_parent != extract_root and not real_parent.startswith(extract_root + os.sep):
+                raise FetchError(f"refusing symlink parent escaping staging root: {m.name}")
+            if os.path.lexists(target):
+                raise FetchError(f"refusing duplicate tar member for symlink: {m.name}")
+            os.symlink(linkname, target)
+
+        for m, target, linkname in symlinks:
+            real_target = os.path.realpath(target)
+            if not real_target.startswith(extract_root + os.sep):
+                raise FetchError(f"refusing symlink escaping staging root: {m.name} -> {linkname}")
 
     entries = list(Path(extract_root).iterdir())
     if len(entries) == 1 and entries[0].is_dir():
