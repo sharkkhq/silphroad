@@ -12,6 +12,7 @@ import "std/os/poll.asm" as poll
 import "std/os/vm.asm" as vm
 import "std/os/tun.asm" as tun
 import "std/net/udp.asm" as udp
+import "std/net/ip.asm" as ip
 import "std/net/dns.asm" as net_dns
 import "std/enc/codec.asm" as codec
 import "std/crypto/random.asm" as random
@@ -35,6 +36,7 @@ import "admin.asm" as admin
 import "ping.asm" as ping
 import "join.asm" as join
 import "directory.asm" as directory
+import "ipv6.asm" as ipv6
 import "dns.asm" as road_dns
 import "ssh.asm" as ssh
 import "hub.asm" as hub
@@ -70,6 +72,7 @@ emit poll.text
 emit vm.text
 emit tun.text
 emit udp.text
+emit ip.text
 emit net_dns.text
 emit codec.text
 emit random.text
@@ -94,6 +97,7 @@ emit ipc.text
 emit admin.text
 emit join.text
 emit directory.text
+emit ipv6.text
 emit road_dns.text
 emit ssh.text
 emit relay_tcp.text
@@ -113,6 +117,7 @@ emit crc32.text
 emit discovery.text
 emit ver.text
 align 16
+emit ip.rodata
 emit control.rodata
 emit codec.rodata
 emit store.rodata
