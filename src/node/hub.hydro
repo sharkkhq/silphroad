@@ -765,11 +765,11 @@ function _handle_transport(hub: *Hub, now: u64, slot: usize, wire_len: usize, or
 	local len = peer.receive(&c.link, now, wire, wire_len, &hub.plain[0])
 	if len < 0 then return end
 	c.seen = now
-	if idx >= TCP_SLOTS and c.tcp > 0 and len == 16 and (hub.plain[0] == 5 or hub.plain[0] == 8) then
+	if idx >= TCP_SLOTS and not pending and len == 16 and (hub.plain[0] == 5 or hub.plain[0] == 8) then
 		if hub.plain[0] == 5 then
 			local sealed = transport.seal(&c.link.current, &hub.plain[0], 16, &hub.tx[0], transport.MTU)
 			if sealed > 0 and _send_raw(hub, origin, &hub.tx[0], sealed) then mem.copy(&c.endpoint as *u8, origin as *const u8, sizeof(udp.UdpAddr)) end
-		else
+		elseif c.tcp > 0 then
 			local old = c.tcp - 1
 			c.tcp = 0
 			_close_tcp(hub, old)

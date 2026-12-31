@@ -462,7 +462,7 @@ function _read_report(path: *const u8, p: *cli.Presence): bool
 	end
 	defer osfs.close(fd)
 	local size = osfs.handle_size(fd) as usize
-	if size == cli.PRESENCE_BASE or size == cli.PRESENCE_PHASE1 then
+	if size == cli.PRESENCE_BASE or size == cli.PRESENCE_PHASE1 or size == cli.PRESENCE_PHASE2 then
 		mem.zero(&dst[size], sizeof(cli.Presence) - size)
 	elseif size ~= sizeof(cli.Presence) then
 		cli.fail("invalid connection report size\n")
@@ -770,9 +770,9 @@ export function summary(): i64
 			_sink_lit(&sink, "10.10.0.")
 			_sink_u64(&sink, (i + 1) as u64)
 			if p.peers[i] == 2 then _sink_lit(&sink, "  Direct") else _sink_lit(&sink, "  Relay") end
-			if p.observed[i] then
+			if _active_sample(&p, i) then
 				_sink_lit(&sink, "  ")
-				_sink_u64(&sink, p.rtt_ms[i] as u64)
+				_sink_u64(&sink, p.direct_rtt_ms[i] as u64)
 				_sink_lit(&sink, " ms")
 			end
 			if labels[i].len > 0 then
@@ -852,7 +852,53 @@ function _identity(s: *JsonSink): usize
 	return slot as usize
 end
 
+// Legacy reports also contain only direct probes, even on relay routes.
+function _active_sample(p: *const cli.Presence, i: usize): bool
+	return p.peers[i] == 2 and p.direct_observed[i]
+end
+
+function _path_details(sink: *JsonSink, p: *const cli.Presence, i: usize, now: u64, event: bool)
+	if p.peers[i] == 1 then
+		_sink_lit(sink, ",\"relay_transport\":")
+		if p.hub_transport == 1 then _sink_lit(sink, "\"tcp\"") else _sink_lit(sink, "\"udp\"") end
+	end
+	if p.direct_observed[i] then
+		_sink_lit(sink, ",\"direct_rtt_ms\":")
+		_sink_u64(sink, p.direct_rtt_ms[i] as u64)
+		if p.direct_at[i] ~= 0 and now >= p.direct_at[i] then
+			_sink_lit(sink, ",\"direct_rtt_age_ms\":")
+			_sink_u64(sink, now - p.direct_at[i])
+		end
+	end
+	if _active_sample(p, i) then
+		_sink_lit(sink, ",\"rtt_ms\":")
+		_sink_u64(sink, p.direct_rtt_ms[i] as u64)
+		_sink_lit(sink, ",\"jitter_ms\":")
+		_sink_u64(sink, p.direct_jitter_ms[i] as u64)
+		if p.direct_at[i] ~= 0 and now >= p.direct_at[i] then
+			_sink_lit(sink, ",\"rtt_age_ms\":")
+			_sink_u64(sink, now - p.direct_at[i])
+		end
+	elseif event or p.path_changed_at[i] ~= 0 then
+		_sink_lit(sink, ",\"rtt_ms\":null,\"jitter_ms\":null,\"rtt_age_ms\":null")
+	end
+	if p.path_changed_at[i] ~= 0 and now >= p.path_changed_at[i] then
+		_sink_lit(sink, ",\"path_change_age_ms\":")
+		_sink_u64(sink, now - p.path_changed_at[i])
+		_sink_lit(sink, ",\"path_change_reason\":")
+		local reason = p.path_reason[i]
+		if reason == cli.PATH_MAP then _sink_lit(sink, "\"map_updated\"")
+		elseif reason == cli.PATH_DIRECT then _sink_lit(sink, "\"direct_confirmed\"")
+		elseif reason == cli.PATH_TIMEOUT then _sink_lit(sink, "\"direct_timeout\"")
+		elseif reason == cli.PATH_SEND_ERROR then _sink_lit(sink, "\"direct_send_error\"")
+		elseif reason == cli.PATH_SESSION then _sink_lit(sink, "\"session_expired\"")
+		elseif reason == cli.PATH_TRANSPORT then _sink_lit(sink, "\"relay_transport_changed\"")
+		else _sink_null(sink) end
+	end
+end
+
 function _status(sink: *JsonSink, p: *cli.Presence, fresh: bool, event: bool)
+	local now = clock.clock_monotonic_ns() / 1000000
 	local c_ver: directory.VersionEntry
 	local h_ver: directory.VersionEntry
 	mem.zero(&c_ver as *u8, sizeof(directory.VersionEntry))
@@ -914,13 +960,7 @@ function _status(sink: *JsonSink, p: *cli.Presence, fresh: bool, event: bool)
 					_sink_u64(sink, p.path_mtu[i] as u64)
 				end
 				if event and p.path_mtu[i] == 0 then _sink_lit(sink, ",\"path_mtu\":null") end
-				if event and not p.observed[i] then _sink_lit(sink, ",\"rtt_ms\":null,\"jitter_ms\":null") end
-				if p.observed[i] then
-					_sink_lit(sink, ",\"rtt_ms\":")
-					_sink_u64(sink, p.rtt_ms[i] as u64)
-					_sink_lit(sink, ",\"jitter_ms\":")
-					_sink_u64(sink, p.jitter_ms[i] as u64)
-				end
+				_path_details(sink, p, i, now, event)
 				_sink_byte(sink, 125)
 			end
 			i += 1
@@ -987,8 +1027,9 @@ function _peers_changed(a: *const cli.Presence, b: *const cli.Presence): bool
 	while i < state.SLOTS do
 		if a.peers[i] ~= b.peers[i] then return true end
 		if a.peers[i] ~= 0 then
-			if a.path_mtu[i] ~= b.path_mtu[i] or a.observed[i] ~= b.observed[i] then return true end
-			if a.observed[i] and (a.rtt_ms[i] ~= b.rtt_ms[i] or a.jitter_ms[i] ~= b.jitter_ms[i]) then return true end
+			if a.path_changed_at[i] ~= b.path_changed_at[i] or a.path_reason[i] ~= b.path_reason[i] then return true end
+			if a.path_mtu[i] ~= b.path_mtu[i] or a.direct_observed[i] ~= b.direct_observed[i] then return true end
+			if a.direct_observed[i] and (a.direct_rtt_ms[i] ~= b.direct_rtt_ms[i] or a.direct_jitter_ms[i] ~= b.direct_jitter_ms[i]) then return true end
 		end
 		i += 1
 	end

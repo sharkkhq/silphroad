@@ -61,7 +61,9 @@ export struct Route
 	confirming: bool
 	compact_retry: u64
 	next_mtu: u64
-	observed: bool
+	direct_at: u64
+	path_changed_at: u64
+	path_reason: u8
 	rtt_ms: u32
 	jitter_ms: u32
 	probe: [COMPACT]u8
@@ -78,9 +80,10 @@ export struct Mesh
 	tcp_enabled: bool
 	tcp_stream: tcp.Stream
 	tcp_connecting: bool
-	tcp_authenticated: bool
+	tcp_candidate: peer.Peer
 	tcp_retry: u64
-	hub_udp_seen: u64
+	hub_changed_at: u64
+	udp_probes: u8
 	hub_tcp_since: u64
 	udp_probe_at: u64
 	udp_probe_nonce: [14]u8
@@ -200,7 +203,14 @@ end
 function close_tcp(m: *Mesh)
 	if m.loop ~= nil and m.tcp_stream.fd >= 0 then poll.remove(m.loop, m.tcp_stream.fd) end
 	tcp.close(&m.tcp_stream)
+	mem.secure_zero(&m.tcp_candidate as *u8, sizeof(peer.Peer))
 	m.tcp_connecting = false
+	if m.hub_tcp_since ~= 0 then
+		m.hub_changed_at = clock.clock_monotonic_ns() / 1000000
+		m.control.retry = 0
+		m.udp_probe_pending = false
+		m.udp_probes = 0
+	end
 	m.hub_tcp_since = 0
 end
 
@@ -224,48 +234,51 @@ function send_hub(m: *Mesh, n: i64, relay: bool): bool
 	return sent == (udp.ERR_AGAIN as isize) or sent == (udp.ERR_IO as isize)
 end
 
+function udp_alive(m: *Mesh, now: u64)
+	if m.tcp_enabled and m.tcp_stream.fd >= 0 then close_tcp(m) end
+	m.udp_probe_pending = false
+	m.udp_probes = 0
+	m.udp_probe_at = now + UDP_PROBE
+end
+
 function hub_tick(m: *Mesh, now: u64)
-	if m.hub_tcp_since == 0 then
-		if m.hub_udp_seen == 0 then m.hub_udp_seen = now end
-		if m.tcp_stream.fd >= 0 or now < m.hub_udp_seen + TCP_TIMEOUT or now < m.tcp_retry then return end
+	if m.tcp_stream.fd >= 0 then
+		if (m.hub_tcp_since == 0 and now >= m.tcp_retry) or (m.tcp_stream.used > 0 and not tcp.flush(&m.tcp_stream)) then
+			close_tcp(m)
+			m.tcp_retry = now + TCP_RETRY
+		end
+	end
+	if now < m.udp_probe_at then return end
+	// Each probe must have a full reply interval, even after a delayed tick.
+	if m.udp_probes >= 2 and m.tcp_stream.fd < 0 and now >= m.tcp_retry then
 		local fd = tcp.open(&m.tcp_hub)
-		if fd < 0 then m.tcp_retry = now + TCP_RETRY; return end
-		m.tcp_stream.fd = fd
-		m.tcp_connecting = true
-		m.tcp_retry = now + TCP_TIMEOUT
-		if m.loop ~= nil and poll.add(m.loop, fd, poll.POLL_READ | poll.POLL_WRITE, POLL_TCP) < 0 then close_tcp(m) end
-		return
-	end
-	if m.tcp_stream.fd < 0 then
-		m.hub_tcp_since = 0
-		m.hub_udp_seen = now
 		m.tcp_retry = now + TCP_RETRY
-		m.control.retry = 0
-		return
+		if fd >= 0 then
+			m.tcp_stream.fd = fd
+			m.tcp_connecting = true
+			m.tcp_retry = now + TCP_TIMEOUT
+			if m.loop ~= nil and poll.add(m.loop, fd, poll.POLL_READ | poll.POLL_WRITE, POLL_TCP) < 0 then close_tcp(m) end
+		end
 	end
-	if not m.tcp_authenticated and now >= m.hub_tcp_since + 10000 then
-		close_tcp(m)
-		m.tcp_retry = now + TCP_RETRY
-		m.control.retry = 0
-		return
-	end
-	if m.tcp_stream.used > 0 and not tcp.flush(&m.tcp_stream) then close_tcp(m); m.tcp_retry = now + TCP_RETRY; return end
-	if now >= m.udp_probe_at and now < m.control.expires then
-		m.udp_probe_at = now + UDP_PROBE
+	m.udp_probe_at = now + UDP_PROBE
+	if now >= m.control.expires then
+		// Before session establishment the UDP handshake is the probe.
+		if m.hub_tcp_since == 0 then m.control.retry = 0 end
+	else
 		local probe: [16]u8
 		mem.zero(&probe[0], 16)
 		probe[0] = 5
-		if not m.udp_probe_pending then
-			if random.fill_bytes(&probe[2], 14) ~= 0 then return end
-			mem.copy(&m.udp_probe_nonce[0], &probe[2], 14)
-		end
-		mem.copy(&probe[2], &m.udp_probe_nonce[0], 14)
-		m.udp_probe_pending = true
+		if random.fill_bytes(&probe[2], 14) ~= 0 then return end
 		local n = transport.seal(&m.control.current, &probe[0], 16, &m.outer[2], transport.MTU)
 		if n > 0 then
 			m.outer[0] = 250
 			m.outer[1] = m.slot as u8
-			udp.send_to(m.socket, &m.hub, &m.outer[0], (n as usize) + 2)
+			local sent = udp.send_to(m.socket, &m.hub, &m.outer[0], (n as usize) + 2)
+			if sent == (udp.ERR_AGAIN as isize) then m.metrics.udp_again += 1; return end
+			if sent < 0 then m.metrics.udp_drops += 1 end
+			mem.copy(&m.udp_probe_nonce[0], &probe[2], 14)
+			m.udp_probe_pending = true
+			if m.udp_probes < 2 then m.udp_probes += 1 end
 		end
 	end
 end
@@ -275,13 +288,16 @@ function tcp_ready(m: *Mesh, now: u64): bool
 	if m.tcp_connecting then
 		if net.socket_error(m.tcp_stream.fd) ~= 0 then close_tcp(m); m.tcp_retry = now + TCP_RETRY; return true end
 		m.tcp_connecting = false
-		m.tcp_authenticated = false
 		if m.loop ~= nil then poll.modify(m.loop, m.tcp_stream.fd, poll.POLL_READ, POLL_TCP) end
-		m.hub_tcp_since = now
-		m.udp_probe_at = now + UDP_PROBE
-		m.control.retry = 0
-		m.next_map = 0
-		if not send_hub(m, peer.tick(&m.control, now, &m.outer[2]), false) then return false end
+		// Keep UDP usable until the candidate authenticates the hub.
+		local candidate = &m.tcp_candidate
+		candidate.dial = true
+		mem.copy(&candidate.private_key[0], &m.control.private_key[0], 32)
+		mem.copy(&candidate.public_peer[0], &m.control.public_peer[0], 32)
+		local size = peer.tick(candidate, now, &m.outer[2])
+		m.outer[0] = 250
+		m.outer[1] = m.slot as u8
+		if size <= 0 or not tcp.send(&m.tcp_stream, &m.outer[0], (size as usize) + 2) then return false end
 	end
 	local count: usize = 0
 	while count < DRAIN_BUDGET do
@@ -349,8 +365,10 @@ function cancel_probe(m: *Mesh, r: *Route)
 	end
 end
 
-function failover(m: *Mesh, r: *Route)
+function failover(m: *Mesh, r: *Route, now: u64, reason: u8)
 	if r.direct_until ~= 0 then
+		r.path_changed_at = now
+		r.path_reason = reason
 		m.metrics.path_failovers += 1
 		m.control.keepalive = 0
 	end
@@ -373,7 +391,8 @@ function reset_path(m: *Mesh, r: *Route)
 	r.confirming = false
 	r.compact_retry = 0
 	r.next_mtu = 0
-	r.observed = false
+	r.direct_at = 0
+	r.rtt_ms = 0
 	r.jitter_ms = 0
 end
 
@@ -394,7 +413,7 @@ function transmit(m: *Mesh, slot: usize, now: u64, n: i64, probe: bool): bool
 		m.metrics.udp_drops += 1
 		if m.hubless then return sent == (udp.ERR_AGAIN as isize) or sent == (udp.ERR_IO as isize) end
 		if probe and r.probe_size > COMPACT then return true end
-		failover(m, r)
+		failover(m, r, now, cli.PATH_SEND_ERROR)
 		cancel_probe(m, r)
 		if probe then return true end
 	end
@@ -414,6 +433,7 @@ function withdraw(m: *Mesh, slot: usize)
 	local r = &m.routes[slot]
 	mem.secure_zero(&r.link as *u8, sizeof(peer.Peer))
 	r.expires = 0
+	r.path_changed_at = 0
 	reset_path(m, r)
 	r.request[0] = 0
 	services.forget(&m.svc, slot)
@@ -442,6 +462,11 @@ function update(m: *Mesh, slot: usize, size: usize, now: u64)
 	if not udp.addr_eq(&r.endpoint, &lease.endpoint) then
 		mem.copy(&r.endpoint as *u8, &lease.endpoint as *const u8, sizeof(udp.UdpAddr))
 		reset_path(m, r)
+		r.path_changed_at = 0
+	end
+	if r.path_changed_at == 0 then
+		r.path_changed_at = now
+		r.path_reason = cli.PATH_MAP
 	end
 	r.expires = lease.expires
 	r.deadline = now + 30000
@@ -674,7 +699,12 @@ function managed_tick(m: *Mesh, now: u64): (bool, bool)
 		m.control.retry = 0
 		m.map_timeout = 0
 	end
-	if not send_hub(m, peer.tick(&m.control, now, &m.outer[2]), false) then return false, false end
+	local size = peer.tick(&m.control, now, &m.outer[2])
+	if not send_hub(m, size, false) then return false, false end
+	if m.tcp_enabled and m.hub_tcp_since == 0 and now >= m.control.expires and size > 0 then
+		if m.udp_probes < 2 then m.udp_probes += 1 end
+		m.udp_probe_at = now + UDP_PROBE
+	end
 	if m.service then
 		if m.dir_synced and m.dir_expires ~= 0 and now >= m.dir_expires then
 			directory.clear(&m.dir)
@@ -736,13 +766,13 @@ end
 function probe_reply(m: *Mesh, r: *Route, now: u64)
 	cancel_probe(m, r)
 	local sample = (now - r.probe_sent_at) as u32
-	if r.observed then
+	if r.direct_at ~= 0 then
 		local delta: u32 = 0
 		if sample > r.rtt_ms then delta = sample - r.rtt_ms else delta = r.rtt_ms - sample end
 		r.jitter_ms = (3 * r.jitter_ms + delta + 2) / 4
 	end
 	r.rtt_ms = sample
-	r.observed = true
+	r.direct_at = now
 	r.probe_misses = 0
 	if r.probe_size == MTU then r.path_mtu = MTU; r.next_mtu = now + 30000; r.mtu_misses = 0; r.mtu_test = 0; r.compact_seen = false end
 	if r.probe_size > COMPACT and r.probe_size < MTU then
@@ -764,6 +794,10 @@ function probe_reply(m: *Mesh, r: *Route, now: u64)
 		r.next_probe = now + FAST_MS
 	else
 		r.confirming = false
+		if r.direct_until == 0 then
+			r.path_changed_at = now
+			r.path_reason = cli.PATH_DIRECT
+		end
 		r.direct_until = now + 6500
 	end
 	if r.mtu_test ~= 0 then r.next_probe = now end
@@ -775,12 +809,16 @@ function probe_tick(m: *Mesh, slot: usize, now: u64): bool
 	local r = &m.routes[slot]
 	if now >= r.link.expires then
 		cancel_probe(m, r)
+		if r.direct_until ~= 0 then
+			r.path_changed_at = now
+			r.path_reason = cli.PATH_SESSION
+		end
 		r.direct_until = 0
 		r.confirming = false
 		r.next_probe = 0
 		return true
 	end
-	if r.direct_until ~= 0 and now >= r.direct_until then failover(m, r) end
+	if r.direct_until ~= 0 and now >= r.direct_until then failover(m, r, now, cli.PATH_TIMEOUT) end
 	local active = r.last_tx ~= 0 and now < r.last_tx + 15000
 	local fast = active and r.direct_until ~= 0 and now >= r.last_direct_rx + 350
 	if r.probe_inflight then
@@ -805,7 +843,7 @@ function probe_tick(m: *Mesh, slot: usize, now: u64): bool
 			end
 		end
 		if r.probe_misses >= 2 then
-			failover(m, r)
+			failover(m, r, now, cli.PATH_TIMEOUT)
 			if r.probe_size == COMPACT then r.next_mtu = 0 end
 			fast = false
 		elseif r.direct_until ~= 0 then
@@ -865,7 +903,6 @@ export function tick(m: *Mesh, now: u64): bool
 	if not m.hubless then
 		if m.tcp_enabled then
 			hub_tick(m, now)
-			if m.tcp_connecting and now >= m.tcp_retry then close_tcp(m); m.tcp_retry = now + TCP_RETRY end
 		end
 		local ok, due = managed_tick(m, now)
 		if not ok then return false end
@@ -1018,10 +1055,20 @@ function datagram(m: *Mesh, now: u64, buf: *u8, n: isize, origin: *const udp.Udp
 end
 
 function hub_datagram(m: *Mesh, now: u64, buf: *u8, n: isize, from_udp: bool): bool
+	local candidate = not from_udp and m.hub_tcp_since == 0
 	if buf[0] ~= 4 then
-		local reply = peer.negotiate(&m.control, now, buf, n as usize, &m.outer[2])
+		local link = &m.control
+		if candidate then link = &m.tcp_candidate end
+		local reply = peer.negotiate(link, now, buf, n as usize, &m.outer[2])
 		if reply > 0 then
-			if from_udp then m.hub_udp_seen = now else m.tcp_authenticated = true end
+			if candidate then
+				mem.copy(&m.control as *u8, link as *const u8, sizeof(peer.Peer))
+				mem.secure_zero(link as *u8, sizeof(peer.Peer))
+				m.hub_tcp_since = now
+				m.hub_changed_at = now
+				m.udp_probe_at = now + UDP_PROBE
+				m.udp_probe_pending = false
+			elseif from_udp then udp_alive(m, now) end
 			m.next_map = 0
 			m.map_timeout = now + 11000
 			if m.service then
@@ -1034,21 +1081,19 @@ function hub_datagram(m: *Mesh, now: u64, buf: *u8, n: isize, from_udp: bool): b
 		end
 		return send_hub(m, reply, false)
 	end
+	if candidate then return true end
 	local len = peer.receive(&m.control, now, buf, n as usize, &m.plain[0])
 	if len < 0 then return true end
-	if from_udp then m.hub_udp_seen = now else m.tcp_authenticated = true end
+	if from_udp and m.hub_tcp_since == 0 then udp_alive(m, now) end
 	if len == 16 and m.plain[0] == 5 then
 		if from_udp and m.udp_probe_pending and mem.eq(&m.plain[2], &m.udp_probe_nonce[0], 14) then
 			m.plain[0] = 8
 			local ack = transport.seal(&m.control.current, &m.plain[0], 16, &m.outer[2], transport.MTU)
-			if ack > 0 then
-				m.outer[0] = 250
-				m.outer[1] = m.slot as u8
-				udp.send_to(m.socket, &m.hub, &m.outer[0], (ack as usize) + 2)
-			end
-			close_tcp(m)
-			m.hub_tcp_since = 0
-			m.udp_probe_pending = false
+			if ack <= 0 then return false end
+			m.outer[0] = 250
+			m.outer[1] = m.slot as u8
+			if udp.send_to(m.socket, &m.hub, &m.outer[0], (ack as usize) + 2) ~= ((ack + 2) as isize) then return true end
+			udp_alive(m, now)
 			m.next_map = 0
 		end
 		return true
@@ -1280,10 +1325,18 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 				if _route_active(m, route, now) and now < route.link.expires then
 					report.peers[slot] = 1
 					report.path_mtu[slot] = route.path_mtu as u16
-					report.observed[slot] = route.observed
-					report.rtt_ms[slot] = route.rtt_ms
-					report.jitter_ms[slot] = route.jitter_ms
-					if now < route.direct_until then report.peers[slot] = 2 end
+					report.direct_observed[slot] = route.direct_at ~= 0
+					report.direct_at[slot] = route.direct_at
+					report.direct_rtt_ms[slot] = route.rtt_ms
+					report.direct_jitter_ms[slot] = route.jitter_ms
+					report.path_changed_at[slot] = route.path_changed_at
+					report.path_reason[slot] = route.path_reason
+					if now < route.direct_until then
+						report.peers[slot] = 2
+					elseif m.hub_changed_at > route.path_changed_at then
+						report.path_changed_at[slot] = m.hub_changed_at
+						report.path_reason[slot] = cli.PATH_TRANSPORT
+					end
 				end
 				slot += 1
 			end

@@ -251,11 +251,9 @@ assert d["hub_connected"] is True and d["presence_fresh"] is True
 assert d["dns"] == {"mode": "resolved", "address": "127.53.10.10", "port": 5354}
 assert d["peers"] == [
     {"slot": 0, "address": "10.10.0.1", "name": "workstation", "path": "direct"},
-    {"slot": 1, "address": "10.10.0.2", "name": "laptop", "path": "relay"},
-    {"slot": 2, "address": "10.10.0.3", "name": None, "path": "relay"},
+    {"slot": 1, "address": "10.10.0.2", "name": "laptop", "path": "relay", "relay_transport": "udp"},
+    {"slot": 2, "address": "10.10.0.3", "name": None, "path": "relay", "relay_transport": "udp"},
 ], d["peers"]
-for p in d["peers"]:
-    assert list(p) == ["slot", "address", "name", "path"], list(p)
 PY
 
 # Extended client report, including an observed sub-millisecond round trip.
@@ -263,7 +261,7 @@ python3 - <<'PY'
 import struct
 with open('/run/silphroad-client/.presence', 'ab') as f:
     f.write(struct.pack('<10Q', *range(1, 11)))
-    f.write(struct.pack('<I', 32) + bytes(253 * 4))
+    f.write(struct.pack('<II', 32, 3) + bytes(252 * 4))
     f.write(struct.pack('<I', 7) + bytes(253 * 4))
     f.write(bytes([1, 1]) + bytes(252) + bytes(2))
 PY
@@ -276,7 +274,7 @@ assert d['telemetry'] == dict(zip(keys, range(1, 11))), d
 assert d['hub_transport'] == 'udp'
 p, q, r = d['peers']
 assert (p['rtt_ms'], p['jitter_ms']) == (32, 7)
-assert (q['rtt_ms'], q['jitter_ms']) == (0, 0)
+assert q['direct_rtt_ms'] == 3 and q.get('rtt_ms') is None and q.get('jitter_ms') is None
 assert 'rtt_ms' not in r and 'jitter_ms' not in r
 PY
 
@@ -300,7 +298,7 @@ printf '3 10.10.0.4 offline\n' >> /run/silphroad-client/peers
 "$bin" > summary
 grep -Fxq 'Hub: Connected' summary
 grep -Fxq 'workstation  10.10.0.1  Direct  32 ms  Chat · SSH' summary
-grep -Fxq 'laptop  10.10.0.2  Relay  0 ms' summary
+grep -Fxq 'laptop  10.10.0.2  Relay' summary
 grep -Fxq '3 of 4 devices online' summary
 printf '5 18446744073709551615 sr2\n' > /run/silphroad-client/local.info
 printf '10.10.0.2 http tcp 80\n' > /run/silphroad-client/services
@@ -315,7 +313,10 @@ for data in snapshot, get('services', '--json'), get('status', '--json'):
     assert (data['address'], data['interface'], data['road']) == ('10.10.0.6', 'sr2', '18446744073709551615')
 assert snapshot['event'] == 'snapshot' and snapshot['hub_transport'] == 'tcp'
 assert snapshot['services'][0]['name'] == 'http'
-assert snapshot['peers'][0] == dict(slot=0, address='10.10.0.1', name='workstation', path='direct', rtt_ms=32, jitter_ms=7, path_mtu=1080)
+assert snapshot['peers'][0] == dict(slot=0, address='10.10.0.1', name='workstation', path='direct', direct_rtt_ms=32, rtt_ms=32, jitter_ms=7, path_mtu=1080)
+relay = snapshot['peers'][1]
+assert relay['relay_transport'] == 'tcp' and relay['direct_rtt_ms'] == 3
+assert relay['rtt_ms'] is None and relay['jitter_ms'] is None
 assert snapshot['peers'][2]['rtt_ms'] is None
 PY
 printf 'none 0 hosts\n' > /run/silphroad-client/dns.info
@@ -368,7 +369,7 @@ import json
 d = json.load(open("status.json"))
 assert d["presence_fresh"] is True and d["hub_connected"] is False
 assert d["service_version"] == "0.0.1" and d["hub_version"] is None
-assert d["peers"] == [{"slot": 0, "address": "10.10.0.1", "name": "workstation", "path": "relay"}]
+assert d["peers"] == [{"slot": 0, "address": "10.10.0.1", "name": "workstation", "path": "relay", "relay_transport": "udp"}]
 PY
 
 printf '\003' | dd of=/run/silphroad-client/.presence bs=1 seek=17 conv=notrunc status=none

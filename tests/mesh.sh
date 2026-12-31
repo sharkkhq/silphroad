@@ -264,7 +264,8 @@ table ip nat_test {
 NFT
 
 # Start three mesh nodes in isolated namespaces.
-ip netns exec n0 "$bin" client 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 --tcp-hub 192.0.2.1:443 < /run/n0.key 2>/run/n0.err &
+mkdir /run/silphroad-client
+ip netns exec n0 "$bin" mesh-service 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 --tcp-hub 192.0.2.1:443 < /run/n0.key 2>/run/n0.err &
 n0_pid=$!
 
 ip netns exec n1 "$bin" mesh sr0 192.0.2.11:51821 192.0.2.1:51800 "$hub_pub" 42 "$ver" 1 0 2 < /run/n1.key 2>/run/n1.err &
@@ -281,6 +282,50 @@ configure_tun n2 2
 wait_mesh 15
 check_full_mesh
 check_alive
+
+# Count every connection attempt, including switches shorter than a report cycle.
+idle_udp() {
+	ip netns exec n0 nft -f - <<'NFT'
+table ip idle {
+	chain output {
+		type filter hook output priority 0; policy accept;
+		ip daddr 192.0.2.1 tcp dport 443 tcp flags syn counter
+	}
+}
+NFT
+	sleep 11
+	check_alive
+	ip netns exec n0 nft list chain ip idle output | grep -q 'counter packets 0 bytes 0'
+	ip netns exec n0 nft delete table ip idle
+}
+
+check_path() {
+	python3 - "$bin" "$1" "$2" <<'PY'
+import json, subprocess, sys, time
+binary, path, transport = sys.argv[1:]
+for args in [('status', '--json'), ('events', '--json', '--once')]:
+    deadline = time.monotonic() + 10
+    while True:
+        report = json.loads(subprocess.check_output([binary, *args]))
+        peer = next((p for p in report['peers'] if p['slot'] == 1), None)
+        if peer and peer['path'] == path and report['hub_transport'] == transport:
+            break
+        assert time.monotonic() < deadline, report
+        time.sleep(.2)
+    assert report['api_version'] == 1 and report['hub_connected'], report
+    assert peer['direct_rtt_ms'] >= 0 and peer['direct_rtt_age_ms'] >= 0, peer
+    assert peer['path_change_age_ms'] >= 0 and peer['path_change_reason'], peer
+    if path == 'direct':
+        assert peer['rtt_ms'] == peer['direct_rtt_ms'] and peer['jitter_ms'] >= 0, peer
+        assert peer['rtt_age_ms'] == peer['direct_rtt_age_ms'], peer
+    else:
+        assert peer['relay_transport'] == transport, peer
+        assert all(peer[k] is None for k in ('rtt_ms', 'jitter_ms', 'rtt_age_ms')), peer
+PY
+}
+
+idle_udp
+check_path direct udp
 
 # Block only n0's UDP control traffic and all direct peer traffic. n0 must
 # authenticate and relay through TCP, then migrate back when UDP is restored.
@@ -304,6 +349,7 @@ if ! ip netns exec hub ss -Htn 'sport = :443' | grep -q '192.0.2.1:443'; then
 fi
 wait_mesh 15
 check_full_mesh
+check_path relay tcp
 ip netns exec n0 nft delete table ip mesh_udp_hub
 for _ in $(seq 1 75); do
 	if ! ip netns exec hub ss -Htn 'sport = :443' | grep -q '192.0.2.1:443'; then break; fi
@@ -313,6 +359,8 @@ if ip netns exec hub ss -Htn 'sport = :443' | grep -q '192.0.2.1:443'; then
 	echo 'TCP relay did not migrate back to UDP' >&2
 	exit 1
 fi
+check_path relay udp
+idle_udp
 unblock_direct
 wait_mesh 15
 

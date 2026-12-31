@@ -21,18 +21,30 @@ export struct Telemetry
 	active_probes: u64
 end
 
+export const PATH_MAP: u8 = 1
+export const PATH_DIRECT: u8 = 2
+export const PATH_TIMEOUT: u8 = 3
+export const PATH_SEND_ERROR: u8 = 4
+export const PATH_SESSION: u8 = 5
+export const PATH_TRANSPORT: u8 = 6
+
 export struct Presence
 	until_sec: u64
 	version: u64
 	connected: bool
 	peers: [state.SLOTS]u8
 	metrics: Telemetry
-	rtt_ms: [state.SLOTS]u32
-	jitter_ms: [state.SLOTS]u32
-	observed: [state.SLOTS]bool
+	direct_rtt_ms: [state.SLOTS]u32
+	direct_jitter_ms: [state.SLOTS]u32
+	direct_observed: [state.SLOTS]bool
 	hub_transport: u8
 	path_mtu: [state.SLOTS]u16
+	direct_at: [state.SLOTS]u64
+	path_changed_at: [state.SLOTS]u64
+	path_reason: [state.SLOTS]u8
 end
+
+export const PRESENCE_PHASE2: usize = offsetof(Presence, direct_at)
 
 export const PRESENCE_PHASE1: usize = ((offsetof(Presence, hub_transport) + 7) / 8) * 8
 export const PRESENCE_BASE: usize = offsetof(Presence, metrics)
