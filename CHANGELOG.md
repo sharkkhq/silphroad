@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-31
+
+### Added
+- Real TLS 1.3 TCP relay transport (`--tcp-listen`, `--tcp-hub`, default port 443) with backward-compatible legacy hub framing detection, non-blocking `POLL_WRITE` backpressure, and reserved control-frame headroom.
+- UDP-blocked enrollment and hub discovery: hubs advertise TCP/TLS relay capability/port, and `hub-key`, `request`, `lookup`, and `join` fall back to TLS automatically when UDP is blocked.
+- Redundant backup hub support (`--backup-hub`, `--backup-tcp-hub` / `BACKUP_HUB`, `BACKUP_TCP_HUB`) with authenticated primary-to-backup failover, live failback probing, and visible degraded-path status (`degraded`, `degraded_reason`, `active_hub`, `backup_hub`) across `status`, `status --json`, and `events --json`.
+- Peer capability negotiation (`services`, `ping`, `tcp_relay`, `ipv6_inner`, `backup_hub`) with backward-compatible legacy handling (`capabilities_known`) and outdated-client diagnostics in `silphroad doctor`.
+- Non-blocking local Unix control socket IPC (`$SILPHROAD_CONTROL_SOCK` / `/run/silphroad-client/control.sock`) serving instant `events --once`, live `events` push streaming on presence changes, and `status`, with automatic `.presence` fallback.
+- Deterministic Road IPv6 ULA addressing (`fd73:<road48>::<slot>/64`) on managed TUN interfaces, per-slot source/destination validation, `.road` `AAAA` DNS responses, and scoped `SILPHROAD6` firewall rules.
+- Operational polish: `silphroad report [--unredacted]` redacted diagnostics, `silphroad completion bash|zsh|fish`, `silphroad hub status|restart|update|backup|restore`, pre-flight prerequisite & CIDR route-conflict checks, post-start connectivity verification, and signed manifest verification with rollback in `silphroad update`.
+
+### Changed
+- Sub-250ms active direct-to-relay failover driven by RTT/jitter-aware adaptive probe timeouts, dynamic poll wakeups, and immediate `rtnetlink` roaming reevaluation.
+- Event-driven service offer publication (`SIGUSR1` via `signalfd4`) and zero-allocation hub relay authorization (`state.can_relay`), plus active-slot tracking to eliminate idle 254-slot scans.
+- Raised tunnel transport MTU to `1360` so full 1280-byte IPv6 packets forward cleanly over the mesh.
+
 ## [0.3.0] - 2026-12-26
 
 ### Added
