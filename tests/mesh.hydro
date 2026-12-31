@@ -73,8 +73,9 @@ function cleanup_tcp_test(h: *hub.Hub, loop: *poll.Poller, cfd: *i64, n: usize)
 end
 
 function tcp_admission(): i64
-	local h: hub.Hub
-	mem.zero(&h as *u8, sizeof(hub.Hub))
+	local h = hub.create()
+	if h == nil then return 81 end
+	defer hub.release(h)
 	h.listener = -1
 	local i: usize = 0
 	while i < hub.TCP_SLOTS do
@@ -98,11 +99,11 @@ function tcp_admission(): i64
 	local cfd: [70]i64
 	i = 0
 	while i < 70 do cfd[i] = -1; i += 1 end
-	defer cleanup_tcp_test(&h, &loop, &cfd[0], 70)
+	defer cleanup_tcp_test(h, &loop, &cfd[0], 70)
 
 	// Admit 1 authenticated connection (slot 0, earliest deadline 500) + TCP_UNAUTH_CAP unauthenticated.
 	local sfd = accept_one(listener, &addr, &cfd[0], 0)
-	if sfd < 0 or not hub.admit_tcp(&h, sfd, 1000) then return 63 end
+	if sfd < 0 or not hub.admit_tcp(h, sfd, 1000) then return 63 end
 	h.connections[0].slot = 0
 	h.connections[0].deadline = 500
 	h.clients[0].tcp = 1
@@ -111,7 +112,7 @@ function tcp_admission(): i64
 	i = 0
 	while i < hub.TCP_UNAUTH_CAP do
 		local fd = accept_one(listener, &addr, &cfd[0], i + 1)
-		if fd < 0 or not hub.admit_tcp(&h, fd, 1000 + ((i as u64) * 10)) then return 64 end
+		if fd < 0 or not hub.admit_tcp(h, fd, 1000 + ((i as u64) * 10)) then return 64 end
 		i += 1
 	end
 	// Spoofing conn.slot without completing auth (clients[slot].tcp != idx + 1) must not protect slot 1.
@@ -119,7 +120,7 @@ function tcp_admission(): i64
 
 	// Next unauthenticated connection must evict slot 1 (oldest unauth), never slot 0 (authed), and not grow past cap.
 	local next_fd = accept_one(listener, &addr, &cfd[0], hub.TCP_UNAUTH_CAP + 1)
-	if next_fd < 0 or not hub.admit_tcp(&h, next_fd, 5000) then return 65 end
+	if next_fd < 0 or not hub.admit_tcp(h, next_fd, 5000) then return 65 end
 	if h.connections[0].stream.fd ~= authed_fd or h.connections[0].slot ~= 0 then return 66 end
 	if h.connections[1].stream.fd ~= next_fd or h.connections[1].slot ~= state.SLOTS or h.connections[1].deadline ~= 15000 then return 67 end
 	if h.connections[hub.TCP_UNAUTH_CAP + 1].stream.fd >= 0 then return 68 end
@@ -138,7 +139,7 @@ function tcp_admission(): i64
 		i += 1
 	end
 	local rejected = accept_one(listener, &addr, &cfd[0], hub.TCP_UNAUTH_CAP + 2)
-	if rejected < 0 or hub.admit_tcp(&h, rejected, 6000) then return 69 end
+	if rejected < 0 or hub.admit_tcp(h, rejected, 6000) then return 69 end
 	if h.connections[0].stream.fd ~= 100000 or h.connections[0].slot ~= 0 then return 70 end
 	return 0
 end
@@ -188,6 +189,70 @@ function frames(): i64
 	return 0
 end
 
+function backpressure(): i64
+	if tcp.QUEUE ~= 32 then return 82 end
+	local addr: udp.UdpAddr
+	udp.addr_ipv4(127, 0, 0, 1, 0, &addr)
+	local listener = tcp.listen(&addr)
+	if listener < 0 then return 83 end
+	defer osfs.close(listener)
+	addr.port = bound_port(listener)
+	local fd = tcp.open(&addr)
+	if fd < 0 then return 84 end
+	defer osfs.close(fd)
+	if net.set_nonblock(fd, 1) ~= 0 then return 85 end
+	local accepted = net.tcp_accept(listener, 1)
+	local tries: usize = 0
+	while accepted < 0 and tries < 200 do
+		accepted = net.tcp_accept(listener, 1)
+		tries += 1
+	end
+	if accepted < 0 then return 86 end
+	local stream: tcp.Stream
+	tcp.init(&stream)
+	stream.fd = accepted
+	defer tcp.close(&stream)
+	if net.set_sockopt(accepted, 1, 7, 4096) ~= 0 then return 87 end
+	local data: [tcp.MAX_FRAME]u8
+	mem.zero(&data[0], tcp.MAX_FRAME)
+	local n = net.send_some(accepted, &data[0], tcp.MAX_FRAME)
+	while n > 0 do n = net.send_some(accepted, &data[0], tcp.MAX_FRAME) end
+	if n ~= -11 then return 88 end
+	local i: usize = 0
+	while i < tcp.DATA_LIMIT do
+		if not tcp.put(&stream, &data[0], tcp.MAX_FRAME) then return 89 end
+		i += 1
+	end
+	// Data drops at DATA_LIMIT while control traffic still has reserved headroom up to QUEUE.
+	if not tcp.send_data(&stream, &data[0], tcp.MAX_FRAME) or stream.drops ~= 1 or stream.used ~= tcp.DATA_LIMIT then return 90 end
+	while i < tcp.QUEUE do
+		if not tcp.send(&stream, &data[0], tcp.MAX_FRAME) then return 91 end
+		i += 1
+	end
+	if tcp.send(&stream, &data[0], tcp.MAX_FRAME) or stream.drops ~= 1 then return 91 end
+	if tcp.send_data(&stream, &data[0], 0) or stream.drops ~= 1 then return 92 end
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then return 93 end
+	defer poll.close(&loop)
+	if poll.add(&loop, accepted, poll.POLL_READ, 1) < 0 then return 94 end
+	tcp.watch(&stream, &loop, 1)
+	if not stream.writable then return 95 end
+	local event: poll.PollEvent
+	if poll.wait(&loop, &event, 1, 0) ~= 0 then return 96 end
+	local got: [4096]u8
+	i = 0
+	while stream.used > 0 and i < 100 do
+		n = net.recv_some(fd, &got[0], 4096)
+		while n > 0 do n = net.recv_some(fd, &got[0], 4096) end
+		if poll.wait(&loop, &event, 1, 1000) ~= 1 or (event.events & poll.POLL_WRITE) == 0 then return 97 end
+		if not tcp.flush(&stream) then return 98 end
+		tcp.watch(&stream, &loop, 1)
+		i += 1
+	end
+	if stream.used ~= 0 or stream.writable or stream.drops ~= 1 then return 99 end
+	return 0
+end
+
 export function run(): i64
 	local m: mesh.Mesh
 	mem.zero(&m as *u8, sizeof(mesh.Mesh))
@@ -212,7 +277,10 @@ export function run(): i64
 	// Loop encrypted challenges back through the real receiver. Suppress
 	// unrelated map refreshes and keepalives until we need a relay packet.
 	local r = &m.routes[0]
-	r.wanted = true
+	mesh.want(&m, 0)
+	if m.wanted_count ~= 1 or m.wanted[0] ~= 0 then return 71 end
+	mesh.want(&m, 0)
+	if m.wanted_count ~= 1 then return 72 end
 	r.expires = 99999
 	r.deadline = 99999
 	r.link.expires = 99999
@@ -232,11 +300,14 @@ export function run(): i64
 
 	r.last_tx = 20260
 	local now: u64 = 20360
-	while now < 21260 and r.direct_until ~= 0 do
-		if not mesh.tick(&m, now) then return 11 end
-		now += 100
-	end
-	if r.direct_until ~= 0 or m.metrics.path_failovers ~= 1 or r.probe_misses ~= 2 then return 12 end
+	if not mesh.tick(&m, now) or not r.probe_inflight or r.probe_sent_at ~= now then return 11 end
+	if mesh.poll_deadline(&m, now + 1, now + 100) ~= now + 75 then return 73 end
+	if not mesh.tick(&m, now + 74) or not r.probe_inflight then return 74 end
+	m.presence_dirty = false
+	now += 75
+	if not mesh.tick(&m, now) or r.direct_until ~= 0 or m.metrics.path_failovers ~= 1 or r.probe_misses ~= 1 or not m.presence_dirty then return 12 end
+	if r.probe_inflight or r.next_probe ~= now + 75 then return 75 end
+	if mesh.poll_deadline(&m, now + 1, now + 100) ~= now + 75 then return 76 end
 	r.link.keepalive = 0
 	if not mesh.tick(&m, now) or m.metrics.relay_tx ~= 1 then return 13 end
 	// Late replies cannot restore direct; require two fresh confirmations.
@@ -255,6 +326,16 @@ export function run(): i64
 	if m.control.retry ~= now + 5000 or m.next_map ~= 0 or m.control.keepalive ~= 0 then return 18 end
 	if not r.probe_inflight or r.probe_sent_at ~= now or m.metrics.active_probes ~= 1 then return 19 end
 	if not mesh.incoming(&m, now + 10, &buf[0]) or m.metrics.active_probes ~= 0 then return 20 end
+
+	// RTT and jitter enlarge only the active deadline, bounded to 150ms.
+	r.rtt_ms = 60
+	r.jitter_ms = 20
+	r.last_tx = now
+	if mesh.poll_deadline(&m, now + 1, now + 100) ~= now + 75 then return 77 end
+	if not mesh.tick(&m, now + 75) or not r.probe_inflight then return 78 end
+	if mesh.poll_deadline(&m, now + 76, now + 200) ~= now + 195 then return 79 end
+	r.jitter_ms = 100
+	if mesh.poll_deadline(&m, now + 76, now + 200) ~= now + 200 then return 80 end
 
 	local v6: udp.UdpAddr
 	if not udp.addr_parse("[2001:db8::1]:51800", 19, &v6) or not mesh.endpoint_valid(&v6) then return 21 end
@@ -311,6 +392,8 @@ export function run(): i64
 	if not mesh.tick(&m, t) or r.probe_size ~= 960 then return 38 end
 	if not reply(&m, &sink, &addr, t, &buf[0]) or r.path_mtu ~= 960 or r.mtu_test ~= 0 then return 39 end
 	local rc = frames()
+	if rc ~= 0 then return rc end
+	rc = backpressure()
 	if rc ~= 0 then return rc end
 	return tcp_admission()
 end

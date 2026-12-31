@@ -9,6 +9,7 @@ import "control.asm" as control
 import "std/os/time.asm" as clock
 import "std/os/net.asm" as net
 import "std/os/poll.asm" as poll
+import "std/os/vm.asm" as vm
 import "std/os/tun.asm" as tun
 import "std/net/udp.asm" as udp
 import "std/net/dns.asm" as net_dns
@@ -65,6 +66,7 @@ emit control.text
 emit clock.text
 emit net.text
 emit poll.text
+emit vm.text
 emit tun.text
 emit udp.text
 emit net_dns.text

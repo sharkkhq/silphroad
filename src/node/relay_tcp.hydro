@@ -3,10 +3,11 @@ module_version 0, 1, 0
 import "std/mem.asm" as mem
 import "std/os/net.asm" as net
 import "std/os/fs.asm" as osfs
+import "std/os/poll.asm" as poll
 import "std/net/udp.asm" as udp
 
 export const MAX_FRAME: usize = 1282
-export const QUEUE: usize = 8
+export const QUEUE: usize = 32
 const FRAME_STRIDE: usize = MAX_FRAME + 2
 
 export struct Stream
@@ -18,6 +19,8 @@ export struct Stream
 	start: usize
 	prefix: usize
 	got: usize
+	drops: u64
+	writable: bool
 	header: [2]u8
 	rx: [MAX_FRAME]u8
 	out: [QUEUE * FRAME_STRIDE]u8
@@ -126,6 +129,31 @@ end
 export function send(s: *Stream, data: *const u8, n: usize): bool
 	if not put(s, data, n) then return false end
 	return flush(s)
+end
+
+// Data is best effort when congested; reserve headroom so control/handshakes still succeed.
+export const DATA_LIMIT: usize = QUEUE - 4
+
+export function send_data(s: *Stream, data: *const u8, n: usize): bool
+	if s.fd < 0 then return false end
+	if n == 0 or n > MAX_FRAME then return false end
+	if s.used >= DATA_LIMIT then
+		if not flush(s) then return false end
+		if s.used >= DATA_LIMIT then
+			s.drops += 1
+			return true
+		end
+	end
+	return send(s, data, n)
+end
+
+export function watch(s: *Stream, loop: *poll.Poller, tag: u64)
+	if loop == nil or s.fd < 0 then return end
+	local want = s.used > 0
+	if want == s.writable then return end
+	local flags: u32 = poll.POLL_READ
+	if want then flags |= poll.POLL_WRITE end
+	if poll.modify(loop, s.fd, flags, tag) >= 0 then s.writable = want end
 end
 
 // Returns one whole frame per call; the caller owns its copy until the next read.

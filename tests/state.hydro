@@ -198,6 +198,7 @@ export function run(): i64
 	if state.approve(&s, 1) ~= state.OK then return 69 end
 	if state.approve(&s, 5) ~= state.OK then return 70 end
 	if state.issue_pair(&s, 5, 200, 2000, &m) ~= state.ERR_VISIBLE then return 71 end
+	if state.can_relay(&s, 5, 200) or state.can_relay(&s, 200, 5) then return 230 end
 	if state.approve(&s, 200) ~= state.OK then return 72 end
 	if state.approve(&s, LAST_SLOT) ~= state.OK then return 73 end
 
@@ -222,7 +223,9 @@ export function run(): i64
 	// The reverse direction needs its own grant, and dials because 200 > 5.
 	if state.issue_pair(&s, 200, 5, 3000, &m) ~= state.ERR_VISIBLE then return 89 end
 	if not _is_zero(&m as *const u8, sizeof(maps.Map)) then return 90 end
+	if state.can_relay(&s, 5, 200) then return 231 end
 	if state.grant(&s, 200, 5) ~= state.OK then return 91 end
+	if not state.can_relay(&s, 5, 200) or not state.can_relay(&s, 200, 5) or state.can_relay(&s, 5, 5) or state.can_relay(&s, 5, state.SLOTS) then return 232 end
 	if state.issue_pair(&s, 200, 5, 3000, &m) ~= state.OK then return 92 end
 	if not m.dial or m.version ~= s.version or m.expires ~= 3000 then return 93 end
 	if not _octets(&m.ours, 10, 10, 0, 201) then return 94 end
@@ -267,6 +270,7 @@ export function run(): i64
 	if state.issue_pair(&s, 5, 200, 2000, &m) ~= state.OK then return 128 end
 	if state.issue_pair(&s, 0, LAST_SLOT, 2000, &m) ~= state.OK then return 129 end
 	if state.revoke(&s, 200, 5) ~= state.OK then return 130 end
+	if state.can_relay(&s, 5, 200) or state.can_relay(&s, 200, 5) then return 233 end
 	if state.issue_pair(&s, 200, 5, 2000, &m) ~= state.ERR_VISIBLE then return 131 end
 	if s.version ~= v + 2 then return 132 end
 

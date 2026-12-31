@@ -4,6 +4,7 @@ import "std/mem.asm" as mem
 import "std/str.asm" as strings
 import "std/os/fs.asm" as osfs
 import "std/os/poll.asm" as poll
+import "std/os/vm.asm" as vm
 import "std/os/time.asm" as clock
 import "std/net/udp.asm" as udp
 import "std/os/net.asm" as net
@@ -109,6 +110,16 @@ end
 
 region text
 
+export function create(): *Hub
+	return vm.alloc_rw(sizeof(Hub)) as *Hub
+end
+
+export function release(hub: *Hub)
+	if hub == nil then return end
+	mem.secure_zero(hub as *u8, sizeof(Hub))
+	vm.free(hub as *u8, sizeof(Hub))
+end
+
 function _allow(b: *Budget, now: u64, period: u64, limit: usize): bool
 	if now >= b.reset then
 		b.reset = now + period
@@ -177,12 +188,24 @@ function _close_tcp(hub: *Hub, idx: usize)
 	conn.slot = state.SLOTS
 end
 
-function _send_client(hub: *Hub, c: *Client, buf: *const u8, n: i64): bool
+function _tcp_writable(hub: *Hub, idx: usize)
+	if idx >= TCP_SLOTS then return end
+	local conn = &hub.connections[idx]
+	tcp.watch(&conn.stream, hub.loop, TCP_POLL + (idx as u64))
+end
+
+function _send_client(hub: *Hub, c: *Client, buf: *const u8, n: i64, data: bool): bool
 	if n <= 0 then return false end
 	if c.tcp > 0 then
 		local idx = c.tcp - 1
-		if idx < TCP_SLOTS and not tcp.send(&hub.connections[idx].stream, buf, n as usize) then _close_tcp(hub, idx) end
-		return idx < TCP_SLOTS and hub.connections[idx].stream.fd >= 0
+		if idx >= TCP_SLOTS then return false end
+		local stream = &hub.connections[idx].stream
+		local ok = false
+		if data then ok = tcp.send_data(stream, buf, n as usize)
+		else ok = tcp.send(stream, buf, n as usize) end
+		if not ok then _close_tcp(hub, idx); return false end
+		_tcp_writable(hub, idx)
+		return true
 	end
 	return _send_raw(hub, &c.endpoint, buf, n)
 end
@@ -208,8 +231,9 @@ function _send_raw(hub: *Hub, dst: *const udp.UdpAddr, buf: *const u8, n: i64): 
 	if n <= 0 then return false end
 	local idx = _tcp_index(dst)
 	if idx < TCP_SLOTS then
-		if not tcp.send(&hub.connections[idx].stream, buf, n as usize) then _close_tcp(hub, idx) end
-		return idx < TCP_SLOTS and hub.connections[idx].stream.fd >= 0
+		if not tcp.send(&hub.connections[idx].stream, buf, n as usize) then _close_tcp(hub, idx); return false end
+		_tcp_writable(hub, idx)
+		return true
 	end
 	return udp.send_to(&hub.socket, dst, buf, n as usize) == (n as isize)
 end
@@ -269,7 +293,7 @@ function _tick_all(hub: *Hub, now: u64)
 				mem.zero(&c.pending_endpoint as *u8, sizeof(udp.UdpAddr))
 			end
 			if n > 0 and c.connected then
-				_send_client(hub, c, &hub.tx[0], n)
+				_send_client(hub, c, &hub.tx[0], n, false)
 			end
 		end
 		i += 1
@@ -548,7 +572,7 @@ function _handle_map_request(hub: *Hub, now: u64, source: usize)
 	mem.copy(&resp[MAP_REQ_SIZE], &m as *const u8, sizeof(maps.Map))
 	local c = &hub.clients[source]
 	local sealed = transport.seal(&c.link.current, &resp[0], MAP_REQ_SIZE + sizeof(maps.Map), &hub.tx[0], transport.MTU)
-	if _send_client(hub, c, &hub.tx[0], sealed) then
+	if _send_client(hub, c, &hub.tx[0], sealed, false) then
 		c.link.keepalive = now + KEEPALIVE_MS
 	end
 end
@@ -576,7 +600,7 @@ function _handle_version(hub: *Hub, now: u64, source: usize, plain_len: usize)
 	local n = directory.encode_version(&reply[0], ver.protocol() as u16, hub_ver, strings.len(hub_ver))
 	if n ~= directory.VERSION_MSG_SIZE then return end
 	local sealed = transport.seal(&c.link.current, &reply[0], directory.VERSION_MSG_SIZE, &hub.tx[0], transport.MTU)
-	if sealed > 0 and _send_client(hub, c, &hub.tx[0], sealed) then
+	if sealed > 0 and _send_client(hub, c, &hub.tx[0], sealed, false) then
 		c.link.keepalive = now + KEEPALIVE_MS
 	end
 end
@@ -642,7 +666,7 @@ function _send_dir_page(hub: *Hub, now: u64, source: usize, start_slot: usize, n
 	if n == 0 then return end
 	local c = &hub.clients[source]
 	local sealed = transport.seal(&c.link.current, &page[0], n, &hub.tx[0], transport.MTU)
-	if _send_client(hub, c, &hub.tx[0], sealed) then
+	if _send_client(hub, c, &hub.tx[0], sealed, false) then
 		c.link.keepalive = now + KEEPALIVE_MS
 	end
 end
@@ -669,7 +693,7 @@ function _roster(hub: *Hub, now: u64, source: usize)
 		i += 1
 	end
 	local n = transport.seal(&c.link.current, &reply[0], 48, &hub.tx[0], transport.MTU)
-	_send_client(hub, c, &hub.tx[0], n)
+	_send_client(hub, c, &hub.tx[0], n, false)
 	_send_dir_page(hub, now, source, 0, &nonce[0])
 end
 
@@ -689,14 +713,12 @@ function _handle_relay(hub: *Hub, now: u64, source: usize, plain_len: usize)
 		pad += 1
 	end
 	if not _is_connected(&hub.clients[target], now) then return end
-	local tmp: maps.Map
-	if state.issue_pair(&hub.state, source, target, 1, &tmp) ~= state.OK then return end
-	if state.issue_pair(&hub.state, target, source, 1, &tmp) ~= state.OK then return end
+	if not state.can_relay(&hub.state, source, target) then return end
 	hub.plain[0] = MSG_RELAY
 	hub.plain[1] = source as u8
 	local dst = &hub.clients[target]
 	local sealed = transport.seal(&dst.link.current, &hub.plain[0], RELAY_HEADER + inner_len, &hub.tx[0], transport.MTU)
-	if sealed > 0 and _send_client(hub, dst, &hub.tx[0], sealed) then
+	if sealed > 0 and _send_client(hub, dst, &hub.tx[0], sealed, true) then
 		dst.link.keepalive = now + KEEPALIVE_MS
 	end
 end
@@ -896,8 +918,10 @@ function _accept_tcp(hub: *Hub, now: u64)
 	end
 end
 
-function _read_tcp(hub: *Hub, idx: usize, now: u64)
+function _read_tcp(hub: *Hub, idx: usize, now: u64, events: u32)
 	local conn = &hub.connections[idx]
+	if (events & poll.POLL_WRITE) ~= 0 and not tcp.flush(&conn.stream) then _close_tcp(hub, idx); return end
+	if (events & (poll.POLL_READ | poll.POLL_ERR | poll.POLL_HUP)) == 0 then _tcp_writable(hub, idx); return end
 	local origin: udp.UdpAddr
 	_tcp_origin(idx, &origin)
 	local count: usize = 0
@@ -913,6 +937,7 @@ function _read_tcp(hub: *Hub, idx: usize, now: u64)
 		count += 1
 	end
 	if not tcp.flush(&conn.stream) then _close_tcp(hub, idx) end
+	_tcp_writable(hub, idx)
 end
 
 function close_listener(hub: *Hub)
@@ -927,12 +952,12 @@ export function run(bind_text: *const u8, tcp_text: *const u8): i64
 	if not udp.addr_parse(bind_text, strings.len(bind_text), &bind) or bind.port == 0 then
 		return cli.fail("invalid UDP bind address\n")
 	end
-	local hub: Hub
-	mem.zero(&hub as *u8, sizeof(Hub))
+	local hub = create()
+	if hub == nil then return cli.fail("cannot allocate hub\n") end
 	hub.listener = -1
 	local idx: usize = 0
 	while idx < TCP_SLOTS do tcp.init(&hub.connections[idx].stream); hub.connections[idx].slot = state.SLOTS; idx += 1 end
-	defer mem.secure_zero(&hub as *u8, sizeof(Hub))
+	defer release(hub)
 	if not cli.read_key(&hub.private_key[0]) or not x25519.pubkey(&hub.public_key[0], &hub.private_key[0]) then
 		return cli.fail("invalid hub private key on stdin\n")
 	end
@@ -940,7 +965,7 @@ export function run(bind_text: *const u8, tcp_text: *const u8): i64
 	if now_rt == 0 then return cli.fail("invalid system clock\n") end
 	if not store.load(&hub.state, false) then return cli.fail("cannot load road.db\n") end
 	hub.checked = now_rt
-	_sync_slots(&hub)
+	_sync_slots(hub)
 	if bind.family == udp.AF_IPV6 and udp.open_dual(&hub.socket) < 0 then return cli.fail("UDP bind failed\n") end
 	if udp.bind_addr(&hub.socket, &bind) < 0 then return cli.fail("UDP bind failed\n") end
 	defer udp.close(&hub.socket)
@@ -956,22 +981,23 @@ export function run(bind_text: *const u8, tcp_text: *const u8): i64
 		if hub.listener < 0 then return cli.fail("TCP bind failed\n") end
 		if poll.add(&loop, hub.listener, poll.POLL_READ, 2) < 0 then return cli.fail("cannot watch TCP\n") end
 	end
-	defer close_listener(&hub)
+	defer close_listener(hub)
 	if poll.add(&loop, hub.socket.fd as i64, poll.POLL_READ, 1) < 0 then return cli.fail("cannot watch UDP\n") end
 	local events: [32]poll.PollEvent
 	local next_report: u64 = 0
-	_publish_versions(&hub, clock.clock_monotonic_ns() / 1000000)
+	_publish_versions(hub, clock.clock_monotonic_ns() / 1000000)
 	while true do
-		if not _reload(&hub) then return cli.fail("road.db missing, corrupt or rolled back\n") end
+		if not _reload(hub) then return cli.fail("road.db missing, corrupt or rolled back\n") end
 		local now = clock.clock_monotonic_ns() / 1000000
-		_tick_all(&hub, now)
-		_tick_join(&hub, now)
+		_tick_all(hub, now)
+		_tick_join(hub, now)
 		idx = 0
 		while idx < TCP_SLOTS do
 			local conn = &hub.connections[idx]
 			if conn.stream.fd >= 0 then
-				if now >= conn.deadline then _close_tcp(&hub, idx)
-				elseif conn.stream.used > 0 and not tcp.flush(&conn.stream) then _close_tcp(&hub, idx) end
+				if now >= conn.deadline then _close_tcp(hub, idx)
+				elseif conn.stream.used > 0 and not tcp.flush(&conn.stream) then _close_tcp(hub, idx) end
+				_tcp_writable(hub, idx)
 			end
 			idx += 1
 		end
@@ -985,20 +1011,20 @@ export function run(bind_text: *const u8, tcp_text: *const u8): i64
 				i += 1
 			end
 			cli.publish(&report, hub.checked, false)
-			_publish_versions(&hub, now)
+			_publish_versions(hub, now)
 			next_report = now + 5000
 		end
 		local count = poll.wait(&loop, &events[0], 32, POLL_TIMEOUT_MS)
 		if count == -4 then count = 0 end // EINTR
 		if count < 0 then return cli.fail("poll failed\n") end
-		if not _reload(&hub) then return cli.fail("road.db missing, corrupt or rolled back\n") end
+		if not _reload(hub) then return cli.fail("road.db missing, corrupt or rolled back\n") end
 		now = clock.clock_monotonic_ns() / 1000000
 		local event: usize = 0
 		while event < (count as usize) do
 			local id = events[event].user_data
-			if id == 1 then _drain_socket(&hub, now)
-			elseif id == 2 then _accept_tcp(&hub, now)
-			elseif id >= TCP_POLL and id < TCP_POLL + (TCP_SLOTS as u64) then _read_tcp(&hub, (id - TCP_POLL) as usize, now) end
+			if id == 1 then _drain_socket(hub, now)
+			elseif id == 2 then _accept_tcp(hub, now)
+			elseif id >= TCP_POLL and id < TCP_POLL + (TCP_SLOTS as u64) then _read_tcp(hub, (id - TCP_POLL) as usize, now, events[event].events) end
 			event += 1
 		end
 	end

@@ -7,6 +7,7 @@ import "state_tests.asm" as state_tests
 import "std/net/udp.asm" as udp
 import "std/os/net.asm" as net
 import "std/os/poll.asm" as poll
+import "std/os/vm.asm" as vm
 import "link.asm" as link
 import "std/crypto/chacha20_poly1305.asm" as cc
 import "std/mem.asm" as mem
@@ -64,6 +65,7 @@ emit state_tests.text
 emit udp.text
 emit net.text
 emit poll.text
+emit vm.text
 emit link.text
 emit mem.text
 emit strings.text

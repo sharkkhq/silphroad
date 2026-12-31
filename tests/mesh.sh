@@ -327,6 +327,24 @@ PY
 idle_udp
 check_path direct udp
 
+# Keep active traffic flowing through the first direct miss, without a 100ms
+# poll quantization or a second-miss blackhole.
+ip netns exec n0 ping -D -i .02 -w 4 10.10.0.2 > /run/failover.ping 2>&1 &
+failover_pid=$!
+sleep .5
+block_direct
+wait "$failover_pid" || :
+python3 - <<'PY'
+import re
+text = open('/run/failover.ping').read()
+seq = [int(n) for n in re.findall(r'icmp_seq=(\d+)', text)]
+assert len(seq) >= 100 and max(b - a for a, b in zip(seq, seq[1:])) <= 12, text
+PY
+check_path relay udp
+unblock_direct
+wait_mesh 15
+check_path direct udp
+
 # Block only n0's UDP control traffic and all direct peer traffic. n0 must
 # authenticate and relay through TCP, then migrate back when UDP is restored.
 block_direct

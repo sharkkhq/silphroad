@@ -22,8 +22,8 @@ The goal: reach another device by name without knowing how the network works or 
 
 - [ ] **Eliminate unnecessary idle TCP fallback and stale path metrics.** Base UDP-to-TCP fallback on unanswered authenticated probes rather than idle silence, and report active-path RTT/jitter separately from the last direct-path probe so relay routes never display stale direct latency.
 - [ ] **Complete restrictive-network connectivity.** Encrypted TCP relay fallback with automatic UDP return is shipped; still needed: real TLS on TCP 443, relay capability advertisement during enrollment, and enrollment/hub discovery without UDP. Test with UDP completely blocked.
-- [ ] **Sub-250ms active failover and roaming.** Adaptive probing, PMTUD and Linux `rtnetlink` roaming are shipped; still needed: RTT/jitter-aware failure detection, warm relay delivery while revalidating questionable direct paths, redundant relays and visible degraded status.
-- [ ] **Event-driven local discovery and lower idle overhead.** Replace polling chains with immediate local change publication (and eventually a local Unix socket), track active routes instead of scanning all 254 slots, and avoid per-packet map allocations in relay checks.
+- [ ] **Sub-250ms active failover and roaming.** RTT/jitter-aware active failover, warm relay delivery during direct revalidation, PMTUD and Linux `rtnetlink` roaming are shipped; still needed: redundant relays and visible degraded status.
+- [ ] **Event-driven local discovery and lower idle overhead.** Local path changes publish immediately, periodic route ticks track active routes and relay checks avoid per-packet map allocations; still needed: event-driven service offer publication and eventually a local Unix socket.
 - [ ] **IPv6 inside a Road.** IPv6 hub and peer endpoints are shipped; still needed: IPv6 traffic inside a Road.
 - [ ] Negotiate peer capabilities so older clients can be distinguished from unavailable services.
 

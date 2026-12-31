@@ -419,6 +419,14 @@ export function legacy_grants(s: *State, mask: u8): bool
 	return true
 end
 
+// Relay authorization is symmetric and needs no map or expiry allocation.
+export function can_relay(s: *const State, source: usize, target: usize): bool
+	if s == nil or source >= SLOTS or target >= SLOTS or source == target or s.road_id == 0 then return false end
+	return s.slots[source].enrolled and s.slots[target].enrolled and
+		s.slots[source].approved and s.slots[target].approved and
+		_is_granted(s, source, target) and _is_granted(s, target, source)
+end
+
 // Issue the network map for viewer slot toward one peer slot when
 // membership.visible permits the pair with a directed grant. expires is Unix
 // seconds and must be nonzero. Slots are addressed as tunnel IPv4
