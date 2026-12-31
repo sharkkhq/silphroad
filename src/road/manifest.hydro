@@ -6,7 +6,7 @@
 // with its slot, canonical name, node public key and an IPv4 UDP endpoint hint.
 //
 // The owner signs every view directly with RFC 8032 Ed25519 from Sapphire's
-// std/crypto/ed25519.asm. Verifiers pin the 32-byte owner public key out of
+// std/crypto/ed25519.hydro. Verifiers pin the 32-byte owner public key out of
 // band; there is no delegate certificate, parent view, member signature or
 // recursive chain — a view is valid only under the pinned owner key.
 //
@@ -47,10 +47,10 @@
 
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/net/udp.asm" as udp
-import "std/crypto/sha256.asm" as sha
-import "std/crypto/ed25519.asm" as ed25519
+import "std/mem.hydro" as mem
+import "std/net/udp.hydro" as udp
+import "std/crypto/sha256.hydro" as sha
+import "std/crypto/ed25519.hydro" as ed25519
 import "road.asm" as membership
 import "state.asm" as state
 

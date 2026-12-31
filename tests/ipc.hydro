@@ -3,9 +3,9 @@ module_version 0, 1, 0
 import "std/os/linux_proc.asm" as proc
 import "std/os/fs.asm" as osfs
 import "std/os/time.asm" as clock
-import "std/mem.asm" as mem
-import "std/str.asm" as strings
-import "std/fmt.asm" as fmt
+import "std/mem.hydro" as mem
+import "std/str.hydro" as strings
+import "std/fmt.hydro" as fmt
 import "ipc.asm" as ipc
 import "ipv6_tests.asm" as ipv6_tests
 import "tests.asm" as suite

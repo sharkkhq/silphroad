@@ -1,12 +1,12 @@
 module_version 0, 1, 0
 
-import "std/str.asm" as strings
+import "std/str.hydro" as strings
 import "std/os/fs.asm" as osfs
 import "std/os/time.asm" as clock
 import "std/os/poll.asm" as poll
 import "std/crypto/random.asm" as random
-import "std/net/udp.asm" as udp
-import "std/net/stun.asm" as stun
+import "std/net/udp.hydro" as udp
+import "std/net/stun.hydro" as stun
 
 export const OK: i64 = 0
 export const ERR_INVALID: i64 = 1

@@ -6,11 +6,11 @@
 
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/str.asm" as strings
-import "std/json.asm" as json
-import "std/net/udp.asm" as udp
-import "std/enc/codec.asm" as codec
+import "std/mem.hydro" as mem
+import "std/str.hydro" as strings
+import "std/json.hydro" as json
+import "std/net/udp.hydro" as udp
+import "std/enc/codec.hydro" as codec
 
 export struct Fields
 	slot: usize

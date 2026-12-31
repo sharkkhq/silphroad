@@ -1,10 +1,10 @@
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/net/udp.asm" as udp
+import "std/mem.hydro" as mem
+import "std/net/udp.hydro" as udp
 import "std/os/fs.asm" as osfs
 import "std/os/time.asm" as clock
-import "std/hash/crc32.asm" as crc
+import "std/hash/crc32.hydro" as crc
 import "state.asm" as state
 import "map.asm" as maps
 

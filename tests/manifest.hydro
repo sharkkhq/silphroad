@@ -1,8 +1,8 @@
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/net/udp.asm" as udp
-import "std/crypto/ed25519.asm" as ed25519
+import "std/mem.hydro" as mem
+import "std/net/udp.hydro" as udp
+import "std/crypto/ed25519.hydro" as ed25519
 import "manifest.asm" as manifest
 import "state.asm" as state
 

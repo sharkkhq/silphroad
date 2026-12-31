@@ -1,7 +1,7 @@
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/net/udp.asm" as udp
+import "std/mem.hydro" as mem
+import "std/net/udp.hydro" as udp
 import "std/os/poll.asm" as poll
 import "std/os/fs.asm" as osfs
 import "mesh.asm" as mesh
@@ -10,7 +10,7 @@ import "state.asm" as state
 import "transport.asm" as transport
 import "peer.asm" as peer
 import "cli.asm" as cli
-import "std/crypto/x25519.asm" as x25519
+import "std/crypto/x25519.hydro" as x25519
 import "relay_tcp.asm" as tcp
 import "std/os/net.asm" as net
 

@@ -1,7 +1,7 @@
 module_version 0, 1, 0
 
 import "ipv6.asm" as ipv6
-import "std/str.asm" as strings
+import "std/str.hydro" as strings
 
 region text
 

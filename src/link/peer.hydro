@@ -1,7 +1,7 @@
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/crypto/noise_ikpsk2.asm" as noise
+import "std/mem.hydro" as mem
+import "std/crypto/noise_ikpsk2.hydro" as noise
 import "std/crypto/random.asm" as random
 import "std/os/time.asm" as clock
 import "transport.asm" as transport

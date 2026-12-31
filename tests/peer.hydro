@@ -1,7 +1,7 @@
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/crypto/x25519.asm" as x25519
+import "std/mem.hydro" as mem
+import "std/crypto/x25519.hydro" as x25519
 import "peer.asm" as peer
 import "transport.asm" as transport
 

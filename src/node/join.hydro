@@ -8,18 +8,18 @@
 
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/str.asm" as strings
-import "std/fmt.asm" as fmt
+import "std/mem.hydro" as mem
+import "std/str.hydro" as strings
+import "std/fmt.hydro" as fmt
 import "std/os/fs.asm" as osfs
 import "std/os/poll.asm" as poll
 import "std/os/net.asm" as net
 import "std/os/time.asm" as clock
-import "std/net/udp.asm" as udp
+import "std/net/udp.hydro" as udp
 import "std/crypto/random.asm" as random
-import "std/crypto/ed25519.asm" as ed
-import "std/enc/codec.asm" as codec
-import "std/crypto/x25519.asm" as x25519
+import "std/crypto/ed25519.hydro" as ed
+import "std/enc/codec.hydro" as codec
+import "std/crypto/x25519.hydro" as x25519
 import "cli.asm" as cli
 import "state.asm" as state
 import "peer.asm" as peer

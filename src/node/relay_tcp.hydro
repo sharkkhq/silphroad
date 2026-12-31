@@ -1,22 +1,22 @@
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
+import "std/mem.hydro" as mem
 import "std/os/net.asm" as net
 import "std/os/fs.asm" as osfs
 import "std/os/poll.asm" as poll
-import "std/net/udp.asm" as udp
+import "std/net/udp.hydro" as udp
 import "std/os/time.asm" as clock
 import "std/crypto/random.asm" as random
-import "std/parse/asn1.asm" as asn1
-import "std/crypto/aes_gcm.asm" as aes
-import "std/crypto/p256.asm" as p256
-import "std/crypto/p384.asm" as p384
-import "std/crypto/rsa_verify.asm" as rsa
-import "std/crypto/x509.asm" as x509
-import "std/crypto/csprng.asm" as csprng
-import "std/crypto/pki.asm" as pki
-import "std/net/tls13_record.asm" as rec
-import "std/net/tls13.asm" as tls
+import "std/parse/asn1.hydro" as asn1
+import "std/crypto/aes_gcm.hydro" as aes
+import "std/crypto/p256.hydro" as p256
+import "std/crypto/p384.hydro" as p384
+import "std/crypto/rsa_verify.hydro" as rsa
+import "std/crypto/x509.hydro" as x509
+import "std/crypto/csprng.hydro" as csprng
+import "std/crypto/pki.hydro" as pki
+import "std/net/tls13_record.hydro" as rec
+import "std/net/tls13.hydro" as tls
 import "transport.asm" as transport
 
 export const DEFAULT_PORT: u16 = 443

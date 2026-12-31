@@ -8,8 +8,8 @@
 
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/net/dns.asm" as dns
+import "std/mem.hydro" as mem
+import "std/net/dns.hydro" as dns
 import "directory.asm" as directory
 import "ipv6.asm" as ipv6
 

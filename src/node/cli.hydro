@@ -1,12 +1,12 @@
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
+import "std/mem.hydro" as mem
 import "state.asm" as state
-import "std/str.asm" as strings
+import "std/str.hydro" as strings
 import "std/os/fs.asm" as osfs
 import "std/os/linux.asm" as linux
-import "std/enc/codec.asm" as codec
-import "std/fmt.asm" as fmt
+import "std/enc/codec.hydro" as codec
+import "std/fmt.hydro" as fmt
 
 export struct Telemetry
 	direct_tx: u64

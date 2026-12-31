@@ -1,11 +1,11 @@
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/str.asm" as strings
-import "std/fmt.asm" as fmt
-import "std/json.asm" as json
-import "std/enc/codec.asm" as codec
-import "std/net/udp.asm" as udp
+import "std/mem.hydro" as mem
+import "std/str.hydro" as strings
+import "std/fmt.hydro" as fmt
+import "std/json.hydro" as json
+import "std/enc/codec.hydro" as codec
+import "std/net/udp.hydro" as udp
 import "std/os/fs.asm" as osfs
 import "std/os/linux_proc.asm" as proc
 import "std/os/time.asm" as clock

@@ -2,10 +2,10 @@ module_version 0, 1, 0
 
 import "std/os/fs.asm" as osfs
 import "std/os/tun.asm" as tun
-import "std/net/udp.asm" as udp
-import "std/mem.asm" as mem
-import "std/str.asm" as strings
-import "std/fmt.asm" as fmt
+import "std/net/udp.hydro" as udp
+import "std/mem.hydro" as mem
+import "std/str.hydro" as strings
+import "std/fmt.hydro" as fmt
 import "std/abi/linux.asm" as sys
 import "rtnetlink.asm" as rtnetlink
 import "cli.asm" as cli

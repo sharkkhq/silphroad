@@ -1,7 +1,7 @@
 // Each encrypted snapshot is scoped to one authenticated route, not the hub.
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
+import "std/mem.hydro" as mem
 import "directory.asm" as directory
 import "std/abi/linux.asm" as sys
 import "std/os/fs.asm" as osfs

@@ -1,7 +1,7 @@
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/net/ip.asm" as ip
+import "std/mem.hydro" as mem
+import "std/net/ip.hydro" as ip
 
 region text
 

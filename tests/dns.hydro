@@ -3,8 +3,8 @@
 
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/str.asm" as strings
+import "std/mem.hydro" as mem
+import "std/str.hydro" as strings
 import "dns.asm" as dns
 import "directory.asm" as directory
 

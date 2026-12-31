@@ -1,6 +1,6 @@
 module_version 0, 1, 0
 
-import "std/net/udp.asm" as udp
+import "std/net/udp.hydro" as udp
 import "map.asm" as maps
 
 region text

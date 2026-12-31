@@ -3,8 +3,8 @@
 
 module_version 0, 1, 0
 
-import "std/mem.asm" as mem
-import "std/net/udp.asm" as udp
+import "std/mem.hydro" as mem
+import "std/net/udp.hydro" as udp
 import "map.asm" as maps
 import "state.asm" as state
 
