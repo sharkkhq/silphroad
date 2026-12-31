@@ -260,7 +260,7 @@ function _test_dir_pages(): i64
 	if dir.lookup_name(&small, "", 0, &found_slot) then return 65 end
 	if dir.lookup_name(&small, "alice ", 6, &found_slot) then return 66 end
 
-	// Full 254-slot directory pagination at cap=1248 and tight cap=200.
+	// Full 254-slot directory pagination at full capacity and tight cap=200.
 	local full: dir.Directory
 	dir.clear(&full)
 	local s: usize = 0

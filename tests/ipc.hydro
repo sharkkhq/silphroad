@@ -1,0 +1,124 @@
+module_version 0, 1, 0
+
+import "std/os/linux_proc.asm" as proc
+import "std/os/fs.asm" as osfs
+import "std/os/time.asm" as clock
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/fmt.asm" as fmt
+import "ipc.asm" as ipc
+import "ipv6_tests.asm" as ipv6_tests
+import "tests.asm" as suite
+
+region text
+
+function exercise(s: *ipc.IpcServer, path: *const u8): i64
+	local other: ipc.IpcServer
+	if ipc.open(&other, path) then return 1 end
+	ipc.accept(s)
+	local fd = ipc.stream(path, "events")
+	if fd < 0 then return 2 end
+	defer osfs.close(fd)
+	local one = ipc.stream(path, "events --once\n")
+	if one < 0 then return 3 end
+	defer osfs.close(one)
+	local bad = ipc.stream(path, "not a command")
+	if bad < 0 then return 4 end
+	defer osfs.close(bad)
+	ipc.accept(s)
+	if s.clients[0].state ~= ipc.EVENTS or s.clients[1].state ~= ipc.ONCE or s.clients[2].fd >= 0 then return 5 end
+	local buf: [64]u8
+	ipc.broadcast(s, "{}", 2)
+	if osfs.read(fd, &buf[0], 64) ~= 3 or not mem.eq(&buf[0], "{}\n", 3) then return 6 end
+	if osfs.read(one, &buf[0], 64) ~= -11 then return 7 end
+	ipc.reply_once(s, 1, "[]\n", 3)
+	if osfs.read(one, &buf[0], 64) ~= 3 or not mem.eq(&buf[0], "[]\n", 3) or osfs.read(one, &buf[0], 64) ~= 0 then return 8 end
+	ipc.broadcast(s, "[]\n", 3)
+	if osfs.read(fd, &buf[0], 64) ~= 3 then return 9 end
+	if ipc.query(path, "status", &buf[0], 64, 5) >= 0 then return 10 end
+	ipc.accept(s)
+	ipc.reply_once(s, 1, "{}", 2)
+	if s.clients[1].fd >= 0 then return 11 end
+	local large: [8192]u8
+	mem.zero(&large[0], 8192)
+	local i: usize = 0
+	while i < 1024 and s.clients[0].fd >= 0 do
+		ipc.broadcast(s, &large[0], 8192)
+		i += 1
+	end
+	if s.clients[0].fd >= 0 then return 12 end
+	local clients: [ipc.MAX_CLIENTS + 3]i64
+	i = 0
+	while i < ipc.MAX_CLIENTS + 3 do
+		clients[i] = ipc.stream(path, "events")
+		if clients[i] < 0 then return 23 end
+		i += 1
+		if i == ipc.MAX_CLIENTS then ipc.accept(s) end
+	end
+	ipc.accept(s)
+	i = 0
+	while i < ipc.MAX_CLIENTS + 3 do
+		local n = osfs.read(clients[i], &buf[0], 64)
+		osfs.close(clients[i])
+		if (i < ipc.MAX_CLIENTS) ~= (n == -11) then return 24 end
+		i += 1
+	end
+	return 0
+end
+
+function respond(s: *ipc.IpcServer): i64
+	local end_ns = clock.clock_monotonic_ns() + 2000000000
+	while clock.clock_monotonic_ns() < end_ns do
+		ipc.accept(s)
+		if s.clients[0].state == ipc.STATUS then
+			ipc.reply_once(s, 0, "{\"ok\":1}", 8)
+			return 0
+		end
+		clock.sleep_ns(1000000)
+	end
+	return 1
+end
+
+export function run(): i64
+	local path: [108]u8
+	local env: [2]*const u8
+	env[0] = "SILPHROAD_CONTROL_SOCK=/tmp/override.sock"
+	env[1] = nil
+	if not ipc.default_path(".", &env[0], &path[0], 108) or not strings.eq(&path[0], "/tmp/override.sock") then return 13 end
+	if ipc.default_path(".", &env[0], &path[0], 4) then return 14 end
+	mem.copy(&path[0], "build/.test-ipc-", 16)
+	local n, ok = fmt.u64_dec(&path[16], 20, proc.getpid() as u64)
+	if not ok then return 15 end
+	path[16 + n] = 0
+	local s: ipc.IpcServer
+	if not ipc.open(&s, &path[0]) then return 16 end
+	local result = exercise(&s, &path[0])
+	ipc.close(&s)
+	if result ~= 0 then return result end
+	if osfs.exists(&path[0]) ~= 0 then return 17 end
+	if not ipc.open(&s, &path[0]) then return 18 end
+	osfs.close(s.listen_fd)
+	if not ipc.open(&s, &path[0]) then return 19 end
+	local pid = proc.fork()
+	if pid == 0 then return respond(&s) end
+	defer ipc.close(&s)
+	if pid < 0 then return 20 end
+	local buf: [8]u8
+	local got = ipc.query(&path[0], "status", &buf[0], 8, 2000)
+	local status: i32 = 0
+	if proc.wait4(pid as i32, &status, 0, nil) ~= pid or status ~= 0 then return 21 end
+	if got ~= 8 or not mem.eq(&buf[0], "{\"ok\":1}", 8) then return 22 end
+	return 0
+end
+
+export function main(): i64
+	local rc = suite.main()
+	if rc ~= 0 then return rc end
+	rc = ipv6_tests.run()
+	if rc ~= 0 then return 100 + rc end
+	rc = run()
+	if rc ~= 0 then return 130 + rc end
+	return 0
+end
+
+end

@@ -1,0 +1,349 @@
+module_version 0, 1, 0
+
+import "std/abi/linux.asm" as sys
+import "std/mem.asm" as mem
+import "std/str.asm" as strings
+import "std/os/fs.asm" as osfs
+import "std/os/net.asm" as net
+import "std/os/poll.asm" as poll
+import "std/os/time.asm" as clock
+import "cli.asm" as cli
+
+export const MAX_CLIENTS: usize = 16
+export const READING: u8 = 0
+export const EVENTS: u8 = 1
+export const ONCE: u8 = 2
+export const STATUS: u8 = 3
+
+export struct Client
+	fd: i64
+	state: u8
+	used: usize
+	command: [16]u8
+	deadline: u64
+	watched: bool
+	initial: bool
+end
+
+export struct IpcServer
+	listen_fd: i64
+	clients: [MAX_CLIENTS]Client
+	path: [108]u8
+	inode: u64
+end
+
+region text
+
+function socket(): i64
+	local rc: i64 = 0
+	local kind: i64 = 0x80801 // SOCK_CLOEXEC | SOCK_NONBLOCK | SOCK_STREAM
+	asm portable (in(a = 1 @ abi.arg0, b = kind @ abi.arg1, c = 0 @ abi.arg2), out(rv = rc @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		sys_trap sys.SYS_SOCKET
+	]=]
+	return rc
+end
+
+function bind_socket(fd: i64, addr: *const u8, n: usize): i64
+	local rc: i64 = 0
+	asm portable (in(a = fd @ abi.arg0, b = addr @ abi.arg1, c = n @ abi.arg2), out(rv = rc @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		sys_trap sys.SYS_BIND
+	]=]
+	return rc
+end
+
+function connect_socket(fd: i64, addr: *const u8, n: usize): i64
+	local rc: i64 = 0
+	asm portable (in(a = fd @ abi.arg0, b = addr @ abi.arg1, c = n @ abi.arg2), out(rv = rc @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		sys_trap sys.SYS_CONNECT
+	]=]
+	return rc
+end
+
+function listen(fd: i64): i64
+	local rc: i64 = 0
+	asm portable (in(a = fd @ abi.arg0, b = MAX_CLIENTS @ abi.arg1), out(rv = rc @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		sys_trap sys.SYS_LISTEN
+	]=]
+	return rc
+end
+
+function accept_fd(fd: i64): i64
+	local rc: i64 = 0
+	local flags: i64 = 0x80800 // SOCK_CLOEXEC | SOCK_NONBLOCK
+	asm portable (in(a = fd @ abi.arg0, b = 0 @ abi.arg1, c = 0 @ abi.arg2, d = flags @ abi.arg3), out(rv = rc @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			mov r10, @d
+			sys_trap sys.SYS_ACCEPT4
+		elseif_arch aarch64
+			sys_trap sys.SYS_ACCEPT4
+		end
+	]=]
+	return rc
+end
+
+function private_mode(path: *const u8): bool
+	local rc: i64 = 0
+	asm portable (in(a = -100 @ abi.arg0, b = path @ abi.arg1, c = 0x180 @ abi.arg2), out(rv = rc @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			sys_trap 268
+		elseif_arch aarch64
+			sys_trap 53
+		end
+	]=]
+	return rc == 0
+end
+
+// Never unlink a regular file, symlink, or a replacement socket on shutdown.
+function socket_inode(path: *const u8): u64
+	local info: [32]u64
+	local buf = &info[0]
+	local rc: i64 = 0
+	asm portable (in(a = -100 @ abi.arg0, b = path @ abi.arg1, c = 0x100 @ abi.arg2, e = buf @ abi.arg3), out(rv = rc @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			mov r8, @e
+			movi r10, 0x101
+		elseif_arch aarch64
+			mov x4, @e
+			movi x3, 0x101
+		end
+		sys_trap sys.SYS_STATX
+	]=]
+	local mode = &info[3] as *u16
+	if rc ~= 0 or (mode[2] & 0xf000) ~= 0xc000 then return 0 end
+	return info[4]
+end
+
+function address(path: *const u8, addr: *u8): usize
+	if path == nil then return 0 end
+	local n = strings.len(path)
+	if n == 0 or n >= 108 then return 0 end
+	addr[0] = 1
+	addr[1] = 0
+	mem.copy(&addr[2], path, n + 1)
+	return n + 3
+end
+
+export function default_path(state_dir: *const u8, envp: **const u8, out: *u8, cap: usize): bool
+	if out == nil then return false end
+	local path = cli.getenv(envp, "SILPHROAD_CONTROL_SOCK")
+	local suffix: *const u8 = ""
+	if path == nil or path[0] == 0 then
+		if osfs.is_dir("/run/silphroad-client") == 1 then
+			path = "/run/silphroad-client/control.sock"
+		else
+			if state_dir == nil or state_dir[0] == 0 then return false end
+			path = state_dir
+			suffix = "/.control.sock"
+			if path[strings.len(path) - 1] == 47 then suffix = ".control.sock" end
+		end
+	end
+	local n = strings.len(path)
+	local m = strings.len(suffix)
+	if n + m >= cap or n + m >= 108 then return false end
+	mem.copy(out, path, n)
+	mem.copy(&out[n], suffix, m + 1)
+	return true
+end
+
+function drop(c: *Client)
+	if c.fd >= 0 then osfs.close(c.fd) end
+	c.fd = -1
+	c.used = 0
+	c.state = READING
+	c.watched = false
+	c.initial = false
+end
+
+export function close(s: *IpcServer)
+	if s == nil or s.inode == 0 then return end
+	local i: usize = 0
+	while i < MAX_CLIENTS do
+		drop(&s.clients[i])
+		i += 1
+	end
+	if socket_inode(&s.path[0]) == s.inode then osfs.unlink(&s.path[0]) end
+	osfs.close(s.listen_fd)
+	s.listen_fd = -1
+	s.inode = 0
+end
+
+export function open(s: *IpcServer, path: *const u8): bool
+	if s == nil then return false end
+	mem.zero(s as *u8, sizeof(IpcServer))
+	s.listen_fd = -1
+	local i: usize = 0
+	while i < MAX_CLIENTS do
+		s.clients[i].fd = -1
+		i += 1
+	end
+	local addr: [110]u8
+	local n = address(path, &addr[0])
+	if n == 0 then return false end
+	local fd = socket()
+	if fd < 0 then return false end
+	local rc = bind_socket(fd, &addr[0], n)
+	if rc == -98 then
+		local inode = socket_inode(path)
+		if inode ~= 0 and connect_socket(fd, &addr[0], n) == -111 and socket_inode(path) == inode and osfs.unlink(path) == 0 then
+			rc = bind_socket(fd, &addr[0], n)
+		end
+	end
+	if rc ~= 0 then osfs.close(fd); return false end
+	s.inode = socket_inode(path)
+	if s.inode == 0 or not private_mode(path) or listen(fd) ~= 0 then
+		osfs.close(fd)
+		if s.inode ~= 0 and socket_inode(path) == s.inode then osfs.unlink(path) end
+		s.inode = 0
+		return false
+	end
+	mem.copy(&s.path[0], path, n - 2)
+	s.listen_fd = fd
+	return true
+end
+
+function read_command(c: *Client, now: u64)
+	if c.state == READING and now >= c.deadline then drop(c); return end
+	local n = osfs.read(c.fd, &c.command[c.used], 16 - c.used)
+	if n == -11 or n == -4 then return end
+	if n <= 0 or c.state ~= READING then drop(c); return end
+	local i = c.used
+	c.used += n as usize
+	while i < c.used do
+		if c.command[i] == 0 then drop(c); return end
+		if c.command[i] == 10 then
+			c.command[i] = 0
+			if strings.eq(&c.command[0], "events") then c.state = EVENTS; c.initial = true
+			elseif strings.eq(&c.command[0], "events --once") then c.state = ONCE
+			elseif strings.eq(&c.command[0], "status") then c.state = STATUS
+			else drop(c) end
+			return
+		end
+		i += 1
+	end
+	if c.used == 16 then drop(c) end
+end
+
+// Call on listener/client readability and on ticks to expire partial lines.
+export function accept(s: *IpcServer)
+	if s == nil or s.inode == 0 then return end
+	local now = clock.clock_monotonic_ns()
+	local i: usize = 0
+	local pending = true
+	while i < MAX_CLIENTS do
+		local c = &s.clients[i]
+		if c.fd < 0 and pending then
+			local fd = accept_fd(s.listen_fd)
+			if fd < 0 then pending = false
+			else
+				c.fd = fd
+				c.deadline = now + 5000000000
+			end
+		end
+		if c.fd >= 0 then read_command(c, now) end
+		i += 1
+	end
+	while pending do
+		local extra = accept_fd(s.listen_fd)
+		if extra < 0 then break end
+		osfs.close(extra)
+	end
+end
+
+function send_bytes(fd: i64, data: *const u8, len: usize): bool
+	local sent: usize = 0
+	local attempts: usize = 0
+	while sent < len and attempts < 8 do
+		attempts += 1
+		local n = net.send_some(fd, &data[sent], len - sent)
+		if n == -4 or n == -11 then continue end
+		if n <= 0 then return false end
+		sent += n as usize
+	end
+	return sent == len
+end
+
+function send_line(fd: i64, data: *const u8, len: usize): bool
+	if data == nil or len == 0 or not send_bytes(fd, data, len) then return false end
+	return data[len - 1] == 10 or send_bytes(fd, "\n", 1)
+end
+
+export function send_event(c: *Client, json: *const u8, len: usize)
+	c.initial = false
+	if not send_line(c.fd, json, len) then drop(c) end
+end
+
+export function broadcast(s: *IpcServer, json: *const u8, len: usize)
+	local i: usize = 0
+	while i < MAX_CLIENTS do
+		local c = &s.clients[i]
+		if c.state == EVENTS then send_event(c, json, len) end
+		i += 1
+	end
+end
+
+export function reply_once(s: *IpcServer, client_idx: usize, json: *const u8, len: usize)
+	if client_idx >= MAX_CLIENTS then return end
+	local c = &s.clients[client_idx]
+	if c.state ~= ONCE and c.state ~= STATUS then return end
+	send_line(c.fd, json, len)
+	drop(c)
+end
+
+// Returns a nonblocking descriptor owned by the caller.
+export function stream(path: *const u8, cmd: *const u8): i64
+	local addr: [110]u8
+	local n = address(path, &addr[0])
+	if n == 0 or cmd == nil then return -1 end
+	local fd = socket()
+	if fd < 0 then return fd end
+	if connect_socket(fd, &addr[0], n) ~= 0 or not send_line(fd, cmd, strings.len(cmd)) then
+		osfs.close(fd)
+		return -1
+	end
+	return fd
+end
+
+// Count excludes LF. A full buffer is valid only if followed by LF or EOF.
+export function query(path: *const u8, cmd: *const u8, out: *u8, cap: usize, timeout_ms: i64): i64
+	if out == nil or cap == 0 or timeout_ms < 0 then return -1 end
+	local start = clock.clock_monotonic_ns() / 1000000
+	local fd = stream(path, cmd)
+	if fd < 0 then return fd end
+	defer osfs.close(fd)
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then return -1 end
+	defer poll.close(&loop)
+	if poll.add(&loop, fd, poll.POLL_READ, 1) < 0 then return -1 end
+	local used: usize = 0
+	local ev: poll.PollEvent
+	local tail: u8 = 0
+	while true do
+		local elapsed = clock.clock_monotonic_ns() / 1000000 - start
+		if elapsed > (timeout_ms as u64) then return -1 end
+		local left = (timeout_ms as u64) - elapsed
+		if left > 2147483647 then left = 2147483647 end
+		local ready = poll.wait(&loop, &ev, 1, left as i32)
+		if ready == -4 then continue end
+		if ready <= 0 then return -1 end
+		local n: isize = 0
+		if used == cap then n = osfs.read(fd, &tail, 1)
+		else n = osfs.read(fd, &out[used], cap - used) end
+		if n == -4 or n == -11 then continue end
+		if n < 0 then return -1 end
+		if n == 0 then
+			if used == 0 then return -1 end
+			return used as i64
+		end
+		if used == cap then
+			if tail == 10 then return used as i64 end
+			return -1
+		end
+		local end_pos = used + (n as usize)
+		while used < end_pos do
+			if out[used] == 10 then return used as i64 end
+			used += 1
+		end
+	end
+end
+
+end

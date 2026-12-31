@@ -10,6 +10,9 @@ import "std/os/fs.asm" as osfs
 import "std/os/linux_proc.asm" as proc
 import "std/os/time.asm" as clock
 import "std/abi/linux.asm" as sys
+import "std/os/poll.asm" as poll
+import "transport.asm" as transport
+import "ipc.asm" as ipc
 import "cli.asm" as cli
 import "state.asm" as state
 import "services.asm" as offers
@@ -25,7 +28,11 @@ struct Labels
 	len: usize
 end
 
+export const SNAPSHOT_CAP: usize = 262144
+
 struct JsonSink
+	out: *u8
+	length: usize
 	buf: [4096]u8
 	used: usize
 	err: bool
@@ -118,9 +125,11 @@ function _read_presence(path: *const u8, p: *cli.Presence): bool
 	if now >= p.until_sec or p.until_sec > now + 12 or flag[0] > 1 then return false end
 	local i: usize = 0
 	while i < state.SLOTS do
-		if p.peers[i] > 2 or p.hub_transport > 1 or p.path_mtu[i] > 1200 then return false end
+		if p.peers[i] > 2 or p.hub_transport > 1 or p.path_mtu[i] > transport.MAX_PAYLOAD - 48 or p.peer_caps_known[i] > 1 then return false end
 		i += 1
 	end
+	local backup = &p.hub_backup as *u8
+	if backup[0] > 1 or p.active_hub_len >= 64 or p.backup_hub_len >= 64 then return false end
 	return true
 end
 
@@ -182,6 +191,28 @@ function _find_peer_name(buf: *const u8, len: usize, target_slot: usize, out_ptr
 	return false
 end
 
+function _human_hubs(p: *const cli.Presence)
+	if p.active_hub_len > 0 then
+		cli.print("Active hub: ")
+		osfs.write(1, &p.active_hub[0], p.active_hub_len as usize)
+		cli.print("\n")
+	end
+	if p.backup_hub_len > 0 then
+		cli.print("Backup hub: ")
+		osfs.write(1, &p.backup_hub[0], p.backup_hub_len as usize)
+		cli.print("\n")
+	end
+	local reason = cli.degraded(p)
+	if p.active_hub_len > 0 and reason ~= cli.DEG_NONE then
+		cli.print("Degraded: ")
+		if reason == cli.DEG_BACKUP then cli.print("backup_hub")
+		elseif reason == cli.DEG_TCP then cli.print("tcp_fallback")
+		elseif reason == cli.DEG_UNREACHABLE then cli.print("hub_unreachable")
+		else cli.print("relay_fallback") end
+		cli.print("\n")
+	end
+end
+
 export function connections(): i64
 	local p: cli.Presence
 	if not _presence(&p) then return cli.fail("No recent connection report.\n") end
@@ -218,6 +249,7 @@ export function connections(): i64
 	else
 		cli.print("Hub: Reconnecting\n")
 	end
+	_human_hubs(&p)
 	_print_dns_status()
 	local pbuf: [24576]u8
 	local plen_raw = osfs.read_file_buf("peers", &pbuf[0], 24576)
@@ -340,6 +372,8 @@ function _select_road(): i64
 end
 
 function _sink_init(s: *JsonSink)
+	s.out = nil
+	s.length = 0
 	s.used = 0
 	s.err = false
 end
@@ -362,6 +396,12 @@ end
 
 function _sink_bytes(s: *JsonSink, src: *const u8, len: usize)
 	if s.err or len == 0 then return end
+	if s.out ~= nil then
+		if len > SNAPSHOT_CAP - s.length then s.err = true; return end
+		mem.copy(&s.out[s.length], src, len)
+		s.length += len
+		return
+	end
 	if s.used + len > 4096 then
 		if not _sink_flush(s) then return end
 		if len > 4096 then
@@ -384,6 +424,7 @@ end
 
 function _sink_byte(s: *JsonSink, b: u8)
 	if s.err then return end
+	if s.out ~= nil then _sink_bytes(s, &b, 1); return end
 	if s.used >= 4096 then
 		if not _sink_flush(s) then return end
 	end
@@ -462,7 +503,7 @@ function _read_report(path: *const u8, p: *cli.Presence): bool
 	end
 	defer osfs.close(fd)
 	local size = osfs.handle_size(fd) as usize
-	if size == cli.PRESENCE_BASE or size == cli.PRESENCE_PHASE1 or size == cli.PRESENCE_PHASE2 then
+	if size == cli.PRESENCE_BASE or size == cli.PRESENCE_PHASE1 or size == cli.PRESENCE_PHASE2 or size == cli.PRESENCE_PHASE3 then
 		mem.zero(&dst[size], sizeof(cli.Presence) - size)
 	elseif size ~= sizeof(cli.Presence) then
 		cli.fail("invalid connection report size\n")
@@ -752,6 +793,25 @@ export function summary(): i64
 	local sink: JsonSink
 	_sink_init(&sink)
 	if p.connected then _sink_lit(&sink, "Hub: Connected\n") else _sink_lit(&sink, "Hub: Reconnecting\n") end
+	if p.active_hub_len > 0 then
+		_sink_lit(&sink, "Active hub: ")
+		_sink_bytes(&sink, &p.active_hub[0], p.active_hub_len as usize)
+		_sink_byte(&sink, 10)
+	end
+	if p.backup_hub_len > 0 then
+		_sink_lit(&sink, "Backup hub: ")
+		_sink_bytes(&sink, &p.backup_hub[0], p.backup_hub_len as usize)
+		_sink_byte(&sink, 10)
+	end
+	local reason = cli.degraded(&p)
+	if p.active_hub_len > 0 and reason ~= cli.DEG_NONE then
+		_sink_lit(&sink, "Degraded: ")
+		if reason == cli.DEG_BACKUP then _sink_lit(&sink, "backup_hub")
+		elseif reason == cli.DEG_TCP then _sink_lit(&sink, "tcp_fallback")
+		elseif reason == cli.DEG_UNREACHABLE then _sink_lit(&sink, "hub_unreachable")
+		else _sink_lit(&sink, "relay_fallback") end
+		_sink_byte(&sink, 10)
+	end
 	local own = _identity(nil)
 	local online: u64 = 0
 	local total: u64 = 0
@@ -897,6 +957,33 @@ function _path_details(sink: *JsonSink, p: *const cli.Presence, i: usize, now: u
 	end
 end
 
+function _degraded_reason(sink: *JsonSink, reason: u8)
+	if reason == cli.DEG_BACKUP then _sink_lit(sink, "\"backup_hub\"")
+	elseif reason == cli.DEG_TCP then _sink_lit(sink, "\"tcp_fallback\"")
+	elseif reason == cli.DEG_UNREACHABLE then _sink_lit(sink, "\"hub_unreachable\"")
+	elseif reason == cli.DEG_RELAY then _sink_lit(sink, "\"relay_fallback\"")
+	else _sink_lit(sink, "\"\"") end
+end
+
+function _caps(sink: *JsonSink, caps: u32)
+	_sink_byte(sink, 91)
+	local first = true
+	local i: usize = 0
+	while i < 5 do
+		if (caps & ((1 as u32) << (i as u32))) ~= 0 then
+			if not first then _sink_byte(sink, 44) end
+			first = false
+			if i == 0 then _sink_lit(sink, "\"services\"")
+			elseif i == 1 then _sink_lit(sink, "\"ping\"")
+			elseif i == 2 then _sink_lit(sink, "\"tcp_relay\"")
+			elseif i == 3 then _sink_lit(sink, "\"ipv6_inner\"")
+			else _sink_lit(sink, "\"backup_hub\"") end
+		end
+		i += 1
+	end
+	_sink_byte(sink, 93)
+end
+
 function _status(sink: *JsonSink, p: *cli.Presence, fresh: bool, event: bool)
 	local now = clock.clock_monotonic_ns() / 1000000
 	local c_ver: directory.VersionEntry
@@ -928,6 +1015,16 @@ function _status(sink: *JsonSink, p: *cli.Presence, fresh: bool, event: bool)
 	if fresh and p.hub_transport == 1 then _sink_lit(sink, "\"tcp\"") else _sink_lit(sink, "\"udp\"") end
 	_sink_lit(sink, ",\"presence_fresh\":")
 	_sink_bool(sink, fresh)
+	local degraded: u8 = cli.DEG_NONE
+	if fresh then degraded = cli.degraded(p) end
+	_sink_lit(sink, ",\"degraded\":")
+	_sink_bool(sink, degraded ~= cli.DEG_NONE)
+	_sink_lit(sink, ",\"degraded_reason\":")
+	_degraded_reason(sink, degraded)
+	_sink_lit(sink, ",\"active_hub\":")
+	if fresh and p.active_hub_len > 0 then _sink_string(sink, &p.active_hub[0], p.active_hub_len as usize) else _sink_null(sink) end
+	_sink_lit(sink, ",\"backup_hub\":")
+	if fresh and p.backup_hub_len > 0 then _sink_string(sink, &p.backup_hub[0], p.backup_hub_len as usize) else _sink_null(sink) end
 	_sink_lit(sink, ",\"dns\":")
 	_dns_json(sink, fresh)
 	_sink_lit(sink, ",\"peers\":[")
@@ -955,6 +1052,15 @@ function _status(sink: *JsonSink, p: *cli.Presence, fresh: bool, event: bool)
 				end
 				_sink_lit(sink, ",\"path\":")
 				if p.peers[i] == 2 then _sink_lit(sink, "\"direct\"") else _sink_lit(sink, "\"relay\"") end
+				local peer_degraded = cli.peer_degraded(p, i)
+				_sink_lit(sink, ",\"degraded\":")
+				_sink_bool(sink, peer_degraded ~= cli.DEG_NONE)
+				_sink_lit(sink, ",\"degraded_reason\":")
+				_degraded_reason(sink, peer_degraded)
+				_sink_lit(sink, ",\"capabilities_known\":")
+				_sink_bool(sink, p.peer_caps_known[i] ~= 0)
+				_sink_lit(sink, ",\"capabilities\":")
+				if p.peer_caps_known[i] ~= 0 then _caps(sink, p.peer_caps[i]) else _caps(sink, 0) end
 				if p.path_mtu[i] ~= 0 then
 					_sink_lit(sink, ",\"path_mtu\":")
 					_sink_u64(sink, p.path_mtu[i] as u64)
@@ -970,9 +1076,10 @@ function _status(sink: *JsonSink, p: *cli.Presence, fresh: bool, event: bool)
 	if fresh then _metrics(sink, &p.metrics) end
 end
 
-function _snapshot(status: bool, services: bool, p: *cli.Presence, fresh: bool): i64
+function _snapshot(status: bool, services: bool, p: *cli.Presence, fresh: bool, out: *u8): i64
 	local sink: JsonSink
 	_sink_init(&sink)
+	sink.out = out
 	local fd: i64 = -2
 	local first = true
 	if services then
@@ -997,7 +1104,14 @@ function _snapshot(status: bool, services: bool, p: *cli.Presence, fresh: bool):
 		_sink_byte(&sink, 93)
 	end
 	_sink_lit(&sink, "}\n")
+	if out ~= nil and not sink.err then return sink.length as i64 end
 	return _sink_finish(&sink)
+end
+
+export function format_snapshot(p: *cli.Presence, event: bool, out: *u8): usize
+	local n = _snapshot(true, event, p, true, out)
+	if n <= 1 then return 0 end
+	return n as usize
 end
 
 // Compare content, not atomic replacements, periodic lease renewals or traffic counters.
@@ -1025,7 +1139,7 @@ end
 function _peers_changed(a: *const cli.Presence, b: *const cli.Presence): bool
 	local i: usize = 0
 	while i < state.SLOTS do
-		if a.peers[i] ~= b.peers[i] then return true end
+		if a.peers[i] ~= b.peers[i] or a.peer_caps_known[i] ~= b.peer_caps_known[i] or a.peer_caps[i] ~= b.peer_caps[i] then return true end
 		if a.peers[i] ~= 0 then
 			if a.path_changed_at[i] ~= b.path_changed_at[i] or a.path_reason[i] ~= b.path_reason[i] then return true end
 			if a.path_mtu[i] ~= b.path_mtu[i] or a.direct_observed[i] ~= b.direct_observed[i] then return true end
@@ -1036,7 +1150,59 @@ function _peers_changed(a: *const cli.Presence, b: *const cli.Presence): bool
 	return false
 end
 
-export function client_json(status: bool, services: bool, watch: bool): i64
+function _socket_json(path: *const u8, event: bool, watch: bool): i64
+	local buf: [SNAPSHOT_CAP]u8
+	local sink: JsonSink
+	_sink_init(&sink)
+	if not watch then
+		local cmd: *const u8 = "status\n"
+		if event then cmd = "events --once\n" end
+		local n = ipc.query(path, cmd, &buf[0], SNAPSHOT_CAP, 1000)
+		if n <= 0 or buf[n - 1] ~= 125 then return -1 end
+		_sink_bytes(&sink, &buf[0], n as usize)
+		_sink_byte(&sink, 10)
+		return _sink_finish(&sink)
+	end
+	local fd = ipc.stream(path, "events\n")
+	if fd < 0 then return -1 end
+	defer osfs.close(fd)
+	local loop: poll.Poller
+	if poll.open(&loop) < 0 then return -1 end
+	defer poll.close(&loop)
+	if poll.add(&loop, fd, poll.POLL_READ, 1) < 0 then return -1 end
+	local ev: poll.PollEvent
+	local used: usize = 0
+	while true do
+		local ready = poll.wait(&loop, &ev, 1, -1)
+		if ready == -4 then continue end
+		if ready <= 0 then return -1 end
+		local n = osfs.read(fd, &buf[used], SNAPSHOT_CAP - used)
+		if n == EINTR or n == -11 then continue end
+		if n <= 0 then return -1 end
+		// Only forward complete lines: a slow subscriber can be dropped mid-write.
+		local end_pos = used + (n as usize)
+		local start: usize = 0
+		while used < end_pos do
+			if buf[used] == 10 then start = used + 1 end
+			used += 1
+		end
+		if start > 0 then
+			_sink_bytes(&sink, &buf[0], start)
+			if _sink_finish(&sink) ~= 0 then return 1 end
+			used -= start
+			if used > 0 then mem.move(&buf[0], &buf[start], used) end
+		end
+		if used == SNAPSHOT_CAP then return -1 end
+	end
+	return -1
+end
+
+export function client_json(status: bool, services: bool, watch: bool, envp: **const u8): i64
+	local path: [108]u8
+	if status and ipc.default_path(".", envp, &path[0], 108) then
+		local rc = _socket_json(&path[0], services, watch)
+		if rc >= 0 then return rc end
+	end
 	local previous: cli.Presence
 	local was_fresh = false
 	local names: u64 = 0
@@ -1047,18 +1213,18 @@ export function client_json(status: bool, services: bool, watch: bool): i64
 		local p: cli.Presence
 		mem.zero(&p as *u8, sizeof(cli.Presence))
 		local fresh = status and _read_presence("/run/silphroad-client/.presence", &p)
-		if not watch then return _snapshot(status, services, &p, fresh) end
+		if not watch then return _snapshot(status, services, &p, fresh, nil) end
 		if not fresh then mem.zero(&p as *u8, sizeof(cli.Presence)) end
 		local peers = _fingerprint("/run/silphroad-client/peers")
 		local advertised = _fingerprint("/run/silphroad-client/services")
 		local current = _fingerprint("/run/silphroad-client/local.info")
 		if initial then
-			if _snapshot(true, true, &p, fresh) ~= 0 then return 1 end
+			if _snapshot(true, true, &p, fresh, nil) ~= 0 then return 1 end
 			initial = false
 		else
 			local sink: JsonSink
 			_sink_init(&sink)
-			if fresh ~= was_fresh or p.connected ~= previous.connected or p.hub_transport ~= previous.hub_transport or current ~= identity then
+			if fresh ~= was_fresh or p.connected ~= previous.connected or p.hub_transport ~= previous.hub_transport or p.hub_backup ~= previous.hub_backup or p.active_hub_len ~= previous.active_hub_len or not mem.eq(&p.active_hub[0], &previous.active_hub[0], 64) or p.backup_hub_len ~= previous.backup_hub_len or not mem.eq(&p.backup_hub[0], &previous.backup_hub[0], 64) or current ~= identity then
 				_sink_lit(&sink, "{\"api_version\":1,\"event\":\"connectivity_changed\"}\n")
 			end
 			if peers ~= names or _peers_changed(&p, &previous) then

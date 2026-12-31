@@ -11,7 +11,7 @@ module_version 0, 1, 0
 
 import "std/crypto/chacha20_poly1305.asm" as cc
 
-export const MTU: usize = 1280
+export const MTU: usize = 1360
 export const HEADER_SIZE: usize = 16
 export const TAG_SIZE: usize = 16
 export const PADDING: usize = 16

@@ -8,6 +8,9 @@ import "mesh.asm" as mesh
 import "hub.asm" as hub
 import "state.asm" as state
 import "transport.asm" as transport
+import "peer.asm" as peer
+import "cli.asm" as cli
+import "std/crypto/x25519.asm" as x25519
 import "relay_tcp.asm" as tcp
 import "std/os/net.asm" as net
 
@@ -30,12 +33,12 @@ end
 
 function reply(m: *mesh.Mesh, sink: *udp.UdpSocket, dst: *udp.UdpAddr, now: u64, buf: *u8): bool
 	local r = &m.routes[0]
-	local plain: [1200]u8
+	local plain: [mesh.MTU]u8
 	mem.zero(&plain[0], r.probe_size)
 	mem.copy(&plain[0], &r.probe[0], 16)
 	plain[0] = 4
-	local wire: [1280]u8
-	local n = transport.seal(&r.link.current, &plain[0], r.probe_size, &wire[2], 1278)
+	local wire: [transport.MTU + 2]u8
+	local n = transport.seal(&r.link.current, &plain[0], r.probe_size, &wire[2], transport.MTU)
 	if n <= 0 then return false end
 	wire[0] = 252
 	wire[1] = 0
@@ -253,6 +256,104 @@ function backpressure(): i64
 	return 0
 end
 
+function backup_and_caps(): i64
+	local m: mesh.Mesh
+	mem.zero(&m as *u8, sizeof(mesh.Mesh))
+	tcp.init(&m.primary.stream)
+	tcp.init(&m.secondary.stream)
+	local sock: udp.UdpSocket
+	local addr: udp.UdpAddr
+	udp.addr_ipv4(127, 0, 0, 1, 0, &addr)
+	if udp.bind_addr(&sock, &addr) < 0 then return 100 end
+	defer udp.close(&sock)
+	addr.port = bound_port(sock.fd as i64)
+	if udp.set_nonblock(&sock, true) < 0 then return 101 end
+	m.socket = &sock
+	local primary: udp.UdpSocket
+	local primary_addr: udp.UdpAddr
+	udp.addr_ipv4(127, 0, 0, 1, 0, &primary_addr)
+	if udp.bind_addr(&primary, &primary_addr) < 0 then return 102 end
+	defer udp.close(&primary)
+	primary_addr.port = bound_port(primary.fd as i64)
+	if udp.set_nonblock(&primary, true) < 0 then return 103 end
+	local backup: udp.UdpSocket
+	local backup_addr: udp.UdpAddr
+	udp.addr_ipv4(127, 0, 0, 1, 0, &backup_addr)
+	if udp.bind_addr(&backup, &backup_addr) < 0 then return 104 end
+	defer udp.close(&backup)
+	backup_addr.port = bound_port(backup.fd as i64)
+	if udp.set_nonblock(&backup, true) < 0 then return 105 end
+	mem.copy(&m.hub as *u8, &primary_addr as *const u8, sizeof(udp.UdpAddr))
+	mem.copy(&m.primary_hub as *u8, &primary_addr as *const u8, sizeof(udp.UdpAddr))
+	mem.copy(&m.backup_endpoint as *u8, &backup_addr as *const u8, sizeof(udp.UdpAddr))
+	m.backup_enabled = true
+	m.backup_udp_fixed = true
+	m.control.dial = true
+	local own: [32]u8
+	local remote: [32]u8
+	own[0] = 1
+	remote[0] = 2
+	mem.copy(&m.control.private_key[0], &own[0], 32)
+	if not x25519.pubkey(&m.control.public_peer[0], &remote[0]) then return 106 end
+	local responder: peer.Peer
+	mem.copy(&responder.private_key[0], &remote[0], 32)
+	if not x25519.pubkey(&responder.public_peer[0], &own[0]) then return 107 end
+	m.control.expires = 99999
+	m.control.keepalive = 99999
+	m.control.retry = 99999
+	m.next_map = 99999
+	m.udp_probes = 1
+	m.udp_probe_at = 100
+	m.last_reply = 50
+	m.caps_enabled = true
+	m.hub_caps_next = 99999
+	if not mesh.tick(&m, 100) or m.hub_backup then return 108 end
+	local initial: [transport.MTU + 2]u8
+	local initial_origin: udp.UdpAddr
+	if udp.recv_from(&primary, &initial[0], transport.MTU + 2, &initial_origin) <= 2 then return 121 end
+	m.udp_probes = 2
+	m.udp_probe_at = 2200
+	if not mesh.tick(&m, 2200) or not m.hub_backup or not udp.addr_eq(&m.hub, &backup_addr) or not m.presence_dirty or m.last_reply ~= 0 then return 109 end
+	local wire: [transport.MTU + 2]u8
+	local origin: udp.UdpAddr
+	local n = udp.recv_from(&backup, &wire[0], transport.MTU + 2, &origin)
+	if n <= 0 then return 110 end
+	m.last_reply = 2300
+	if not mesh.tick(&m, 4200) or m.primary_probe.retry == 0 then return 111 end
+	n = udp.recv_from(&primary, &wire[0], transport.MTU + 2, &origin)
+	if n <= 2 then return 112 end
+	local response: [transport.MTU + 2]u8
+	local reply = peer.negotiate(&responder, 4200, &wire[2], (n as usize) - 2, &response[0])
+	if reply <= 0 or udp.send_to(&primary, &addr, &response[0], reply as usize) ~= (reply as isize) then return 113 end
+	if not mesh.incoming(&m, 4210, &wire[0]) or m.hub_backup or not udp.addr_eq(&m.hub, &primary_addr) or m.control.expires == 0 or m.last_reply ~= 0 then return 114 end
+	if m.control.keepalive == 0 then return 115 end
+	if offsetof(cli.Presence, hub_backup) ~= 7472 or offsetof(cli.Presence, peer_caps) ~= 7604 or offsetof(cli.Presence, peer_caps_known) ~= 8620 or sizeof(cli.Presence) ~= 8880 then return 116 end
+	local data: [16]u8
+	cli.caps_encode(&data[0], cli.LOCAL_CAPS)
+	local caps: u32 = 0
+	if not cli.caps_decode(&data[0], 16, &caps) or caps ~= 31 then return 117 end
+	data[15] = 1
+	if cli.caps_decode(&data[0], 16, &caps) or cli.caps_decode(&data[0], 15, &caps) then return 118 end
+	cli.caps_encode(&data[0], 3)
+	m.caps_enabled = true
+	mesh.want(&m, 0)
+	local r = &m.routes[0]
+	r.expires = 99999
+	r.deadline = 99999
+	r.link.expires = 99999
+	r.link.keepalive = 99999
+	r.link.current.local_index = 1
+	r.link.current.remote_index = 1
+	r.caps_next = 99999
+	mem.copy(&r.endpoint as *u8, &primary_addr as *const u8, sizeof(udp.UdpAddr))
+	wire[0] = 252
+	wire[1] = 0
+	local sealed = transport.seal(&r.link.current, &data[0], 16, &wire[2], transport.MTU)
+	if sealed <= 0 or udp.send_to(&primary, &addr, &wire[0], (sealed as usize) + 2) ~= (sealed + 2) as isize then return 119 end
+	if not mesh.incoming(&m, 4300, &wire[0]) or not r.caps_known or r.caps ~= 3 or not m.presence_dirty then return 120 end
+	return 0
+end
+
 export function run(): i64
 	local m: mesh.Mesh
 	mem.zero(&m as *u8, sizeof(mesh.Mesh))
@@ -371,15 +472,15 @@ export function run(): i64
 	if not reply(&m, &sink, &addr, t, &buf[0]) then return 26 end
 	r.next_mtu = 0
 	r.next_probe = 0
-	if not mesh.tick(&m, t) or r.probe_size ~= 1200 then return 26 end
+	if not mesh.tick(&m, t) or r.probe_size ~= mesh.MTU then return 26 end
 	t += 1000
 	if not mesh.tick(&m, t) then return 27 end
 	r.next_probe = 0
-	if not mesh.tick(&m, t) or r.probe_size ~= 1200 then return 28 end
+	if not mesh.tick(&m, t) or r.probe_size ~= mesh.MTU then return 28 end
 	t += 1000
 	if not mesh.tick(&m, t) or r.probe_size ~= 16 then return 29 end
 	if not reply(&m, &sink, &addr, t, &buf[0]) then return 30 end
-	if r.mtu_test ~= 1080 or r.path_mtu ~= 1200 then return 31 end
+	if r.mtu_test ~= 1080 or r.path_mtu ~= mesh.MTU then return 31 end
 	if not mesh.tick(&m, t) or r.probe_size ~= 1080 then return 32 end
 	t += 1000
 	if not mesh.tick(&m, t) then return 33 end
@@ -388,14 +489,15 @@ export function run(): i64
 	t += 1000
 	if not mesh.tick(&m, t) or r.probe_size ~= 16 then return 35 end
 	if not reply(&m, &sink, &addr, t, &buf[0]) then return 36 end
-	if r.mtu_test ~= 960 or r.path_mtu ~= 1200 then return 37 end
+	if r.mtu_test ~= 960 or r.path_mtu ~= mesh.MTU then return 37 end
 	if not mesh.tick(&m, t) or r.probe_size ~= 960 then return 38 end
 	if not reply(&m, &sink, &addr, t, &buf[0]) or r.path_mtu ~= 960 or r.mtu_test ~= 0 then return 39 end
 	local rc = frames()
 	if rc ~= 0 then return rc end
 	rc = backpressure()
 	if rc ~= 0 then return rc end
-	return tcp_admission()
+	if tcp_admission() ~= 0 then return 70 end
+	return backup_and_caps()
 end
 
 end

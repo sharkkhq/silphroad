@@ -28,6 +28,19 @@ export const PATH_SEND_ERROR: u8 = 4
 export const PATH_SESSION: u8 = 5
 export const PATH_TRANSPORT: u8 = 6
 
+export const CAP_SERVICES: u32 = 1
+export const CAP_PING: u32 = 2
+export const CAP_TCP_RELAY: u32 = 4
+export const CAP_IPV6_INNER: u32 = 8
+export const CAP_BACKUP_HUB: u32 = 16
+export const LOCAL_CAPS: u32 = CAP_SERVICES | CAP_PING | CAP_TCP_RELAY | CAP_IPV6_INNER | CAP_BACKUP_HUB
+export const MSG_CAPS: u8 = 10
+export const DEG_NONE: u8 = 0
+export const DEG_BACKUP: u8 = 1
+export const DEG_TCP: u8 = 2
+export const DEG_UNREACHABLE: u8 = 3
+export const DEG_RELAY: u8 = 4
+
 export struct Presence
 	until_sec: u64
 	version: u64
@@ -42,8 +55,17 @@ export struct Presence
 	direct_at: [state.SLOTS]u64
 	path_changed_at: [state.SLOTS]u64
 	path_reason: [state.SLOTS]u8
+	_pad: [2]u8
+	hub_backup: bool
+	active_hub: [64]u8
+	active_hub_len: u8
+	backup_hub: [64]u8
+	backup_hub_len: u8
+	peer_caps: [state.SLOTS]u32
+	peer_caps_known: [state.SLOTS]u8
 end
 
+export const PRESENCE_PHASE3: usize = offsetof(Presence, hub_backup)
 export const PRESENCE_PHASE2: usize = offsetof(Presence, direct_at)
 
 export const PRESENCE_PHASE1: usize = ((offsetof(Presence, hub_transport) + 7) / 8) * 8
@@ -58,6 +80,45 @@ export struct Peer
 end
 
 region text
+
+export function caps_encode(out: *u8, caps: u32)
+	mem.zero(out, 16)
+	out[0] = MSG_CAPS
+	out[1] = 1
+	out[2] = caps as u8
+	out[3] = (caps >> 8) as u8
+	out[4] = (caps >> 16) as u8
+	out[5] = (caps >> 24) as u8
+end
+
+export function caps_decode(data: *const u8, n: usize, out: *u32): bool
+	if n ~= 16 or data[0] ~= MSG_CAPS or data[1] ~= 1 then return false end
+	local i: usize = 6
+	while i < 16 do
+		if data[i] ~= 0 then return false end
+		i += 1
+	end
+	out.* = (data[2] as u32) | ((data[3] as u32) << 8) | ((data[4] as u32) << 16) | ((data[5] as u32) << 24)
+	return true
+end
+
+export function degraded(p: *const Presence): u8
+	if p.hub_backup then return DEG_BACKUP end
+	if p.hub_transport == 1 then return DEG_TCP end
+	if not p.connected then return DEG_UNREACHABLE end
+	local i: usize = 0
+	while i < state.SLOTS do
+		if p.peers[i] == 1 then return DEG_RELAY end
+		i += 1
+	end
+	return DEG_NONE
+end
+
+export function peer_degraded(p: *const Presence, slot: usize): u8
+	if p.peers[slot] ~= 1 then return DEG_NONE end
+	if p.hub_transport == 1 then return DEG_TCP end
+	return DEG_RELAY
+end
 
 function _lower(c: u8): u8
 	if c >= 65 and c <= 90 then return c + 32 end

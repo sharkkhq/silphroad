@@ -17,9 +17,9 @@ export function run(): i64
 	b.private_key[0] = 64
 	if not x25519.pubkey(&a.public_peer[0], &b.private_key[0]) then return 1 end
 	if not x25519.pubkey(&b.public_peer[0], &a.private_key[0]) then return 2 end
-	local request: [1280]u8
-	local reply: [1280]u8
-	local data: [1280]u8
+	local request: [transport.MTU]u8
+	local reply: [transport.MTU]u8
+	local data: [transport.MTU]u8
 	local req = &request[0]
 	local res = &reply[0]
 	local buf = &data[0]
@@ -51,12 +51,12 @@ export function run(): i64
 	end
 	if peer.tick(&a, 125002, req) ~= 148 then return 17 end
 	if peer.negotiate(&b, 125003, req, 148, res) ~= 92 then return 18 end
-	if transport.seal(&a.current, nil, 0, req, 1280) ~= 32 then return 19 end
+	if transport.seal(&a.current, nil, 0, req, transport.MTU) ~= 32 then return 19 end
 	if peer.receive(&b, 125004, req, 32, buf) ~= 0 then return 20 end
 	if peer.negotiate(&a, 125005, res, 92, req) ~= 32 then return 21 end
 	if peer.receive(&b, 125006, req, 32, buf) ~= 0 then return 22 end
 	if peer.tick(&a, 180005, req) ~= 148 then return 23 end
-	if transport.seal(&a.current, nil, 0, req, 1280) ~= 32 then return 24 end
+	if transport.seal(&a.current, nil, 0, req, transport.MTU) ~= 32 then return 24 end
 	if peer.receive(&b, 305003, req, 32, buf) >= 0 then return 25 end
 	return 0
 end

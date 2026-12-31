@@ -46,6 +46,9 @@ import "ping.asm" as ping
 import "version.asm" as ver
 import "interface.asm" as iface
 import "rtnetlink.asm" as rtnetlink
+import "std/parse.asm" as parse
+import "std/json.asm" as json
+import "admin.asm" as admin
 import "mesh.asm" as mesh
 import "relay_tcp.asm" as relay_tcp
 import "store.asm" as store
@@ -53,10 +56,20 @@ import "join.asm" as join
 import "hub.asm" as hub
 import "mesh_tests.asm" as mesh_tests
 import "tests.asm" as suite
+import "std/net/ip.asm" as ip
+import "ipv6.asm" as ipv6
+import "ipv6_tests.asm" as ipv6_tests
+import "ipc.asm" as ipc
+import "ipc_tests.asm" as ipc_tests
 
 org host.ORG_BASE
 emit host.header_wx(entry=host._start, text_end=text_end, mem_end=mem_end)
-emit host.start_main(entry_fn=suite.main)
+emit host.start_main(entry_fn=ipc_tests.main)
+emit ip.text
+emit ipv6.text
+emit ipv6_tests.text
+emit ipc.text
+emit ipc_tests.text
 emit road.text
 emit maps.text
 emit state.text
@@ -108,10 +121,18 @@ emit relay_tcp.text
 emit store.text
 emit join.text
 emit hub.text
+emit parse.text
+emit json.text
+emit json.text_writer
+emit admin.text
 emit mesh.text
 emit mesh_tests.text
 emit suite.text
 align 16
+emit ip.rodata
+emit ipv6_tests.rodata
+emit ipc.rodata
+emit ipc_tests.rodata
 emit state_tests.rodata
 emit codec.rodata
 emit checks.rodata
@@ -131,6 +152,7 @@ emit iface.rodata
 emit store.rodata
 emit join.rodata
 emit hub.rodata
+emit admin.rodata
 emit mesh.rodata
 emit mesh_tests.rodata
 align host.PAGE_SIZE

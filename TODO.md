@@ -22,10 +22,10 @@ The goal: reach another device by name without knowing how the network works or 
 
 - [x] **Eliminate unnecessary idle TCP fallback and stale path metrics.** UDP-to-TCP fallback is based on unanswered authenticated probes rather than idle silence, and active-path RTT/jitter is reported separately from direct-path probes so relay routes never display stale direct latency.
 - [x] **Complete restrictive-network connectivity.** Real TLS 1.3 on TCP 443, relay capability advertisement during enrollment, enrollment/hub discovery with UDP completely blocked, and automated UDP-blocked integration tests are shipped.
-- [x] **Sub-250ms active failover and roaming.** RTT/jitter-aware active failover, warm relay delivery during direct revalidation, PMTUD and Linux `rtnetlink` roaming are shipped. Future (P2): redundant relays and visible degraded status.
-- [x] **Event-driven local discovery and lower idle overhead.** Local path changes and service offers (`SIGUSR1`) publish immediately, periodic route ticks track active routes and relay checks avoid per-packet map allocations. Future (P2): local Unix socket.
-- [ ] **IPv6 inside a Road.** IPv6 hub and peer endpoints are shipped; still needed: IPv6 traffic inside a Road.
-- [ ] Negotiate peer capabilities so older clients can be distinguished from unavailable services.
+- [x] **Sub-250ms active failover and roaming.** RTT/jitter-aware active failover, warm relay delivery during direct revalidation, PMTUD, Linux `rtnetlink` roaming, redundant backup hub failover/failback (`--backup-hub` / `--backup-tcp-hub`), and visible degraded-path status are shipped.
+- [x] **Event-driven local discovery and lower idle overhead.** Local path changes, service offers (`SIGUSR1`), and instant local Unix control socket IPC (`events --once` / streaming `events` / `status`) are shipped; periodic route ticks track active routes and relay checks avoid per-packet map allocations.
+- [x] **IPv6 inside a Road.** IPv6 hub/peer endpoints, deterministic Road ULA `/64` (`fd73:<road48>::<slot>/64`) TUN addressing, 1280-byte inner IPv6 forwarding with source-slot validation, DNS `AAAA` records, and managed `SILPHROAD6` firewall rules are shipped.
+- [x] **Negotiate peer capabilities.** Backward-compatible peer capability bitmask negotiation (`services`, `ping`, `tcp_relay`, `ipv6_inner`, `backup_hub`) is surfaced in `status --json`, `events --json`, and `silphroad doctor` to distinguish outdated clients from unavailable services.
 
 ## Independent Roads
 

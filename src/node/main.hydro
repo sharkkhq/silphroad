@@ -109,7 +109,7 @@ function run(node: *Node): i64
 	defer poll.close(&loop)
 	if poll.add(&loop, node.socket.fd as i64, poll.POLL_READ, 1) < 0 or poll.add(&loop, node.device.handle, poll.POLL_READ, 2) < 0 then return cli.fail("cannot watch UDP/TUN\n") end
 	local buf: [65535]u8
-	local out: [1280]u8
+	local out: [transport.MTU]u8
 	local events: [2]poll.PollEvent
 	while true do
 		local now = clock.clock_monotonic_ns() / 1000000
@@ -134,7 +134,7 @@ function run(node: *Node): i64
 end
 
 function usage(): *const u8
-	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch | --json] | doctor [PEER] | report [--unredacted] | completion bash|zsh|fish | ping PEER | logs [--follow] [--since TIME] | logout | register NAME | services [--json] | firewall status|apply|cleanup | update [--rollback | --check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] [--release-key PATH] [--require-signature] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices [--json] | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub init|status|restart|update|backup|restore | hub BIND [--tcp-listen ADDR:PORT] | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] [--tcp-hub ADDR:PORT] [--persist-tun|--no-persist-tun] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... [--tcp-hub ADDR:PORT] [--persist-tun] | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
+	return "usage: silphroad version [--short] | help | install [USER] | up [HOST[:PORT]] | reup | down | status [--watch | --json] | doctor [PEER] | report [--unredacted] | completion bash|zsh|fish | ping PEER | logs [--follow] [--since TIME] | logout | register NAME | services [--json] | firewall status|apply|cleanup | update [--rollback | --check [SOURCE] | --force [SOURCE] | --set-url URL|--github | --clear-url | SOURCE] [--release-key PATH] [--require-signature] | ssh [enable [USER] | disable | status | [user@]HOST ...] | [--dir PATH] (devices [--json] | approve NAME | remove NAME) | standalone ... | genkey | pubkey < KEY | road ... | discover BIND SERVER | hub init|status|restart|update|backup|restore | hub BIND [--tcp-listen ADDR:PORT] | join BIND HUB HUB_PUB ROAD_ID SLOT INVITE_FILE | client HUB HUB_PUB ROAD_ID MIN_VERSION SLOT [PEER...] [--tcp-hub ADDR:PORT] [--backup-hub ADDR:PORT] [--backup-tcp-hub ADDR:PORT] [--persist-tun|--no-persist-tun] | mesh IFACE BIND HUB HUB_PUB ROAD_ID MIN_VERSION SLOT PEER... [--tcp-hub ADDR:PORT] [--backup-hub ADDR:PORT] [--backup-tcp-hub ADDR:PORT] [--persist-tun] | managed IFACE BIND ROAD_ID MIN_VERSION MAP < KEY | dial|listen IFACE BIND PEER LOCAL_TUN_IP PEER_TUN_IP PEER_PUBKEY < KEY\n"
 end
 
 function snapshot(envp: **const u8): i64
@@ -312,9 +312,9 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	end
 	if argc == 3 and strings.eq(argv[1], "status") and strings.eq(argv[2], "--watch") then return overview(true, envp) end
 	if argc >= 3 and strings.eq(argv[2], "--json") then
-		if argc == 3 and strings.eq(argv[1], "status") then return admin.client_json(true, false, false) end
-		if argc == 3 and strings.eq(argv[1], "services") then return admin.client_json(false, true, false) end
-		if strings.eq(argv[1], "events") and (argc == 3 or (argc == 4 and strings.eq(argv[3], "--once"))) then return admin.client_json(true, true, argc == 3) end
+		if argc == 3 and strings.eq(argv[1], "status") then return admin.client_json(true, false, false, envp) end
+		if argc == 3 and strings.eq(argv[1], "services") then return admin.client_json(false, true, false, envp) end
+		if strings.eq(argv[1], "events") and (argc == 3 or (argc == 4 and strings.eq(argv[3], "--once"))) then return admin.client_json(true, true, argc == 3, envp) end
 	end
 	if argc >= 2 and strings.eq(argv[1], "logs") then return logs(argc, argv, envp) end
 	if argc == 2 and (strings.eq(argv[1], "version") or strings.eq(argv[1], "--version") or strings.eq(argv[1], "-V")) then
@@ -374,6 +374,8 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	local network: mesh.Mesh
 	local tail = argc
 	local tcp_arg: *const u8 = nil
+	local backup_arg: *const u8 = nil
+	local backup_tcp_arg: *const u8 = nil
 	local persistence: i64 = -1
 	if argc >= 2 and (strings.eq(argv[1], "client") or strings.eq(argv[1], "service") or strings.eq(argv[1], "mesh-service") or strings.eq(argv[1], "check-client") or strings.eq(argv[1], "mesh") or strings.eq(argv[1], "standalone")) then
 		local i: u64 = 2
@@ -387,6 +389,14 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 				if tcp_arg ~= nil or i + 1 >= argc then return cli.fail("expected one --tcp-hub ADDR:PORT\n") end
 				i += 1
 				tcp_arg = argv[i]
+			elseif strings.eq(argv[i], "--backup-hub") then
+				if backup_arg ~= nil or i + 1 >= argc then return cli.fail("expected one --backup-hub ADDR:PORT\n") end
+				i += 1
+				backup_arg = argv[i]
+			elseif strings.eq(argv[i], "--backup-tcp-hub") then
+				if backup_tcp_arg ~= nil or i + 1 >= argc then return cli.fail("expected one --backup-tcp-hub ADDR:PORT\n") end
+				i += 1
+				backup_tcp_arg = argv[i]
 			else
 				argv[tail] = argv[i]
 				tail += 1
@@ -437,6 +447,12 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 		if not mesh.configure(&network, tail - start, &argv[start]) then return cli.fail("invalid mesh configuration or key\n") end
 		if tcp_arg == nil then tcp_arg = cli.getenv(envp, "SILPHROAD_TCP_HUB") end
 		if tcp_arg ~= nil and tcp_arg[0] ~= 0 and not mesh.fallback(&network, tcp_arg) then return cli.fail("invalid TCP hub address\n") end
+		if backup_arg == nil then backup_arg = cli.getenv(envp, "BACKUP_HUB") end
+		if backup_arg == nil or backup_arg[0] == 0 then backup_arg = cli.getenv(envp, "SILPHROAD_BACKUP_HUB") end
+		if backup_arg ~= nil and backup_arg[0] ~= 0 and not mesh.backup(&network, backup_arg) then return cli.fail("invalid backup hub address\n") end
+		if backup_tcp_arg == nil then backup_tcp_arg = cli.getenv(envp, "BACKUP_TCP_HUB") end
+		if backup_tcp_arg == nil or backup_tcp_arg[0] == 0 then backup_tcp_arg = cli.getenv(envp, "SILPHROAD_BACKUP_TCP_HUB") end
+		if backup_tcp_arg ~= nil and backup_tcp_arg[0] ~= 0 and not mesh.backup_tcp(&network, backup_tcp_arg) then return cli.fail("invalid backup TCP hub address\n") end
 		key = &network.control.private_key[0]
 		mem.copy(&node.link.public_peer[0], &network.control.public_peer[0], 32)
 		node.endpoint.family = network.hub.family
@@ -529,6 +545,7 @@ export function main(argc: u64, argv: **const u8, envp: **const u8): i64
 	mem.zero(&req[0] as *u8, 40)
 	if tun.name(&node.device, &req[0] as *u8, 16) < 0 then return cli.fail("cannot read interface name\n") end
 	req[4] = transport.MAX_PAYLOAD as u32
+	// Linux disables IPv6 on links below its minimum MTU.
 	if multi then req[4] = mesh.MTU as u32 end
 	if osfs.ioctl(node.socket.fd as i64, 0x8922, &req[0] as u64) < 0 then return cli.fail("cannot set interface MTU\n") end
 	if check_client then return 0 end

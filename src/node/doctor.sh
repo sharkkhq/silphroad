@@ -28,14 +28,21 @@ esac
 # Read cli.Presence once across atomic replacements. Both Linux targets are LE.
 presence=
 if readable "$run/.presence"; then
-    presence=$(od -An -v -tu1 -N272 "$run/.presence" | awk -v now="$(date +%s)" '
+    presence=$(od -An -v -tu1 -N8880 "$run/.presence" | awk -v now="$(date +%s)" '
         { for (i=1; i<=NF; i++) b[n++]=$i }
         END {
-            if (n != 272 || b[16] > 1) exit 1
+            if ((n != 272 && n != 2640 && n != 3152 && n != 7472 && n != 8880) || b[16] > 1) exit 1
             for (i=7; i>=0; i--) expiry=expiry*256+b[i]
             if (expiry <= now || expiry > now+12) exit 1
             for (i=17; i<271; i++) if (b[i]>2) exit 1
             for (i=16; i<271; i++) printf "%d", b[i]
+            if (n != 8880) exit
+            for (i=0; i<254; i++) {
+                known=b[8620+i]
+                if (known == 0) printf "0"
+                else if (known == 1) printf "%d", (b[7604+i*4] % 2 ? 2 : 1)
+                else printf "-"
+            }
         }')
 fi
 cli=$("$0" version --short 2>/dev/null) || cli=
@@ -182,7 +189,7 @@ if [ -z "$presence" ]; then
     echo 'Path: unknown (no fresh connection report)'
 elif [ -z "$peer" ]; then
     printf '%s\n' "$presence" | awk '{
-        for (i=2; i<=length; i++) if (substr($0,i,1)!=0) {
+        for (i=2; i<=255; i++) if (substr($0,i,1)!=0) {
             print "Path: 10.10.0." (i-1), (substr($0,i,1)==2 ? "direct" : "relay"); found=1
         }
         if (!found) print "Path: no active peers; check approval and grants"
@@ -213,11 +220,25 @@ services=$(awk -v ip="$addr" '
     echo 'Services: unknown (invalid directory); check silphroad logs'
     exit 0
 }
-if [ -n "$services" ]; then printf 'Services:\n%s\n' "$services"; else echo 'Services: none advertised'; fi
+caps=
+if [ "$path" = 1 ] || [ "$path" = 2 ]; then caps=$(printf '%s' "$presence" | cut -c "$((255 + ${addr##*.}))"); fi
+if [ -n "$services" ]; then
+    printf 'Services:\n%s\n' "$services"
+    if [ "$caps" = 0 ] && [ -n "$addr" ]; then echo 'Capabilities: peer is outdated (capabilities unknown); update the peer client'; fi
+    if [ "$caps" = 1 ] && [ -n "$addr" ]; then echo 'Capabilities: peer is outdated (services capability not advertised); update the peer client'; fi
+elif [ "$caps" = 0 ] && [ -n "$addr" ]; then
+    echo 'Services: none advertised; peer is outdated (capabilities unknown); update the peer client'
+elif [ "$caps" = 1 ] && [ -n "$addr" ]; then
+    echo 'Services: none advertised; peer is outdated (services capability not advertised); update the peer client'
+else
+    echo 'Services: none advertised'
+fi
 [ -n "$addr" ] && [ "$addr" != "$local_ip" ] || exit 0
 port=$(printf '%s\n' "$services" | awk '$2=="abra" && $3=="tcp" {print $4; exit}')
 if [ "$path" != 1 ] && [ "$path" != 2 ]; then
     echo 'Abra: reachability unknown; restore the peer session first'
+elif [ -z "$port" ] && [ "$caps" = 2 ]; then
+    echo "Abra: no TCP advertisement named abra; check the peer listener (default $addr:7742), then run silphroad register abra there"
 elif [ -z "$port" ]; then
     echo "Abra: no TCP advertisement named abra; check the peer's client version and listener (default $addr:7742), then run silphroad register abra there"
 elif [ -z "$route_ok" ]; then

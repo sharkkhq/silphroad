@@ -164,95 +164,116 @@ if [ "$action" = apply ]; then
     load_config
     if [ -n "$profiles" ]; then active=$(listeners "$octet" "$profiles"); fi
 fi
+
+# Commit each family's jump and exceptions together without flushing host rules.
+reconcile() (
+    chain=$1 restore=$2 rules=$3
+    legacy=
+    if [ "$chain" = SILPHROAD6 ]; then
+        scope='-s fd73::/16 -d fd73::/16'
+        icmp='icmpv6 --icmpv6-type'
+        match='-s fd73::/16 -d fd73::/16'
+        # Remove the previous managed blanket exception on upgrade or cleanup.
+        legacy=$(printf '%s\n' "$rules" | grep -E -- "^-A INPUT $match -i sr[A-Za-z0-9_.-]* -m comment --comment silphroad-managed -j ACCEPT$" || :)
+    else
+        scope="-s 10.10.0.0/24 -d ${addr-}/32"
+        icmp='icmp --icmp-type'
+        match='-s 10\.10\.0\.0/24 -d 10\.10\.0\.[0-9]+/32'
+    fi
+    owned=no
+    if printf '%s\n' "$rules" | grep -Fx -- "-N $chain" >/dev/null; then
+        printf '%s\n' "$rules" | grep -Fx -- "-A $chain -m comment --comment silphroad-managed -j RETURN" >/dev/null ||
+            die "refusing to change an unmanaged $chain chain"
+        if printf '%s\n' "$rules" | awk -v chain="$chain" '$1=="-A" && $2==chain && !/ -m comment --comment silphroad-managed -j (RETURN|ACCEPT|DROP)$/ {foreign=1} END {exit !foreign}'; then
+            die "refusing to replace foreign rules in $chain"
+        fi
+        owned=yes
+    fi
+    jumps=$(printf '%s\n' "$rules" | grep -E -- "^-A INPUT $match -i [A-Za-z0-9_.-]+ -m comment --comment silphroad-managed -j $chain$" || :)
+    references=$(printf '%s\n' "$rules" | grep -E -- " -(j|g) $chain$" || :)
+    [ "$references" = "$jumps" ] || die "refusing to modify $chain with foreign references"
+    if [ "$action" = status ]; then
+        if [ -n "$jumps" ]; then
+            ports=$(printf '%s\n' "$rules" | sed -n 's/^-A SILPHROAD -p \([a-z]*\) .* --dport \([0-9]*\) -m comment --comment silphroad-managed -j ACCEPT$/\1:\2/p' | tr '\n' ' ')
+            replies='replies follow host policy'
+            if printf '%s\n' "$rules" | grep -q '^-A SILPHROAD -m conntrack '; then replies=replies; fi
+            printf 'Firewall: active (ping, %s)%s\n' "$replies" "${ports:+ ${ports% }}"
+            if [ -s "$run/offers" ]; then
+                awk '{print "Serving:", $1, $2 ":" $3, ($4 == 0 ? "all Road peers" : "10.10.0." $4)}' "$run/offers"
+            fi
+        elif [ "$owned" = yes ]; then
+            echo 'Firewall: inactive (INPUT rule missing; run sudo silphroad firewall apply)'
+        else
+            echo 'Firewall: off (unmanaged)'
+        fi
+        exit 0
+    fi
+
+    if [ "$action" = cleanup ] && [ "$owned" = no ] && [ -z "$legacy" ]; then exit 0; fi
+    transaction=$({
+        echo '*filter'
+        if [ -n "$legacy" ]; then printf '%s\n' "$legacy" | sed 's/^-A INPUT /-D INPUT /'; fi
+        if [ "$owned" = yes ]; then
+            printf '%s\n' "$jumps" | sed -n 's/^-A INPUT /-D INPUT /p'
+            echo "-F $chain"
+        else
+            echo "-N $chain"
+        fi
+        if [ "$action" = cleanup ]; then
+            echo "-X $chain"
+        else
+            printf '%s\n' "$active" | while read -r name proto port peer; do
+                [ -n "$name" ] || continue
+                if [ "$peer" = 0 ]; then
+                    echo "-A $chain -p $proto --dport $port -j ACCEPT"
+                else
+                    source=10.10.0.$peer/32
+                    # The mesh validates the Road prefix and encodes the host in the low byte.
+                    if [ "$chain" = SILPHROAD6 ]; then source=$(printf '::%x/::ff' "$peer"); fi
+                    echo "-A $chain -s $source -p $proto --dport $port -j ACCEPT"
+                fi
+            done
+            # Enforce peer restrictions even before the listener is observed on permissive hosts.
+            printf '%s\n' "$profiles" | awk -v chain="$chain" '$5 > 0 && !seen[$2,$3]++ {print "-A",chain,"-p",$2,"--dport",$3,"-j DROP"}'
+            echo "-A $chain -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+            echo "-A $chain -p $icmp echo-request -j ACCEPT"
+            if [ "$cfg_mode" = custom ]; then
+                printf '%s\n' "$cfg_ports" | while read -r proto port; do
+                    [ -n "$proto" ] || continue
+                    echo "-A $chain -p $proto --dport $port -j ACCEPT"
+                done
+            else
+                if [ -f "$sshd_conf" ]; then echo "-A $chain -p tcp --dport 22 -j ACCEPT"; fi
+            fi
+            echo "-A $chain -j RETURN"
+            echo "-I INPUT 1 $scope -i $iface -m comment --comment silphroad-managed -j $chain"
+        fi
+        echo COMMIT
+    } | sed "/^-A $chain /s/ -j / -m comment --comment silphroad-managed -j /")
+    if ! printf '%s\n' "$transaction" | "$restore" -w 5 --noflush; then
+        # Some kernels omit xt_conntrack. Retry the atomic transaction with only
+        # the optional reply exception removed, never a stateless TCP/UDP allow.
+        [ "$action" = apply ] || die 'cannot remove Road firewall rules'
+        printf '%s\n' "$transaction" | sed "/^-A $chain -m conntrack /d" | "$restore" -w 5 --noflush || die 'cannot commit Road firewall rules'
+        echo 'Firewall: conntrack rule unavailable; replies follow host policy' >&2
+    fi
+)
+
+if [ "$action" = apply ] && [ "$cfg_mode" = off ]; then
+    rm -f "$run/profiles"
+    if [ -f "$run/offers" ]; then rm -f "$run/offers"; notify_offers; fi
+    printf '%s %s\n' "$iface" "$addr" > "$link"
+    action=cleanup
+fi
+if [ "$action" != status ] && [ -r /proc/net/if_inet6 ] && command -v ip6tables >/dev/null && command -v ip6tables-restore >/dev/null && rules6=$(ip6tables -w 5 -S 2>/dev/null); then
+    reconcile SILPHROAD6 ip6tables-restore "$rules6"
+fi
 if ! command -v iptables >/dev/null || ! command -v iptables-restore >/dev/null; then
     echo 'Firewall: unmanaged (iptables or iptables-restore unavailable)' >&2
     exit 0
 fi
-
-# The chain marker distinguishes our rules from a pre-existing chain of the same name.
 rules=$(iptables -w 5 -S) || die 'cannot read INPUT firewall rules'
-owned=no
-if printf '%s\n' "$rules" | grep -Fx -- '-N SILPHROAD' >/dev/null; then
-    printf '%s\n' "$rules" | grep -Fx -- '-A SILPHROAD -m comment --comment silphroad-managed -j RETURN' >/dev/null ||
-        die 'refusing to change an unmanaged SILPHROAD chain'
-    if printf '%s\n' "$rules" | awk '/^-A SILPHROAD / && !/ -m comment --comment silphroad-managed -j (RETURN|ACCEPT|DROP)$/ {foreign=1} END {exit !foreign}'; then
-        die 'refusing to replace foreign rules in SILPHROAD'
-    fi
-    owned=yes
-fi
-jumps=$(printf '%s\n' "$rules" | sed -n '/^-A INPUT -s 10\.10\.0\.0\/24 -d 10\.10\.0\.[0-9]*\/32 -i [A-Za-z0-9_.-][A-Za-z0-9_.-]* -m comment --comment silphroad-managed -j SILPHROAD$/p')
-references=$(printf '%s\n' "$rules" | grep -E -- ' -(j|g) SILPHROAD$' || :)
-[ "$references" = "$jumps" ] || die 'refusing to modify SILPHROAD with foreign references'
-if [ "$action" = status ]; then
-    if [ -n "$jumps" ]; then
-        ports=$(printf '%s\n' "$rules" | sed -n 's/^-A SILPHROAD -p \([a-z]*\) .* --dport \([0-9]*\) -m comment --comment silphroad-managed -j ACCEPT$/\1:\2/p' | tr '\n' ' ')
-        replies='replies follow host policy'
-        if printf '%s\n' "$rules" | grep -q '^-A SILPHROAD -m conntrack '; then replies=replies; fi
-        printf 'Firewall: active (ping, %s)%s\n' "$replies" "${ports:+ ${ports% }}"
-        if [ -s "$run/offers" ]; then
-            awk '{print "Serving:", $1, $2 ":" $3, ($4 == 0 ? "all Road peers" : "10.10.0." $4)}' "$run/offers"
-        fi
-    elif [ "$owned" = yes ]; then
-        echo 'Firewall: inactive (INPUT rule missing; run sudo silphroad firewall apply)'
-    else
-        echo 'Firewall: off (unmanaged)'
-    fi
-    exit 0
-fi
-
-# Commit the jump and all exceptions together, without flushing the host ruleset.
-if [ "$action" = cleanup ] || [ "$cfg_mode" = off ]; then
-    if [ "$action" = apply ]; then
-        rm -f "$run/profiles"
-        if [ -f "$run/offers" ]; then rm -f "$run/offers"; notify_offers; fi
-        printf '%s %s\n' "$iface" "$addr" > "$link"
-    fi
-    [ "$owned" = yes ] || exit 0
-    action=cleanup
-fi
-transaction=$({
-    echo '*filter'
-    if [ "$owned" = yes ]; then
-        printf '%s\n' "$jumps" | sed -n 's/^-A INPUT /-D INPUT /p'
-        echo '-F SILPHROAD'
-    else
-        echo '-N SILPHROAD'
-    fi
-    if [ "$action" = cleanup ]; then
-        echo '-X SILPHROAD'
-    else
-        printf '%s\n' "$active" | while read -r name proto port peer; do
-            [ -n "$name" ] || continue
-            if [ "$peer" = 0 ]; then
-                echo "-A SILPHROAD -p $proto --dport $port -j ACCEPT"
-            else
-                echo "-A SILPHROAD -s 10.10.0.$peer/32 -p $proto --dport $port -j ACCEPT"
-            fi
-        done
-        # Enforce peer restrictions even before the listener is observed on permissive hosts.
-        printf '%s\n' "$profiles" | awk '$5 > 0 && !seen[$2,$3]++ {print "-A SILPHROAD -p",$2,"--dport",$3,"-j DROP"}'
-        echo '-A SILPHROAD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT'
-        echo '-A SILPHROAD -p icmp --icmp-type echo-request -j ACCEPT'
-        if [ "$cfg_mode" = custom ]; then
-            printf '%s\n' "$cfg_ports" | while read -r proto port; do
-                [ -n "$proto" ] || continue
-                echo "-A SILPHROAD -p $proto --dport $port -j ACCEPT"
-            done
-        else
-            if [ -f "$sshd_conf" ]; then echo '-A SILPHROAD -p tcp --dport 22 -j ACCEPT'; fi
-        fi
-        echo '-A SILPHROAD -m comment --comment silphroad-managed -j RETURN'
-        echo "-I INPUT 1 -i $iface -s 10.10.0.0/24 -d $addr/32 -m comment --comment silphroad-managed -j SILPHROAD"
-    fi
-    echo COMMIT
-} | sed '/^-A SILPHROAD .* -j \(ACCEPT\|DROP\)$/s/ -j / -m comment --comment silphroad-managed -j /')
-if ! printf '%s\n' "$transaction" | iptables-restore -w 5 --noflush; then
-    # Some kernels omit xt_conntrack. Retry the atomic transaction with only
-    # the optional reply exception removed, never a stateless TCP/UDP allow.
-    [ "$action" = apply ] || die 'cannot remove Road firewall rules'
-    printf '%s\n' "$transaction" | sed '/^-A SILPHROAD -m conntrack /d' | iptables-restore -w 5 --noflush || die 'cannot commit Road firewall rules'
-    echo 'Firewall: conntrack rule unavailable; replies follow host policy' >&2
-fi
+reconcile SILPHROAD iptables-restore "$rules"
 if [ "$action" = apply ]; then
     printf '%s %s\n' "$iface" "$addr" > "$link"
     printf '%s' "$profiles" > "$run/profiles.new"

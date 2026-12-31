@@ -165,11 +165,12 @@ python3 - "$sw" "$proto" <<'PY'
 import json, sys
 d = json.load(open("status.json"))
 assert d.pop('api_version') == 1
-assert list(d) == ["software_version", "protocol", "service_version", "hub_version", "hub_connected", "hub_transport", "presence_fresh", "dns", "peers"], list(d)
+assert list(d) == ["software_version", "protocol", "service_version", "hub_version", "hub_connected", "hub_transport", "presence_fresh", "degraded", "degraded_reason", "active_hub", "backup_hub", "dns", "peers"], list(d)
 assert d["software_version"] == sys.argv[1]
 assert d["protocol"] == int(sys.argv[2])
 assert d["service_version"] is None and d["hub_version"] is None
 assert d["hub_connected"] is False and d["presence_fresh"] is False and d["hub_transport"] == "udp"
+assert (d['degraded'], d['degraded_reason'], d['active_hub'], d['backup_hub']) == (False, '', None, None)
 assert list(d["dns"]) == ["mode", "address", "port"]
 assert d["dns"] == {"mode": "none", "address": None, "port": None}
 assert d["peers"] == []
@@ -249,10 +250,11 @@ assert d["software_version"] == sys.argv[1] and d["protocol"] == int(sys.argv[2]
 assert d["service_version"] == sys.argv[1] and d["hub_version"] == "9.9.9"
 assert d["hub_connected"] is True and d["presence_fresh"] is True
 assert d["dns"] == {"mode": "resolved", "address": "127.53.10.10", "port": 5354}
+assert d['degraded'] is True and d['degraded_reason'] == 'relay_fallback'
 assert d["peers"] == [
-    {"slot": 0, "address": "10.10.0.1", "name": "workstation", "path": "direct"},
-    {"slot": 1, "address": "10.10.0.2", "name": "laptop", "path": "relay", "relay_transport": "udp"},
-    {"slot": 2, "address": "10.10.0.3", "name": None, "path": "relay", "relay_transport": "udp"},
+    {"slot": 0, "address": "10.10.0.1", "name": "workstation", "path": "direct", "degraded": False, "degraded_reason": "", "capabilities_known": False, "capabilities": []},
+    {"slot": 1, "address": "10.10.0.2", "name": "laptop", "path": "relay", "relay_transport": "udp", "degraded": True, "degraded_reason": "relay_fallback", "capabilities_known": False, "capabilities": []},
+    {"slot": 2, "address": "10.10.0.3", "name": None, "path": "relay", "relay_transport": "udp", "degraded": True, "degraded_reason": "relay_fallback", "capabilities_known": False, "capabilities": []},
 ], d["peers"]
 PY
 
@@ -289,8 +291,61 @@ PY
 python3 - <<'PY'
 import json
 d = json.load(open('status.json'))
-assert d['hub_transport'] == 'tcp'
+assert d['hub_transport'] == 'tcp' and d['degraded_reason'] == 'tcp_fallback'
+assert d['peers'][1]['degraded_reason'] == 'tcp_fallback'
 assert [p.get('path_mtu') for p in d['peers']] == [1080, 960, None]
+PY
+: > /run/silphroad-client/services
+"$bin" doctor laptop > doctor-legacy.out
+grep -Fq 'Services: none advertised' doctor-legacy.out
+if grep -Fq 'outdated' doctor-legacy.out; then exit 1; fi
+
+python3 - <<'PY'
+import struct
+path = '/run/silphroad-client/.presence'
+with open(path, 'r+b') as f:
+    data = f.read()
+    data += bytes(8880 - len(data))
+    data = bytearray(data)
+    data[7472] = 1
+    for offset, text in ((7473, b'192.0.2.2:51800'), (7538, b'192.0.2.3:51801')):
+        data[offset:offset+len(text)] = text
+        data[offset+64] = len(text)
+    struct.pack_into('<I', data, 7604, 31)
+    struct.pack_into('<I', data, 7608, 2)
+    data[8620] = 1
+    data[8621] = 1
+    f.seek(0); f.write(data)
+PY
+"$bin" status --json > status.json
+"$bin" events --json --once > events.json
+python3 - <<'PY'
+import json
+for name in ('status.json', 'events.json'):
+    d = json.load(open(name))
+    assert (d['degraded'], d['degraded_reason'], d['active_hub'], d['backup_hub']) == (True, 'backup_hub', '192.0.2.2:51800', '192.0.2.3:51801'), d
+    assert d['peers'][0]['capabilities_known'] and d['peers'][0]['capabilities'] == ['services', 'ping', 'tcp_relay', 'ipv6_inner', 'backup_hub']
+    assert d['peers'][1]['capabilities_known'] and d['peers'][1]['capabilities'] == ['ping']
+    assert not d['peers'][2]['capabilities_known'] and d['peers'][2]['capabilities'] == []
+PY
+"$bin" doctor 10.10.0.3 > doctor-unknown.out
+grep -Fq 'peer is outdated (capabilities unknown)' doctor-unknown.out
+"$bin" doctor 10.10.0.254 > doctor-offline.out
+if grep -Fq 'outdated' doctor-offline.out; then exit 1; fi
+"$bin" doctor laptop > doctor.out
+"$bin" doctor workstation > doctor-current.out
+grep -Fq 'peer is outdated (services capability not advertised)' doctor.out
+grep -Fq 'Services: none advertised' doctor-current.out
+if grep -Fq 'outdated' doctor-current.out; then exit 1; fi
+"$bin" > summary
+grep -Fxq 'Active hub: 192.0.2.2:51800' summary
+grep -Fxq 'Backup hub: 192.0.2.3:51801' summary
+grep -Fxq 'Degraded: backup_hub' summary
+python3 - <<'PY'
+path = '/run/silphroad-client/.presence'
+with open(path, 'r+b') as f:
+    f.seek(7472); f.write(b'\x00')
+    f.seek(8620); f.write(bytes(2))
 PY
 
 printf '10.10.0.1 chat tcp 80\n10.10.0.1 ssh tcp 22\n' > /run/silphroad-client/services
@@ -313,7 +368,7 @@ for data in snapshot, get('services', '--json'), get('status', '--json'):
     assert (data['address'], data['interface'], data['road']) == ('10.10.0.6', 'sr2', '18446744073709551615')
 assert snapshot['event'] == 'snapshot' and snapshot['hub_transport'] == 'tcp'
 assert snapshot['services'][0]['name'] == 'http'
-assert snapshot['peers'][0] == dict(slot=0, address='10.10.0.1', name='workstation', path='direct', direct_rtt_ms=32, rtt_ms=32, jitter_ms=7, path_mtu=1080)
+assert snapshot['peers'][0] == dict(slot=0, address='10.10.0.1', name='workstation', path='direct', direct_rtt_ms=32, rtt_ms=32, jitter_ms=7, path_mtu=1080, degraded=False, degraded_reason='', capabilities_known=False, capabilities=[])
 relay = snapshot['peers'][1]
 assert relay['relay_transport'] == 'tcp' and relay['direct_rtt_ms'] == 3
 assert relay['rtt_ms'] is None and relay['jitter_ms'] is None
@@ -369,7 +424,8 @@ import json
 d = json.load(open("status.json"))
 assert d["presence_fresh"] is True and d["hub_connected"] is False
 assert d["service_version"] == "0.0.1" and d["hub_version"] is None
-assert d["peers"] == [{"slot": 0, "address": "10.10.0.1", "name": "workstation", "path": "relay", "relay_transport": "udp"}]
+assert d["degraded_reason"] == 'hub_unreachable'
+assert d["peers"] == [{"slot": 0, "address": "10.10.0.1", "name": "workstation", "path": "relay", "relay_transport": "udp", "degraded": True, "degraded_reason": "relay_fallback", "capabilities_known": False, "capabilities": []}]
 PY
 
 printf '\003' | dd of=/run/silphroad-client/.presence bs=1 seek=17 conv=notrunc status=none

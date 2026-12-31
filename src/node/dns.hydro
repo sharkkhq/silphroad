@@ -1,6 +1,6 @@
 // src/node/dns.hydro — Authoritative DNS responder for the Road zones.
 //
-// Serves forward names in the ".road" zone from the local directory
+// Serves .road and .silphroad.internal forward names from the local directory
 // (10.10.0.<slot+1>, TTL 30) and reverse PTR records for the
 // "0.10.10.in-addr.arpa" zone. Never answers recursion for foreign zones:
 // anything outside these two zones is REFUSED. Existing names answer NODATA
@@ -11,6 +11,7 @@ module_version 0, 1, 0
 import "std/mem.asm" as mem
 import "std/net/dns.asm" as dns
 import "directory.asm" as directory
+import "ipv6.asm" as ipv6
 
 export const TTL: u32 = 30
 export const RCODE_OK: u8 = 0
@@ -195,6 +196,14 @@ function _want_ptr(q: *const dns.DnsQuery): bool
 end
 
 export function handle_query(dir: *const directory.Directory, req: *const u8, req_len: usize, out: *u8, cap: usize): isize
+	return _query(dir, nil, req, req_len, out, cap)
+end
+
+export function handle_road_query(dir: *const directory.Directory, road: u64, req: *const u8, req_len: usize, out: *u8, cap: usize): isize
+	return _query(dir, &road, req, req_len, out, cap)
+end
+
+function _query(dir: *const directory.Directory, road: *const u64, req: *const u8, req_len: usize, out: *u8, cap: usize): isize
 	if dir == nil or req == nil or out == nil then return -1 end
 	local q: dns.DnsQuery
 	if not dns.parse_query(req, req_len, &q) then return -1 end
@@ -239,30 +248,25 @@ export function handle_query(dir: *const directory.Directory, req: *const u8, re
 		return _error(req, req_len, out, cap, RCODE_OK, true)
 	end
 
-	// Forward zone: road and *.road.
-	if _eq_lit(&lower[0], len, "road", ROAD_ZONE) then
+	if _eq_lit(&lower[0], len, "road", ROAD_ZONE) or _eq_lit(&lower[0], len, "silphroad.internal", 18) then
 		return _error(req, req_len, out, cap, RCODE_OK, true)
 	end
-	if _ends_lit(&lower[0], len, ".road", ROAD_SUFFIX) then
-		if len <= ROAD_SUFFIX then
-			return _error(req, req_len, out, cap, RCODE_NXDOMAIN, true)
-		end
-		local label_len = len - ROAD_SUFFIX
+	local suffix: usize = 0
+	if _ends_lit(&lower[0], len, ".road", ROAD_SUFFIX) then suffix = ROAD_SUFFIX end
+	if _ends_lit(&lower[0], len, ".silphroad.internal", 19) then suffix = 19 end
+	local bare = len > 0 and not _has_dot(&lower[0], len)
+	if suffix > 0 or bare then
+		local label_len = len - suffix
 		local slot: usize = 0
 		if not directory.lookup_name(dir, &lower[0], label_len, &slot) then
-			return _error(req, req_len, out, cap, RCODE_NXDOMAIN, true)
+			return _error(req, req_len, out, cap, RCODE_NXDOMAIN, not bare)
 		end
-		if _want_a(&q) then
-			return _a_answer(req, &q, out, cap, slot)
-		end
-		return _error(req, req_len, out, cap, RCODE_OK, true)
-	end
-
-	// Bare single-label names resolve against the directory as well.
-	if len > 0 and not _has_dot(&lower[0], len) then
-		local slot: usize = 0
-		if not directory.lookup_name(dir, &lower[0], len, &slot) then
-			return _error(req, req_len, out, cap, RCODE_NXDOMAIN, false)
+		if q.qtype == QTYPE_AAAA and road ~= nil then
+			local qend = q.qend_off as usize
+			if slot >= 254 or not _base(req, out, cap, qend, 1) then return -1 end
+			local addr: [16]u8
+			ipv6.ula_addr(road.*, (slot + 1) as u8, &addr[0])
+			return _append_rr(out, cap, qend, QTYPE_AAAA, &addr[0], 16)
 		end
 		if _want_a(&q) then
 			return _a_answer(req, &q, out, cap, slot)

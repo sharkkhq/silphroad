@@ -72,15 +72,17 @@ build/standalone.asm: src/node/standalone.hydro build/manifest.asm build/cli.asm
 build/manifest_tests.asm: tests/manifest.hydro build/manifest.asm
 build/cli.asm: src/node/cli.hydro build/state.asm
 build/directory.asm: src/node/directory.hydro build/state.asm build/transport.asm
-build/dns.asm: src/node/dns.hydro build/directory.asm
-build/admin.asm: src/node/admin.hydro build/services.asm build/store.asm build/cli.asm build/directory.asm build/version.asm
+build/ipv6.asm: src/node/ipv6.hydro
+build/ipc.asm: src/node/ipc.hydro build/cli.asm
+build/dns.asm: src/node/dns.hydro build/directory.asm build/ipv6.asm
+build/admin.asm: src/node/admin.hydro build/ipc.asm build/services.asm build/store.asm build/cli.asm build/directory.asm build/version.asm
 build/join.asm: src/node/join.hydro build/peer.asm build/cli.asm build/state.asm
-build/relay_tcp.asm: src/node/relay_tcp.hydro
+build/relay_tcp.asm: src/node/relay_tcp.hydro build/transport.asm
 build/hub.asm: src/node/hub.hydro build/join.asm build/store.asm build/directory.asm build/version.asm build/relay_tcp.asm
 build/services.asm: src/node/services.hydro build/directory.asm build/state.asm
 build/ping.asm: src/node/ping.hydro build/cli.asm src/node/lifecycle.asm
-build/mesh.asm: src/node/mesh.hydro build/interface.asm build/ping.asm build/manifest.asm build/services.asm build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm build/version.asm build/relay_tcp.asm
-build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.asm
+build/mesh.asm: src/node/mesh.hydro build/admin.asm build/ipc.asm build/ipv6.asm build/interface.asm build/ping.asm build/manifest.asm build/services.asm build/peer.asm build/cli.asm build/state.asm build/directory.asm build/dns.asm build/version.asm build/relay_tcp.asm
+build/interface.asm: src/node/interface.hydro src/node/rtnetlink.asm build/cli.asm build/ipv6.asm
 build/control.asm: src/node/control.hydro src/node/lifecycle.asm build/cli.asm
 build/ssh.asm: src/node/ssh.hydro build/control.asm build/directory.asm build/cli.asm
 build/node.asm: src/node/main.hydro build/standalone.asm build/control.asm src/node/lifecycle.asm build/peer.asm build/discover.asm build/admin.asm build/hub.asm build/mesh.asm build/interface.asm build/directory.asm build/ssh.asm build/version.asm
@@ -97,6 +99,8 @@ build/map_tests.asm: tests/map.hydro build/map.asm
 build/state_tests.asm: tests/state.hydro build/state.asm
 build/directory_tests.asm: tests/directory.hydro build/directory.asm build/state.asm build/transport.asm
 build/services_tests.asm: tests/services.hydro build/services.asm
+build/ipc_tests.asm: tests/ipc.hydro build/ipc.asm build/ipv6_tests.asm build/tests.asm
+build/ipv6_tests.asm: tests/ipv6.hydro build/ipv6.asm
 build/dns_tests.asm: tests/dns.hydro build/dns.asm build/directory.asm
 build/mesh_tests.asm: tests/mesh.hydro build/mesh.asm build/hub.asm
 build/tests.asm: tests/main.hydro build/mesh_tests.asm build/manifest_tests.asm build/services_tests.asm build/map_tests.asm build/state_tests.asm build/link.asm build/transport_tests.asm build/peer_tests.asm build/directory_tests.asm build/dns_tests.asm
@@ -106,7 +110,7 @@ build/%.asm: $(HYDRO) | build
 	mv $@.tmp $@
 
 build/silphroad: src/node/main.asm build/node.asm build/version.asm src/node/client.sh src/node/install.sh src/node/firewall.sh src/node/doctor.sh
-build/tests: tests/main.asm build/tests.asm
+build/tests: tests/main.asm build/tests.asm build/ipc_tests.asm build/ipv6_tests.asm
 build/.target-$(TARGET): | build
 	rm -f build/.target-sysv_x64 build/.target-aapcs64
 	touch $@

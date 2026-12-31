@@ -27,7 +27,7 @@ const MSG_RELAY: u8 = 2
 const MSG_ROSTER: u8 = 3
 const MAP_REQ_SIZE: usize = 16
 const MAP_TTL: u64 = 30
-const INNER_MTU: usize = 1232
+const INNER_MTU: usize = transport.MAX_PAYLOAD - transport.PADDING
 const RELAY_HEADER: usize = 4
 const RELAY_MAX: usize = ((RELAY_HEADER + INNER_MTU + transport.PADDING - 1) / transport.PADDING) * transport.PADDING
 const WIRE_MAX: usize = PREFIX_SIZE + transport.MTU
@@ -42,8 +42,7 @@ const DRAIN_BUDGET: usize = 64
 export const TCP_SLOTS: usize = state.SLOTS
 export const TCP_UNAUTH_CAP: usize = 64
 const TCP_POLL: u64 = 10
-const assert(RELAY_MAX == 1248)
-const assert(RELAY_MAX <= transport.MAX_PAYLOAD)
+const assert(RELAY_MAX == transport.MAX_PAYLOAD)
 
 export struct Budget
 	reset: u64
@@ -62,6 +61,9 @@ export struct Client
 	has_host_key: bool
 	has_user_key: bool
 	version_len: u8
+	caps: u32
+	caps_known: bool
+	caps_next: u64
 	tcp: usize
 	proto: u16
 	host_key: [32]u8
@@ -222,6 +224,9 @@ function _clear_ssh_keys(c: *Client)
 end
 
 function _clear_version(c: *Client)
+	c.caps = 0
+	c.caps_known = false
+	c.caps_next = 0
 	c.version_len = 0
 	c.proto = 0
 	mem.zero(&c.version[0], 41)
@@ -597,6 +602,17 @@ function _handle_ssh_pub(hub: *Hub, source: usize, plain_len: usize)
 	directory.decode_ssh_pub(&hub.plain[0], plain_len, &c.has_host_key, &c.host_key[0], &c.has_user_key, &c.user_key[0])
 end
 
+function _send_caps(hub: *Hub, now: u64, source: usize): bool
+	local c = &hub.clients[source]
+	if now < c.caps_next or not _is_connected(c, now) then return true end
+	local data: [16]u8
+	cli.caps_encode(&data[0], cli.LOCAL_CAPS)
+	local sealed = transport.seal(&c.link.current, &data[0], 16, &hub.tx[0], transport.MTU)
+	if sealed <= 0 then return false end
+	c.caps_next = now + 5000
+	return _send_client(hub, c, &hub.tx[0], sealed, false)
+end
+
 function _handle_version(hub: *Hub, now: u64, source: usize, plain_len: usize)
 	local c = &hub.clients[source]
 	local proto: u16 = 0
@@ -740,7 +756,14 @@ end
 
 function _handle_control(hub: *Hub, now: u64, source: usize, plain_len: usize)
 	if plain_len == 0 then return end
-	if hub.plain[0] == MSG_MAP then
+	if hub.plain[0] == cli.MSG_CAPS and plain_len == 16 then
+		local caps: u32 = 0
+		if cli.caps_decode(&hub.plain[0], plain_len, &caps) then
+			hub.clients[source].caps = caps
+			hub.clients[source].caps_known = true
+			_send_caps(hub, now, source)
+		end
+	elseif hub.plain[0] == MSG_MAP then
 		if plain_len == MAP_REQ_SIZE then
 			_handle_map_request(hub, now, source)
 		end
@@ -827,6 +850,8 @@ function _handle_transport(hub: *Hub, now: u64, slot: usize, wire_len: usize, or
 			mem.copy(&c.endpoint as *u8, origin as *const u8, sizeof(udp.UdpAddr))
 		end
 		c.connected = true
+		c.caps_next = 0
+		_send_caps(hub, now, slot)
 		if hub.tcp_port ~= 0 then
 			local info: [3]u8
 			tcp.advertise(&info[0], hub.tcp_port)

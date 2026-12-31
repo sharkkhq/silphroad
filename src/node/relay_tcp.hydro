@@ -17,10 +17,11 @@ import "std/crypto/csprng.asm" as csprng
 import "std/crypto/pki.asm" as pki
 import "std/net/tls13_record.asm" as rec
 import "std/net/tls13.asm" as tls
+import "transport.asm" as transport
 
 export const DEFAULT_PORT: u16 = 443
 export const CAPABILITY: u8 = 9
-export const MAX_FRAME: usize = 1282
+export const MAX_FRAME: usize = transport.MTU + 2
 export const QUEUE: usize = 32
 const FRAME_STRIDE: usize = MAX_FRAME + 2
 

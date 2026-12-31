@@ -226,7 +226,19 @@ export function run(): i64
 	if not _hdr(&resp[0], r, 0x0103, true, dns.RCODE_OK, 1) then return 42 end
 	if resp[2] ~= 0x84 then return 43 end
 
-	// AAAA and TXT on an existing host: NODATA, never NXDOMAIN.
+	// Both zones use the same one-based peer number and Road-specific /64.
+	qlen = _build_query(&req[0], 0x0200, "WoRkStation.Silphroad.Internal", 30, dns.QTYPE_AAAA, dns.QCLASS_IN)
+	r = dns.handle_road_query(&d, 0x123456789abc, &req[0], qlen, &resp[0], qlen + 28)
+	if not _hdr(&resp[0], r, 0x0200, true, dns.RCODE_OK, 1) or r ~= ((qlen + 28) as isize) then return 125 end
+	if _u16(&resp[0], qlen + 2) ~= 28 or _u16(&resp[0], qlen + 10) ~= 16 then return 126 end
+	if _u16(&resp[0], qlen + 12) ~= 0xfd73 or _u16(&resp[0], qlen + 14) ~= 0x1234 or _u16(&resp[0], qlen + 16) ~= 0x5678 or _u16(&resp[0], qlen + 18) ~= 0x9abc then return 127 end
+	if _u16(&resp[0], qlen + 26) ~= 42 then return 128 end
+	if dns.handle_road_query(&d, 1, &req[0], qlen, &resp[0], qlen + 27) ~= -1 then return 129 end
+	qlen = _build_query(&req[0], 0x0201, "jumpgate.road", 13, dns.QTYPE_AAAA, dns.QCLASS_IN)
+	r = dns.handle_road_query(&d, 0, &req[0], qlen, &resp[0], 512)
+	if r ~= ((qlen + 28) as isize) or resp[qlen + 27] ~= 1 or _u16(&resp[0], qlen + 18) ~= 0 then return 130 end
+
+	// Without Road context, AAAA and TXT remain NODATA, never NXDOMAIN.
 	qlen = _build_query(&req[0], 0x0201, "jumpgate.road", strings.len("jumpgate.road"), dns.QTYPE_AAAA, dns.QCLASS_IN)
 	r = dns.handle_query(&d, &req[0], qlen, &resp[0], 512)
 	if r ~= (qlen as isize) then return 44 end

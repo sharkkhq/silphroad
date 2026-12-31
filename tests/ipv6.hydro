@@ -1,0 +1,40 @@
+module_version 0, 1, 0
+
+import "ipv6.asm" as ipv6
+import "std/str.asm" as strings
+
+region text
+
+export function run(): i64
+	local pkt: [40]u8
+	local buf: [40]u8
+	local road: u64 = 0x1234000100ab00cd
+	pkt[0] = 0x6f
+	ipv6.ula_addr(road, 1, &pkt[8])
+	ipv6.ula_addr(road, 254, &pkt[24])
+	local n = ipv6.ula_format(&pkt[24], &buf[0], 40)
+	if n ~= strings.len("fd73:1:ab:cd::fe") or not strings.eq(&buf[0], "fd73:1:ab:cd::fe") then return 1 end
+	if ipv6.ula_format(&pkt[24], &buf[0], n - 1) ~= 0 then return 2 end
+	if ipv6.ula_format(&pkt[24], &buf[0], n) ~= n then return 3 end
+	if ipv6.packet_src_slot(road, &pkt[0], 40) ~= 1 or ipv6.packet_dst_slot(road, &pkt[0], 40) ~= 254 then return 4 end
+	if ipv6.packet_src_slot(road, &pkt[0], 39) ~= 0 or ipv6.packet_dst_slot(road, nil, 40) ~= 0 then return 5 end
+	pkt[0] = 0x45
+	if ipv6.packet_src_slot(road, &pkt[0], 40) ~= 0 or ipv6.packet_dst_slot(road, &pkt[0], 40) ~= 0 then return 6 end
+	if ipv6.ula_slot(road + 1, &pkt[8]) ~= 0 or ipv6.ula_slot(0x100ab00cd, &pkt[8]) ~= 1 then return 7 end
+	local i: usize = 8
+	while i < 23 do
+		pkt[i] += 1
+		if ipv6.ula_slot(road, &pkt[8]) ~= 0 then return 8 end
+		pkt[i] -= 1
+		i += 1
+	end
+	pkt[23] = 255
+	if ipv6.ula_slot(road, &pkt[8]) ~= 0 then return 9 end
+	pkt[23] = 0
+	if ipv6.ula_slot(road, &pkt[8]) ~= 0 then return 10 end
+	ipv6.ula_addr(0, 1, &pkt[8])
+	if ipv6.ula_format(&pkt[8], &buf[0], 40) ~= 7 or not strings.eq(&buf[0], "fd73::1") then return 11 end
+	return 0
+end
+
+end

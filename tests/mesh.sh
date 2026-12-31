@@ -1,7 +1,7 @@
 #!/bin/sh
 # Three-node mesh + separate Road hub integration test in isolated namespaces.
 # Exercises remote enrollment, source NAT and stale enrolled endpoints (forcing
-# hub-observed endpoints), full MTU-1200 pings across all pairs, direct-path
+# hub-observed endpoints), full MTU-1280 pings across all pairs, direct-path
 # block -> hub relay fallback -> direct restore -> hub block (<20s) to
 # prove direct upgrade, and live pair revocation (5s map refresh).
 exec unshare -Urnm sh -eu <<'ISOLATED'
@@ -111,7 +111,7 @@ configure_tun() {
 	slot=$2
 	ip -n "$ns" addr add "10.10.0.$((slot + 1))/24" dev sr0
 	ip -n "$ns" link set sr0 up
-	ip -n "$ns" link show sr0 | grep -q 'mtu 1200'
+	ip -n "$ns" link show sr0 | grep -q 'mtu 1280'
 }
 
 wait_mesh() {
@@ -131,9 +131,9 @@ wait_mesh() {
 	done
 }
 
-# MTU 1200 minus 20-byte IPv4 header and 8-byte ICMP header = 1172-byte payload.
+# MTU 1280 minus 20-byte IPv4 header and 8-byte ICMP header = 1252-byte payload.
 check_pair() {
-	ip netns exec "$1" ping -q -w 3 -i .2 -c 3 -M do -s 1172 "$2" >/dev/null
+	ip netns exec "$1" ping -q -w 3 -i .2 -c 3 -M do -s 1252 "$2" >/dev/null
 }
 
 check_full_mesh() {
@@ -291,6 +291,8 @@ ip netns exec n2 nft delete table inet blocked
 road approve 0 "$pub0"
 road approve 1 "$pub1"
 road approve 2 "$pub2"
+road approve 3 "$("$bin" pubkey < /run/pending.key)"
+road grant 0 3
 road grant 0 1
 road grant 1 0
 road grant 0 2
@@ -321,23 +323,53 @@ start_hub 8443
 
 # Start three mesh nodes in isolated namespaces.
 mkdir /run/silphroad-client
-ip netns exec n0 "$bin" mesh-service 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 < /run/n0.key 2>/run/n0.err &
+cp /etc/hosts /run/hosts
+mount --bind /run/hosts /etc/hosts
+export SILPHROAD_CONTROL_SOCK=/run/n0.sock
+(cd /run/silphroad-client && exec ip netns exec n0 "$bin" service 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 --backup-hub 192.0.2.1:51801 --backup-tcp-hub 192.0.2.1:8444 < /run/n0.key 2>/run/n0.err) &
 n0_pid=$!
 
-ip netns exec n1 "$bin" mesh sr0 192.0.2.11:51821 192.0.2.1:51800 "$hub_pub" 42 "$ver" 1 0 2 < /run/n1.key 2>/run/n1.err &
+SILPHROAD_CONTROL_SOCK=/run/n1.sock ip netns exec n1 "$bin" mesh sr0 192.0.2.11:51821 192.0.2.1:51800 "$hub_pub" 42 "$ver" 1 0 2 < /run/n1.key 2>/run/n1.err &
 n1_pid=$!
 wait_link n1 "$n1_pid"
 configure_tun n1 1
 
-ip netns exec n2 "$bin" mesh sr0 192.0.2.12:51822 192.0.2.1:51800 "$hub_pub" 42 "$ver" 2 0 1 < /run/n2.key 2>/run/n2.err &
+SILPHROAD_CONTROL_SOCK=/run/n2.sock ip netns exec n2 "$bin" mesh sr0 192.0.2.12:51822 192.0.2.1:51800 "$hub_pub" 42 "$ver" 2 0 1 < /run/n2.key 2>/run/n2.err &
 n2_pid=$!
 wait_link n2 "$n2_pid"
 configure_tun n2 2
 
-# 1. Full mesh convergence and MTU-1200 full-size pings across all pairs.
+# 1. Full mesh convergence and MTU-1280 full-size pings across all pairs.
 wait_mesh 15
 check_full_mesh
 check_alive
+
+check_ipv6() {
+	if ip netns exec n0 grep -qx 0 /proc/sys/net/ipv6/conf/default/disable_ipv6 &&
+	   ip netns exec n1 grep -qx 0 /proc/sys/net/ipv6/conf/default/disable_ipv6; then
+		ip netns exec n0 ping -6 -q -w 4 -c 2 -M do -s 1232 fd73:0:0:2a::2 >/dev/null
+	fi
+}
+check_ipv6
+
+# Query an approved, named directory entry (zero-based slot 3).
+ip netns exec n0 python3 - <<'PY'
+import ipaddress, socket, struct, time
+query = struct.pack('!6H', 42, 256, 1, 0, 0, 0) + b'\x07pending\x04road\0\0\x1c\0\x01'
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    sock.settimeout(2)
+    sock.connect(('127.53.10.10', 53))
+    deadline = time.monotonic() + 10
+    while True:
+        sock.send(query)
+        reply = sock.recv(512)
+        if reply[6:8] == b'\0\1':
+            break
+        assert time.monotonic() < deadline, reply
+        time.sleep(.1)
+    assert reply[len(query)+2:len(query)+6] == b'\0\x1c\0\1', reply
+    assert reply[-16:] == ipaddress.IPv6Address('fd73:0:0:2a::4').packed, reply
+PY
 
 # Count every connection attempt, including switches shorter than a report cycle.
 idle_udp() {
@@ -369,6 +401,8 @@ for args in [('status', '--json'), ('events', '--json', '--once')]:
         assert time.monotonic() < deadline, report
         time.sleep(.2)
     assert report['api_version'] == 1 and report['hub_connected'], report
+    if transport == 'tcp':
+        assert report['active_hub'] == '192.0.2.1:8443' and report['backup_hub'] == '192.0.2.1:8444', report
     assert peer['direct_rtt_ms'] >= 0 and peer['direct_rtt_age_ms'] >= 0, peer
     assert peer['path_change_age_ms'] >= 0 and peer['path_change_reason'], peer
     if path == 'direct':
@@ -408,7 +442,40 @@ ip netns exec n0 "$bin" firewall apply
 ip netns exec n0 ping -D -i .02 -w 4 10.10.0.2 > /run/failover.ping 2>&1 &
 failover_pid=$!
 sleep .5
+python3 - "$bin" <<'PY' &
+import json, os, signal, socket, subprocess, sys
+signal.alarm(8)
+
+def subscribe(command):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(4)
+    s.connect(os.environ['SILPHROAD_CONTROL_SOCK'])
+    s.sendall(command)
+    return s.makefile('rb')
+
+def snapshot(stream):
+    data = json.loads(stream.readline())
+    assert data['event'] == 'snapshot' and data['presence_fresh'], data
+    return next(p['path'] for p in data['peers'] if p['slot'] == 1)
+
+with subscribe(b'events --once\n') as once:
+    assert snapshot(once) == 'direct' and not once.read(1)
+with subscribe(b'events\n') as stream:
+    assert snapshot(stream) == 'direct'
+    with subprocess.Popen([sys.argv[1], 'events', '--json'], stdout=subprocess.PIPE) as cli:
+        try:
+            assert snapshot(cli.stdout) == 'direct'
+            open('/run/stream-ready', 'w').close()
+            for source in (stream, cli.stdout):
+                while snapshot(source) != 'relay':
+                    pass
+        finally:
+            cli.terminate()
+PY
+stream_pid=$!
+while [ ! -f /run/stream-ready ]; do is_running "$stream_pid"; sleep .02; done
 block_direct
+wait "$stream_pid"
 wait "$failover_pid" || :
 python3 - <<'PY'
 import re
@@ -439,8 +506,45 @@ if ! ip netns exec hub ss -Htn 'sport = :8443' | grep -q '192.0.2.1:8443'; then
 fi
 wait_mesh 15
 check_full_mesh
+check_ipv6
 check_path relay tcp
 check_hello n0
+
+# Reach the same authenticated hub via a second TCP endpoint only. Keep UDP
+# blocked through failback so a UDP handshake cannot mask a broken TCP probe.
+wait_tcp_hub() {
+	python3 - "$bin" "$1" <<'PY'
+import json, subprocess, sys, time
+deadline = time.monotonic() + 25
+while True:
+    report = json.loads(subprocess.check_output([sys.argv[1], 'status', '--json']))
+    if report['hub_connected'] and report['hub_transport'] == 'tcp' and report['active_hub'] == '192.0.2.1:' + sys.argv[2]:
+        break
+    assert time.monotonic() < deadline, report
+    time.sleep(.2)
+PY
+	check_pair n0 10.10.0.2
+}
+ip netns exec hub nft -f - <<'NFT'
+table ip alternate {
+	chain prerouting {
+		type nat hook prerouting priority dstnat;
+		tcp dport 8444 redirect to :8443
+	}
+}
+NFT
+ip netns exec n0 nft -f - <<'NFT'
+table ip primary_down {
+	chain output {
+		type filter hook output priority 0;
+		tcp dport 8443 reject with tcp reset
+	}
+}
+NFT
+wait_tcp_hub 8444
+ip netns exec n0 nft delete table ip primary_down
+wait_tcp_hub 8443
+ip netns exec hub nft delete table ip alternate
 ip netns exec n0 nft delete table inet blocked
 for _ in $(seq 1 75); do
 	if ! ip netns exec hub ss -Htn 'sport = :8443' | grep -q '192.0.2.1:8443'; then break; fi
@@ -456,7 +560,7 @@ unblock_direct
 wait_mesh 15
 
 # 2. Block direct peer-to-peer UDP; nodes must fall back to hub relay
-# and carry full-size MTU-1200 packets through the double-encapsulated relay.
+# and carry full-size MTU-1280 packets through the double-encapsulated relay.
 block_direct
 wait_mesh 15
 check_full_mesh

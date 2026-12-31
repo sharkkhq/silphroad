@@ -25,6 +25,9 @@ import "dns.asm" as road_dns
 import "version.asm" as ver
 import "ping.asm" as ping
 import "interface.asm" as iface
+import "ipv6.asm" as ipv6
+import "ipc.asm" as ipc
+import "admin.asm" as admin
 
 // Reserve an outer transport header, tag and one padded relay header.
 export const MTU: usize = transport.MAX_PAYLOAD - 48
@@ -38,6 +41,8 @@ const PROBE_MAX_MS: u64 = 150
 const POLL_NETWORK: u64 = 5
 const POLL_TCP: u64 = 6
 const POLL_OFFERS: u64 = 7
+const POLL_IPC: u64 = 8
+const POLL_BACKUP_TCP: u64 = 9
 const TCP_TIMEOUT: u64 = 3000
 const TCP_RETRY: u64 = 2000
 const UDP_PROBE: u64 = 2000
@@ -66,6 +71,9 @@ export struct Route
 	direct_at: u64
 	path_changed_at: u64
 	path_reason: u8
+	caps: u32
+	caps_known: bool
+	caps_next: u64
 	rtt_ms: u32
 	jitter_ms: u32
 	probe: [COMPACT]u8
@@ -73,18 +81,37 @@ export struct Route
 	wanted: bool
 end
 
+export struct HubTcp
+	stream: tcp.Stream
+	connecting: bool
+	candidate: peer.Peer
+	retry: u64
+	last_rx: u64
+end
+
 export struct Mesh
 	metrics: cli.Telemetry
 	control: peer.Peer
 	public_key: [32]u8
 	hub: udp.UdpAddr
+	primary_hub: udp.UdpAddr
+	backup_endpoint: udp.UdpAddr
+	backup_enabled: bool
+	backup_udp_fixed: bool
+	hub_backup: bool
+	primary_probe: peer.Peer
+	primary_at: u64
+	primary_tcp: udp.UdpAddr
+	backup_tcp: udp.UdpAddr
+	primary_tcp_fixed: bool
+	backup_tcp_fixed: bool
+	hub_caps_next: u64
+	caps_enabled: bool
 	tcp_hub: udp.UdpAddr
 	tcp_enabled: bool
 	tcp_fixed: bool
-	tcp_stream: tcp.Stream
-	tcp_connecting: bool
-	tcp_candidate: peer.Peer
-	tcp_retry: u64
+	primary: HubTcp
+	secondary: HubTcp
 	hub_changed_at: u64
 	udp_probes: u8
 	hub_tcp_since: u64
@@ -150,9 +177,14 @@ export struct Mesh
 	dns_tx: [512]u8
 	svc: services.State
 	ping: ping.Server
+	ipc_srv: ipc.IpcServer
 end
 
 region text
+
+asm [=[
+	emit_once ipv6.text
+]=]
 
 // Pin both directions. Never let the tunnel route arbitrary addresses.
 export function packet(data: *const u8, n: usize, src: *const udp.UdpAddr, dst: *const udp.UdpAddr): usize
@@ -161,6 +193,13 @@ export function packet(data: *const u8, n: usize, src: *const udp.UdpAddr, dst: 
 	local size = ((data[2] as usize) << 8) | (data[3] as usize)
 	if header < 20 or size < header or size > n or n - size >= 16 then return 0 end
 	if not mem.eq(&data[12], &src.ip[0], 4) or not mem.eq(&data[16], &dst.ip[0], 4) then return 0 end
+	return size
+end
+
+function packet6(road: u64, data: *const u8, n: usize, src: u8, dst: u8): usize
+	if ipv6.packet_src_slot(road, data, n) ~= src or ipv6.packet_dst_slot(road, data, n) ~= dst then return 0 end
+	local size = 40 + ((data[4] as usize) << 8) + (data[5] as usize)
+	if size > n or n - size >= 16 then return 0 end
 	return size
 end
 
@@ -177,12 +216,16 @@ export function want(m: *Mesh, slot: usize)
 end
 
 export function configure(m: *Mesh, argc: u64, argv: **const u8): bool
-	tcp.init(&m.tcp_stream)
+	tcp.init(&m.primary.stream)
+	tcp.init(&m.secondary.stream)
+	m.caps_enabled = true
 	m.road = cli.number(argv[2])
 	m.floor = cli.number(argv[3])
 	if m.road == 0 or m.floor == 0 or not udp.addr_parse(argv[0], strings.len(argv[0]), &m.hub) or not endpoint_valid(&m.hub) then return false end
+	mem.copy(&m.primary_hub as *u8, &m.hub as *const u8, sizeof(udp.UdpAddr))
 	mem.copy(&m.tcp_hub as *u8, &m.hub as *const u8, sizeof(udp.UdpAddr))
 	m.tcp_hub.port = tcp.DEFAULT_PORT
+	mem.copy(&m.primary_tcp as *u8, &m.tcp_hub as *const u8, sizeof(udp.UdpAddr))
 	m.tcp_enabled = true
 	local i: u64 = 4
 	while i < argc do
@@ -214,18 +257,50 @@ export function fallback(m: *Mesh, text: *const u8): bool
 	if not udp.addr_parse(text, strings.len(text), &m.tcp_hub) or not endpoint_valid(&m.tcp_hub) then return false end
 	m.tcp_enabled = true
 	m.tcp_fixed = true
+	m.primary_tcp_fixed = true
+	mem.copy(&m.primary_tcp as *u8, &m.tcp_hub as *const u8, sizeof(udp.UdpAddr))
 	return true
 end
 
-function tcp_writable(m: *Mesh)
-	tcp.watch(&m.tcp_stream, m.loop, POLL_TCP)
+export function backup(m: *Mesh, text: *const u8): bool
+	if m.backup_udp_fixed or not udp.addr_parse(text, strings.len(text), &m.backup_endpoint) or not endpoint_valid(&m.backup_endpoint) then return false end
+	m.backup_udp_fixed = true
+	m.backup_enabled = true
+	if not m.backup_tcp_fixed then
+		mem.copy(&m.backup_tcp as *u8, &m.backup_endpoint as *const u8, sizeof(udp.UdpAddr))
+		m.backup_tcp.port = tcp.DEFAULT_PORT
+	end
+	return true
 end
 
-function close_tcp(m: *Mesh)
-	if m.loop ~= nil and m.tcp_stream.fd >= 0 then poll.remove(m.loop, m.tcp_stream.fd) end
-	tcp.close(&m.tcp_stream)
-	mem.secure_zero(&m.tcp_candidate as *u8, sizeof(peer.Peer))
-	m.tcp_connecting = false
+export function backup_tcp(m: *Mesh, text: *const u8): bool
+	if m.backup_tcp_fixed or not udp.addr_parse(text, strings.len(text), &m.backup_tcp) or not endpoint_valid(&m.backup_tcp) then return false end
+	m.backup_tcp_fixed = true
+	m.backup_enabled = true
+	if not m.backup_udp_fixed then
+		mem.copy(&m.backup_endpoint as *u8, &m.backup_tcp as *const u8, sizeof(udp.UdpAddr))
+		m.backup_endpoint.port = m.primary_hub.port
+		if m.backup_endpoint.port == 0 then m.backup_endpoint.port = 51800 end
+	end
+	return true
+end
+
+function active_tcp(m: *Mesh): *HubTcp
+	if m.hub_backup then return &m.secondary end
+	return &m.primary
+end
+
+function tcp_tag(m: *Mesh, path: *HubTcp): u64
+	if path == &m.secondary then return POLL_BACKUP_TCP end
+	return POLL_TCP
+end
+
+function close_tcp(m: *Mesh, path: *HubTcp)
+	if m.loop ~= nil and path.stream.fd >= 0 then poll.remove(m.loop, path.stream.fd) end
+	tcp.close(&path.stream)
+	mem.secure_zero(&path.candidate as *u8, sizeof(peer.Peer))
+	path.connecting = false
+	if path ~= active_tcp(m) then return end
 	if m.hub_tcp_since ~= 0 then
 		m.presence_dirty = true
 		m.hub_changed_at = clock.clock_monotonic_ns() / 1000000
@@ -241,12 +316,12 @@ function send_hub(m: *Mesh, n: i64, relay: bool): bool
 	m.outer[0] = 250
 	m.outer[1] = m.slot as u8
 	if m.hub_tcp_since ~= 0 then
-		if m.tcp_stream.fd < 0 then return true end
+		local path = active_tcp(m)
 		local ok = false
-		if relay then ok = tcp.send_data(&m.tcp_stream, &m.outer[0], (n as usize) + 2)
-		else ok = tcp.send(&m.tcp_stream, &m.outer[0], (n as usize) + 2) end
-		if not ok then close_tcp(m); return true end
-		tcp_writable(m)
+		if relay then ok = tcp.send_data(&path.stream, &m.outer[0], (n as usize) + 2)
+		else ok = tcp.send(&path.stream, &m.outer[0], (n as usize) + 2) end
+		if not ok then close_tcp(m, path); return true end
+		tcp.watch(&path.stream, m.loop, tcp_tag(m, path))
 		if relay then m.metrics.relay_tx += 1 end
 		return true
 	end
@@ -261,31 +336,110 @@ function send_hub(m: *Mesh, n: i64, relay: bool): bool
 end
 
 function udp_alive(m: *Mesh, now: u64)
-	if m.tcp_enabled and m.tcp_stream.fd >= 0 then close_tcp(m) end
+	local path = active_tcp(m)
+	if m.tcp_enabled and path.stream.fd >= 0 then close_tcp(m, path) end
+	path.retry = 0
 	m.udp_probe_pending = false
 	m.udp_probes = 0
 	m.udp_probe_at = now + UDP_PROBE
 end
 
+function switch_hub(m: *Mesh, backup: bool, now: u64)
+	if backup == m.hub_backup then return end
+	if m.hub_backup then mem.copy(&m.backup_tcp as *u8, &m.tcp_hub as *const u8, sizeof(udp.UdpAddr))
+	else mem.copy(&m.primary_tcp as *u8, &m.tcp_hub as *const u8, sizeof(udp.UdpAddr)) end
+	local old = active_tcp(m)
+	if old.stream.fd >= 0 then close_tcp(m, old) end
+	old.retry = 0
+	local private: [32]u8
+	local public: [32]u8
+	mem.copy(&private[0], &m.control.private_key[0], 32)
+	mem.copy(&public[0], &m.control.public_peer[0], 32)
+	mem.secure_zero(&m.control as *u8, sizeof(peer.Peer))
+	m.control.dial = true
+	mem.copy(&m.control.private_key[0], &private[0], 32)
+	mem.copy(&m.control.public_peer[0], &public[0], 32)
+	mem.secure_zero(&private[0], 32)
+	m.hub_backup = backup
+	if backup then
+		mem.copy(&m.hub as *u8, &m.backup_endpoint as *const u8, sizeof(udp.UdpAddr))
+		mem.copy(&m.tcp_hub as *u8, &m.backup_tcp as *const u8, sizeof(udp.UdpAddr))
+		m.tcp_fixed = m.backup_tcp_fixed
+		mem.secure_zero(&m.primary_probe as *u8, sizeof(peer.Peer))
+		m.primary_probe.dial = true
+		mem.copy(&m.primary_probe.private_key[0], &m.control.private_key[0], 32)
+		mem.copy(&m.primary_probe.public_peer[0], &public[0], 32)
+		m.primary_at = now + UDP_PROBE
+	else
+		mem.copy(&m.hub as *u8, &m.primary_hub as *const u8, sizeof(udp.UdpAddr))
+		mem.copy(&m.tcp_hub as *u8, &m.primary_tcp as *const u8, sizeof(udp.UdpAddr))
+		m.tcp_fixed = m.primary_tcp_fixed
+		mem.copy(&m.control as *u8, &m.primary_probe as *const u8, sizeof(peer.Peer))
+		mem.secure_zero(&m.primary_probe as *u8, sizeof(peer.Peer))
+	end
+	m.udp_probes = 0
+	m.udp_probe_pending = false
+	m.udp_probe_at = now + UDP_PROBE
+	if backup and m.backup_tcp_fixed and not m.backup_udp_fixed then
+		m.udp_probes = 2
+		m.udp_probe_at = now
+	end
+	m.next_map = 0
+	m.map_timeout = now + 11000
+	m.last_reply = 0
+	m.hub_caps_next = 0
+	m.hub_changed_at = now
+	m.presence_dirty = true
+end
+
+function dial_tcp(m: *Mesh, path: *HubTcp, addr: *const udp.UdpAddr, now: u64)
+	path.retry = now + TCP_RETRY
+	local fd = tcp.open(addr)
+	if fd < 0 then return end
+	path.stream.fd = fd
+	path.connecting = true
+	path.retry = now + TCP_TIMEOUT
+	if m.loop ~= nil and poll.add(m.loop, fd, poll.POLL_READ | poll.POLL_WRITE, tcp_tag(m, path)) < 0 then close_tcp(m, path)
+	else path.stream.writable = true end
+end
+
+function primary_tick(m: *Mesh, now: u64)
+	if not m.hub_backup then return end
+	local path = &m.primary
+	if path.stream.fd >= 0 and now >= path.retry then close_tcp(m, path) end
+	if now < m.primary_at then return end
+	m.primary_at = now + UDP_PROBE
+	// Probe independently: keep the backup session until Link authenticates the primary.
+	if m.tcp_enabled and path.stream.fd < 0 and now >= path.retry and (m.hub_tcp_since ~= 0 or m.udp_probes >= 2) then
+		dial_tcp(m, path, &m.primary_tcp, now)
+	end
+	local n = peer.tick(&m.primary_probe, now, &m.outer[2])
+	if n <= 0 then return end
+	m.outer[0] = 250
+	m.outer[1] = m.slot as u8
+	local sent = udp.send_to(m.socket, &m.primary_hub, &m.outer[0], (n as usize) + 2)
+	if sent == (udp.ERR_AGAIN as isize) then m.metrics.udp_again += 1 end
+end
+
 function hub_tick(m: *Mesh, now: u64)
-	if m.tcp_stream.fd >= 0 then
-		if (m.hub_tcp_since == 0 and now >= m.tcp_retry) or (m.tcp_stream.used > 0 and not tcp.flush(&m.tcp_stream)) then
-			close_tcp(m)
-			m.tcp_retry = now + TCP_RETRY
-		elseif not m.tcp_connecting then tcp_writable(m) end
+	primary_tick(m, now)
+	local path = active_tcp(m)
+	if path.stream.fd >= 0 then
+		// A quiet hub may send only its 25-second authenticated keepalive.
+		local stale = m.backup_enabled and not m.hub_backup and m.hub_tcp_since ~= 0 and now >= path.last_rx + 30000
+		if stale or (m.hub_tcp_since == 0 and now >= path.retry) or (path.stream.used > 0 and not tcp.flush(&path.stream)) then
+			close_tcp(m, path)
+			path.retry = now + TCP_RETRY
+		elseif not path.connecting then tcp.watch(&path.stream, m.loop, tcp_tag(m, path)) end
 	end
 	if now < m.udp_probe_at then return end
-	// Each probe must have a full reply interval, even after a delayed tick.
-	if m.udp_probes >= 2 and m.tcp_stream.fd < 0 and now >= m.tcp_retry then
-		local fd = tcp.open(&m.tcp_hub)
-		m.tcp_retry = now + TCP_RETRY
-		if fd >= 0 then
-			m.tcp_stream.fd = fd
-			m.tcp_connecting = true
-			m.tcp_retry = now + TCP_TIMEOUT
-			if m.loop ~= nil and poll.add(m.loop, fd, poll.POLL_READ | poll.POLL_WRITE, POLL_TCP) < 0 then close_tcp(m)
-			else m.tcp_stream.writable = true end
+	// Two missed UDP replies start TCP. Only a failed TCP attempt permits failover.
+	if m.udp_probes >= 2 and path.stream.fd < 0 and m.hub_tcp_since == 0 then
+		if m.backup_enabled and not m.hub_backup and m.backup_endpoint.family ~= 0 and (not m.tcp_enabled or path.retry ~= 0) then
+			switch_hub(m, true, now)
+			return
 		end
+		if m.tcp_enabled and now >= path.retry then dial_tcp(m, path, &m.tcp_hub, now) end
 	end
 	m.udp_probe_at = now + UDP_PROBE
 	if now >= m.control.expires then
@@ -310,43 +464,61 @@ function hub_tick(m: *Mesh, now: u64)
 	end
 end
 
-function tcp_ready(m: *Mesh, now: u64, events: u32): bool
-	if m.tcp_stream.fd < 0 then return true end
-	if m.tcp_connecting then
-		if net.socket_error(m.tcp_stream.fd) ~= 0 then close_tcp(m); m.tcp_retry = now + TCP_RETRY; return true end
-		m.tcp_connecting = false
-		m.tcp_stream.writable = false
-		if m.loop ~= nil then poll.modify(m.loop, m.tcp_stream.fd, poll.POLL_READ, POLL_TCP) end
-		if not tcp.start(&m.tcp_stream) then return false end
+function tcp_ready(m: *Mesh, path: *HubTcp, now: u64, events: u32): bool
+	if path.stream.fd < 0 then return true end
+	if path.connecting then
+		if net.socket_error(path.stream.fd) ~= 0 then path.retry = now + TCP_RETRY; return false end
+		path.connecting = false
+		path.stream.writable = false
+		if m.loop ~= nil then poll.modify(m.loop, path.stream.fd, poll.POLL_READ, tcp_tag(m, path)) end
+		if not tcp.start(&path.stream) then return false end
 		// Keep UDP usable until the candidate authenticates the hub.
-		local candidate = &m.tcp_candidate
+		local candidate = &path.candidate
 		candidate.dial = true
 		mem.copy(&candidate.private_key[0], &m.control.private_key[0], 32)
 		mem.copy(&candidate.public_peer[0], &m.control.public_peer[0], 32)
 		local size = peer.tick(candidate, now, &m.outer[2])
 		m.outer[0] = 250
 		m.outer[1] = m.slot as u8
-		if size <= 0 or not tcp.send(&m.tcp_stream, &m.outer[0], (size as usize) + 2) then return false end
-		tcp_writable(m)
+		if size <= 0 or not tcp.send(&path.stream, &m.outer[0], (size as usize) + 2) then return false end
+		tcp.watch(&path.stream, m.loop, tcp_tag(m, path))
 	end
-	if (events & poll.POLL_WRITE) ~= 0 and not tcp.flush(&m.tcp_stream) then return false end
-	if (events & (poll.POLL_READ | poll.POLL_ERR | poll.POLL_HUP)) == 0 then tcp_writable(m); return true end
+	if (events & poll.POLL_WRITE) ~= 0 and not tcp.flush(&path.stream) then return false end
+	if (events & (poll.POLL_READ | poll.POLL_ERR | poll.POLL_HUP)) == 0 then tcp.watch(&path.stream, m.loop, tcp_tag(m, path)); return true end
 	local count: usize = 0
-	while count < DRAIN_BUDGET or tcp.buffered(&m.tcp_stream) do
-		local n = tcp.read(&m.tcp_stream)
+	while count < DRAIN_BUDGET or tcp.buffered(&path.stream) do
+		local n = tcp.read(&path.stream)
 		if n == -11 or n == -4 then break end
-		if n <= 0 then close_tcp(m); return true end
-		if n > (transport.MTU as isize) then close_tcp(m); return true end
-		if not hub_datagram(m, now, &m.tcp_stream.rx[0], n, false) then return false end
+		if n <= 0 or n > (transport.MTU as isize) then return false end
+		if not hub_datagram(m, now, &path.stream.rx[0], n, path) then return false end
 		count += 1
 	end
-	local ok = tcp.flush(&m.tcp_stream)
-	tcp_writable(m)
+	local ok = tcp.flush(&path.stream)
+	tcp.watch(&path.stream, m.loop, tcp_tag(m, path))
 	return ok
 end
 
 function control(m: *Mesh, data: *const u8, size: usize): bool
 	return send_hub(m, transport.seal(&m.control.current, data, size, &m.outer[2], transport.MTU), false)
+end
+
+function send_hub_caps(m: *Mesh, now: u64): bool
+	if not m.caps_enabled or now < m.hub_caps_next or now >= m.control.expires then return true end
+	local data: [16]u8
+	cli.caps_encode(&data[0], cli.LOCAL_CAPS)
+	m.hub_caps_next = now + 5000
+	return control(m, &data[0], 16)
+end
+
+function send_peer_caps(m: *Mesh, slot: usize, now: u64): bool
+	local r = &m.routes[slot]
+	if not m.caps_enabled or now < r.caps_next or now >= r.link.expires then return true end
+	local data: [16]u8
+	cli.caps_encode(&data[0], cli.LOCAL_CAPS)
+	local n = transport.seal(&r.link.current, &data[0], 16, &m.inner[4], INNER)
+	if n <= 0 then return false end
+	r.caps_next = now + 5000
+	return transmit(m, slot, now, n, false)
 end
 
 function _route_active(m: *const Mesh, r: *const Route, now: u64): bool
@@ -357,7 +529,9 @@ end
 export function configure_standalone(m: *Mesh, view: *const views.Manifest, key: *const u8): bool
 	if m == nil or view == nil or key == nil or view.peer_count > views.MAX_PEERS or (view.viewer_slot as usize) >= state.SLOTS then return false end
 	mem.zero(m as *u8, sizeof(Mesh))
-	tcp.init(&m.tcp_stream)
+	tcp.init(&m.primary.stream)
+	tcp.init(&m.secondary.stream)
+	m.caps_enabled = true
 	m.hubless = true
 	m.slot = view.viewer_slot as usize
 	m.floor = view.revision
@@ -465,7 +639,10 @@ end
 
 function withdraw(m: *Mesh, slot: usize)
 	local r = &m.routes[slot]
-	if r.expires ~= 0 then m.presence_dirty = true end
+	if r.expires ~= 0 or r.caps_known then m.presence_dirty = true end
+	r.caps = 0
+	r.caps_known = false
+	r.caps_next = 0
 	mem.secure_zero(&r.link as *u8, sizeof(peer.Peer))
 	r.expires = 0
 	r.path_changed_at = 0
@@ -610,7 +787,7 @@ function _handle_dns(m: *Mesh)
 	while count < 32 do
 		local n = udp.recv_from(&m.dns_sock, &m.dns_rx[0], 512, &origin)
 		if n <= 0 then break end
-		local r = road_dns.handle_query(&m.dir, &m.dns_rx[0], n as usize, &m.dns_tx[0], 512)
+		local r = road_dns.handle_road_query(&m.dir, m.road, &m.dns_rx[0], n as usize, &m.dns_tx[0], 512)
 		if r > 0 then
 			udp.send_to(&m.dns_sock, &origin, &m.dns_tx[0], r as usize)
 		end
@@ -740,7 +917,7 @@ function managed_tick(m: *Mesh, now: u64): (bool, bool)
 	end
 	local size = peer.tick(&m.control, now, &m.outer[2])
 	if not send_hub(m, size, false) then return false, false end
-	if m.tcp_enabled and m.hub_tcp_since == 0 and now >= m.control.expires and size > 0 then
+	if (m.tcp_enabled or m.backup_enabled) and m.hub_tcp_since == 0 and now >= m.control.expires and size > 0 then
 		if m.udp_probes < 2 then m.udp_probes += 1 end
 		m.udp_probe_at = now + UDP_PROBE
 	end
@@ -783,6 +960,7 @@ function managed_tick(m: *Mesh, now: u64): (bool, bool)
 			m.dir_page_retry = now + 1000
 		end
 	end
+	if not send_hub_caps(m, now) then return false, false end
 	local refresh = now >= m.next_map and now < m.control.expires
 	if refresh then
 		m.next_map = now + 5000
@@ -977,7 +1155,7 @@ end
 export function tick(m: *Mesh, now: u64): bool
 	local refresh = false
 	if not m.hubless then
-		if m.tcp_enabled then
+		if m.tcp_enabled or m.backup_enabled then
 			hub_tick(m, now)
 		end
 		local ok, due = managed_tick(m, now)
@@ -999,6 +1177,7 @@ export function tick(m: *Mesh, now: u64): bool
 				elseif random.fill_bytes(&r.request[2], 14) ~= 0 or not control(m, &r.request[0], 16) then return false end
 			end
 			if _route_active(m, r, now) then
+				if not send_peer_caps(m, slot, now) then return false end
 				// Recover promptly if only the listening peer lost its session.
 				if r.link.dial and r.link.quiet_until ~= 0 and now + 40000 >= r.link.quiet_until then r.link.retry = 0 end
 				if r.link.keepalive > now + 5000 then r.link.keepalive = now + 5000 end
@@ -1033,9 +1212,12 @@ function refresh_services(m: *Mesh, now: u64): bool
 			j += 1
 		end
 	end
-	if services.pending(&m.svc, now) and not services.flush(&m.svc, now) then
-		cli.fail("cannot publish peer services\n")
-		return false
+	if services.pending(&m.svc, now) then
+		if not services.flush(&m.svc, now) then
+			cli.fail("cannot publish peer services\n")
+			return false
+		end
+		m.presence_dirty = true
 	end
 	return true
 end
@@ -1047,6 +1229,7 @@ function receive(m: *Mesh, slot: usize, now: u64, wire: *const u8, n: usize, dir
 		local was_est = r.link.expires ~= 0
 		local ok = transmit(m, slot, now, peer.negotiate(&r.link, now, wire, n, &m.inner[4]), false)
 		if not was_est and r.link.expires ~= 0 then m.presence_dirty = true end
+		if r.link.expires ~= 0 and not send_peer_caps(m, slot, now) then return false end
 		return ok
 	end
 	local data: [transport.MAX_PAYLOAD]u8
@@ -1060,7 +1243,18 @@ function receive(m: *Mesh, slot: usize, now: u64, wire: *const u8, n: usize, dir
 	else
 		m.metrics.relay_rx += 1
 	end
-	if len == 0 then return true end
+	if len == 0 then
+		return send_peer_caps(m, slot, now)
+	end
+	if len == 16 and data[0] == cli.MSG_CAPS then
+		local caps: u32 = 0
+		if cli.caps_decode(&data[0], len as usize, &caps) and (not r.caps_known or r.caps ~= caps) then
+			r.caps = caps
+			r.caps_known = true
+			m.presence_dirty = true
+		end
+		return send_peer_caps(m, slot, now)
+	end
 	if direct and (len == (MTU as i64) or len == (COMPACT as i64) or len == 1080 or len == 960) and (data[0] == 3 or data[0] == 4) then
 		if data[0] == 3 then
 			if len == (COMPACT as i64) then r.compact_retry = 0 end
@@ -1092,7 +1286,12 @@ function receive(m: *Mesh, slot: usize, now: u64, wire: *const u8, n: usize, dir
 		end
 		return true
 	end
-	local size = packet(&data[0], len as usize, &r.tunnel, &m.ours)
+	local size: usize = 0
+	if len >= 40 and (data[0] >> 4) == 6 then
+		size = packet6(m.road, &data[0], len as usize, (slot + 1) as u8, (m.slot + 1) as u8)
+	else
+		size = packet(&data[0], len as usize, &r.tunnel, &m.ours)
+	end
 	if size == 0 then return true end
 	r.last_data_rx = now
 	local written = tun.write(m.device, &data[0], size)
@@ -1131,23 +1330,39 @@ function datagram(m: *Mesh, now: u64, buf: *u8, n: isize, origin: *const udp.Udp
 		end
 		return receive(m, slot, now, &buf[2], (n as usize) - 2, true)
 	end
-	if m.hubless or not udp.addr_eq(origin, &m.hub) then
+	if m.hubless then
 		m.metrics.udp_drops += 1
 		return true
 	end
-	return hub_datagram(m, now, buf, n, true)
+	if m.hub_backup and udp.addr_eq(origin, &m.primary_hub) then
+		if buf[0] == 4 then return true end
+		local reply = peer.negotiate(&m.primary_probe, now, buf, n as usize, &m.outer[2])
+		if reply <= 0 then return true end
+		if m.primary.stream.fd >= 0 then close_tcp(m, &m.primary) end
+		m.primary.retry = 0
+		switch_hub(m, false, now)
+		return send_hub(m, reply, false)
+	end
+	if not udp.addr_eq(origin, &m.hub) then
+		m.metrics.udp_drops += 1
+		return true
+	end
+	return hub_datagram(m, now, buf, n, nil)
 end
 
-function hub_datagram(m: *Mesh, now: u64, buf: *u8, n: isize, from_udp: bool): bool
-	local candidate = not from_udp and m.hub_tcp_since == 0
+function hub_datagram(m: *Mesh, now: u64, buf: *u8, n: isize, path: *HubTcp): bool
+	local from_udp = path == nil
+	local candidate = not from_udp and (path ~= active_tcp(m) or m.hub_tcp_since == 0)
 	if buf[0] ~= 4 then
 		local link = &m.control
-		if candidate then link = &m.tcp_candidate end
+		if candidate then link = &path.candidate end
 		local reply = peer.negotiate(link, now, buf, n as usize, &m.outer[2])
 		if reply > 0 then
 			if candidate then
+				if path ~= active_tcp(m) then switch_hub(m, false, now) end
 				mem.copy(&m.control as *u8, link as *const u8, sizeof(peer.Peer))
 				mem.secure_zero(link as *u8, sizeof(peer.Peer))
+				path.last_rx = now
 				m.hub_tcp_since = now
 				m.hub_changed_at = now
 				m.presence_dirty = true
@@ -1164,12 +1379,19 @@ function hub_datagram(m: *Mesh, now: u64, buf: *u8, n: isize, from_udp: bool): b
 				if m.hub_ver_len > 0 and m.hub_ver_deadline == 0 then m.hub_ver_deadline = now + 15000 end
 			end
 		end
-		return send_hub(m, reply, false)
+		if not send_hub(m, reply, false) then return false end
+		return send_hub_caps(m, now)
 	end
 	if candidate then return true end
 	local len = peer.receive(&m.control, now, buf, n as usize, &m.plain[0])
 	if len < 0 then return true end
-	if from_udp and m.hub_tcp_since == 0 then udp_alive(m, now) end
+	if not from_udp then path.last_rx = now
+	elseif m.hub_tcp_since == 0 then udp_alive(m, now) end
+	if len == 16 and m.plain[0] == cli.MSG_CAPS then
+		local caps: u32 = 0
+		if cli.caps_decode(&m.plain[0], len as usize, &caps) then return send_hub_caps(m, now) end
+		return true
+	end
 	if len == 16 and m.plain[0] == tcp.CAPABILITY then
 		local port = tcp.advertised_port(&m.plain[0])
 		if port ~= 0 and not m.tcp_fixed then
@@ -1271,13 +1493,23 @@ export function outgoing(m: *Mesh, now: u64, buf: *u8): bool
 		end
 		if n < 0 then return false end
 		count += 1
-		if n < 20 or n > (MTU as isize) or buf[19] == 0 or buf[19] == 255 then
+		if n < 20 or n > (MTU as isize) then
 			m.metrics.tun_drops += 1
 			continue
 		end
-		local slot = (buf[19] as usize) - 1
+		local host = buf[19]
+		local v6 = n >= 40 and (buf[0] >> 4) == 6
+		if v6 then host = ipv6.packet_dst_slot(m.road, buf, n as usize) end
+		if host == 0 or host == 255 then
+			m.metrics.tun_drops += 1
+			continue
+		end
+		local slot = (host as usize) - 1
 		local r = &m.routes[slot]
-		if not _route_active(m, r, now) or now >= r.link.expires or packet(buf, n as usize, &m.ours, &r.tunnel) ~= (n as usize) then
+		local size: usize = 0
+		if v6 then size = packet6(m.road, buf, n as usize, (m.slot + 1) as u8, host)
+		else size = packet(buf, n as usize, &m.ours, &r.tunnel) end
+		if not _route_active(m, r, now) or now >= r.link.expires or size ~= (n as usize) then
 			m.metrics.tun_drops += 1
 			continue
 		end
@@ -1337,6 +1569,58 @@ function close_monitor(fd: i64)
 	if fd >= 0 then osfs.close(fd) end
 end
 
+function control_ready(m: *Mesh): bool
+	local s = &m.ipc_srv
+	ipc.accept(s)
+	local requested = false
+	local i: usize = 0
+	while i < ipc.MAX_CLIENTS do
+		local c = &s.clients[i]
+		if c.fd >= 0 and not c.watched then
+			if poll.add(m.loop, c.fd, poll.POLL_READ, POLL_IPC) < 0 then
+				cli.fail("warning: cannot watch control socket client\n")
+				ipc.close(s)
+				return false
+			end
+			c.watched = true
+		end
+		if c.initial or c.state == ipc.ONCE or c.state == ipc.STATUS then requested = true end
+		i += 1
+	end
+	return requested
+end
+
+function reply_control(s: *ipc.IpcServer, report: *cli.Presence, publish: bool)
+	local buf: [admin.SNAPSHOT_CAP]u8
+	local event = true
+	while true do
+		local formatted = false
+		local len: usize = 0
+		local i: usize = 0
+		while i < ipc.MAX_CLIENTS do
+			local c = &s.clients[i]
+			local once = (event and c.state == ipc.ONCE) or (not event and c.state == ipc.STATUS)
+			local stream = event and c.state == ipc.EVENTS and (publish or c.initial)
+			if once or stream then
+				if not formatted then
+					len = admin.format_snapshot(report, event, &buf[0])
+					formatted = true
+					if len == 0 then
+						cli.fail("warning: control snapshot exceeds buffer\n")
+						break
+					end
+					if publish and event then ipc.broadcast(s, &buf[0], len) end
+				end
+				if once then ipc.reply_once(s, i, &buf[0], len)
+				elseif not publish then ipc.send_event(c, &buf[0], len) end
+			end
+			i += 1
+		end
+		if not event then break end
+		event = false
+	end
+end
+
 export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	m.socket = socket
 	m.device = device
@@ -1345,6 +1629,13 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	if poll.open(&loop) < 0 then return cli.fail("cannot open poller\n") end
 	defer poll.close(&loop)
 	m.loop = &loop
+	if not iface.configure_ipv6(&m.iface_name[0], m.road, (m.slot + 1) as u8) then cli.fail("warning: cannot configure Road IPv6\n") end
+	local path: [108]u8
+	defer ipc.close(&m.ipc_srv)
+	if not ipc.default_path(".", m.envp, &path[0], 108) or not ipc.open(&m.ipc_srv, &path[0]) or poll.add(&loop, m.ipc_srv.listen_fd, poll.POLL_READ, POLL_IPC) < 0 then
+		ipc.close(&m.ipc_srv)
+		cli.fail("warning: local control socket unavailable\n")
+	end
 	if poll.add(&loop, socket.fd as i64, poll.POLL_READ, 1) < 0 or poll.add(&loop, device.handle, poll.POLL_READ, 2) < 0 then return cli.fail("cannot watch UDP/TUN\n") end
 	local offers: i64 = -1
 	if m.service then
@@ -1361,7 +1652,8 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	if monitor < 0 then cli.fail("warning: network change monitoring unavailable\n") end
 	defer close_monitor(monitor)
 	defer _close_dns(m)
-	defer close_tcp(m)
+	defer close_tcp(m, &m.primary)
+	defer close_tcp(m, &m.secondary)
 	defer ping.server_close(&m.ping, &loop)
 	if m.service then
 		m.dir_files_dirty = true
@@ -1414,6 +1706,7 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 		local sec = clock.clock_realtime_ns() / 1000000000
 		if sec == 0 or sec < m.checked then return cli.fail("invalid mesh clock\n") end
 		m.checked = sec
+		local check_ipc = now >= next_tick
 		if now >= poll_deadline(m, now, next_tick) then
 			if not tick(m, now) then return cli.fail("mesh handshake or control send failed\n") end
 			ping.server_tick(&m.ping, &loop, now)
@@ -1423,8 +1716,12 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 		while i < (count as usize) do
 			if events[i].user_data == 1 then
 				if not incoming(m, now, &buf[0]) then return cli.fail("mesh receive failed\n") end
-			elseif events[i].user_data == POLL_TCP then
-				if not tcp_ready(m, now, events[i].events) then close_tcp(m) end
+			elseif events[i].user_data == POLL_IPC then
+				check_ipc = true
+			elseif events[i].user_data == POLL_TCP or events[i].user_data == POLL_BACKUP_TCP then
+				local path = &m.primary
+				if events[i].user_data == POLL_BACKUP_TCP then path = &m.secondary end
+				if not tcp_ready(m, path, now, events[i].events) then close_tcp(m, path) end
 			elseif events[i].user_data == POLL_OFFERS then
 				local signal: [128]u8
 				local n = osfs.read(offers, &signal[0], 128)
@@ -1451,7 +1748,9 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 			elseif events[i].user_data == 2 and not outgoing(m, now, &buf[0]) then return cli.fail("mesh send failed\n") end
 			i += 1
 		end
-		if m.service and (m.presence_dirty or now >= next_report) then
+		local requested = check_ipc and m.ipc_srv.inode ~= 0 and control_ready(m)
+		local publish = (m.service or m.ipc_srv.inode ~= 0) and (m.presence_dirty or now >= next_report)
+		if publish or requested then
 			local report: cli.Presence
 			mem.zero(&report as *u8, sizeof(cli.Presence))
 			report.version = m.floor
@@ -1460,6 +1759,8 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 			while slot < m.wanted_count do
 				local peer_slot = m.wanted[slot]
 				local route = &m.routes[peer_slot]
+				report.peer_caps[peer_slot] = route.caps
+				if route.caps_known then report.peer_caps_known[peer_slot] = 1 end
 				if _route_active(m, route, now) and now < route.link.expires then
 					report.peers[peer_slot] = 1
 					report.path_mtu[peer_slot] = route.path_mtu as u16
@@ -1478,12 +1779,28 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 				end
 				slot += 1
 			end
-			report.hub_transport = 0
-			if m.hub_tcp_since ~= 0 then report.hub_transport = 1 end
+			local active = &m.hub
+			local standby = &m.backup_endpoint
+			if m.hub_tcp_since ~= 0 then
+				report.hub_transport = 1
+				active = &m.tcp_hub
+				if m.backup_tcp_fixed then standby = &m.backup_tcp end
+				if m.hub_backup then standby = active end
+			end
+			report.hub_backup = m.hub_backup
+			local active_len = udp.addr_format(active, &report.active_hub[0], 64)
+			if active_len > 0 then report.active_hub_len = active_len as u8 end
+			if m.backup_enabled then
+				local backup_len = udp.addr_format(standby, &report.backup_hub[0], 64)
+				if backup_len > 0 then report.backup_hub_len = backup_len as u8 end
+			end
 			mem.copy(&report.metrics as *u8, &m.metrics as *const u8, sizeof(cli.Telemetry))
-			cli.publish(&report, sec, true)
-			m.presence_dirty = false
-			next_report = now + 2000
+			if publish then
+				if m.service then cli.publish(&report, sec, true) end
+				m.presence_dirty = false
+				next_report = now + 2000
+			end
+			if m.ipc_srv.inode ~= 0 then reply_control(&m.ipc_srv, &report, publish) end
 		end
 	end
 	return 0

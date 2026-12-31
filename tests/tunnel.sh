@@ -67,7 +67,7 @@ wait_tunnel() {
 }
 
 check_traffic() {
-	ping -q -w 3 -i .2 -c 3 -M do -s 1220 10.10.0.2
+	ping -q -w 3 -i .2 -c 3 -M do -s 1300 10.10.0.2
 	ip netns exec other ping -q -w 3 -i .2 -c 3 10.10.0.1
 }
 
@@ -122,14 +122,14 @@ if [ "${MANAGED:-0}" = 1 ]; then
 	wait_link
 	ip addr add 10.10.0.1 peer 10.10.0.2 dev sr0
 	ip link set sr0 up
-	ip link show sr0 | grep -q 'mtu 1248'
+	ip link show sr0 | grep -q 'mtu 1328'
 
 	ip netns exec other "$bin" managed sr0 192.0.2.2:51820 42 "$ver" /run/road/slot1.map < /run/b.key 2>/run/slot1.err &
 	server=$!
 	wait_link -n other
 	ip -n other addr add 10.10.0.2 peer 10.10.0.1 dev sr0
 	ip -n other link set sr0 up
-	ip -n other link show sr0 | grep -q 'mtu 1248'
+	ip -n other link show sr0 | grep -q 'mtu 1328'
 
 	# Live renewal across a Road version bump before the initial TTL lapses.
 	road revoke 1
@@ -213,14 +213,14 @@ else
 fi
 wait_link -n other
 ip -n other addr add 10.10.0.2 peer 10.10.0.1 dev sr0
-if [ "${KERNEL_PEER:-0}" = 1 ]; then ip -n other link set sr0 mtu 1248; fi
+if [ "${KERNEL_PEER:-0}" = 1 ]; then ip -n other link set sr0 mtu 1328; fi
 ip -n other link set sr0 up
 "$bin" "$role" sr0 192.0.2.1:51820 192.0.2.2:51820 10.10.0.1 10.10.0.2 "$b" < /run/a.key &
 client=$!
 wait_link
 ip addr add 10.10.0.1 peer 10.10.0.2 dev sr0
 ip link set sr0 up
-ip link show sr0 | grep -q 'mtu 1248'
+ip link show sr0 | grep -q 'mtu 1328'
 if [ "$role" = listen ]; then
 	ip netns exec other wg set sr0 peer "$a" endpoint 192.0.2.1:51820 persistent-keepalive 25
 fi

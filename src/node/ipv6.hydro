@@ -1,0 +1,46 @@
+module_version 0, 1, 0
+
+import "std/mem.asm" as mem
+import "std/net/ip.asm" as ip
+
+region text
+
+// Slots here are host numbers (1..254), not zero-based directory indices.
+export function ula_addr(road: u64, slot: u8, out: *u8)
+	out[0] = 0xfd
+	out[1] = 0x73
+	local i: usize = 8
+	while i > 2 do
+		i -= 1
+		out[i] = (road & 255) as u8
+		road = road >> 8
+	end
+	mem.zero(&out[8], 7)
+	out[15] = slot
+end
+
+export function ula_format(addr: *const u8, out: *u8, cap: usize): usize
+	local n = ip.format_ipv6(addr, out, cap)
+	if n > 0 and n < cap then out[n] = 0 end
+	return n
+end
+
+export function ula_slot(road: u64, addr: *const u8): u8
+	if addr == nil or addr[15] == 0 or addr[15] == 255 then return 0 end
+	local expected: [16]u8
+	ula_addr(road, addr[15], &expected[0])
+	if not mem.eq(addr, &expected[0], 15) then return 0 end
+	return addr[15]
+end
+
+export function packet_src_slot(road: u64, pkt: *const u8, len: usize): u8
+	if pkt == nil or len < 40 or (pkt[0] >> 4) ~= 6 then return 0 end
+	return ula_slot(road, &pkt[8])
+end
+
+export function packet_dst_slot(road: u64, pkt: *const u8, len: usize): u8
+	if pkt == nil or len < 40 or (pkt[0] >> 4) ~= 6 then return 0 end
+	return ula_slot(road, &pkt[24])
+end
+
+end

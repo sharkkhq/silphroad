@@ -30,6 +30,7 @@ import "store.asm" as store
 import "cli.asm" as cli
 import "std/parse.asm" as parse
 import "std/json.asm" as json
+import "ipc.asm" as ipc
 import "admin.asm" as admin
 import "ping.asm" as ping
 import "join.asm" as join
@@ -89,6 +90,7 @@ emit parse.text
 emit json.text
 emit json.text_writer
 emit ping.text
+emit ipc.text
 emit admin.text
 emit join.text
 emit directory.text
@@ -116,6 +118,7 @@ emit codec.rodata
 emit store.rodata
 emit cli.rodata
 emit ping.rodata
+emit ipc.rodata
 emit admin.rodata
 emit join.rodata
 emit directory.rodata

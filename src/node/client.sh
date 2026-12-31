@@ -50,6 +50,18 @@ resolve() {
     esac
     endpoint=$host:$port
 }
+backup_endpoint() {
+    server=$1
+    case $server in
+        \[*\]:*)
+            host=${server%:*}; port=${server##*:}
+            case $host in ''|*[^a-fA-F0-9:.\[\]]*) die 'invalid backup hub address';; esac
+            case $port in ''|*[!0-9]*) die 'invalid backup hub port';; esac
+            [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die 'invalid backup hub port'
+            endpoint=$host:$port;;
+        *) resolve;;
+    esac
+}
 ssh_client_conf_body() {
     cat <<'SSHCONF'
 # Managed by Silph Road
@@ -93,6 +105,7 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 ExecStopPost=-/var/lib/silphroad/silphroad dns-cleanup
 ExecStopPost=/var/lib/silphroad/silphroad firewall cleanup
 NoNewPrivileges=yes
+EnvironmentFile=-/etc/default/silphroad
 
 [Install]
 WantedBy=multi-user.target
@@ -1320,10 +1333,19 @@ if [ "$action" = resume ]; then
     read -r server pin name < "$home/identity"
     read -r road version slot < "$home/assignment"
     resolve
+    set -- service "$endpoint" "$pin" "$road" "$version" "$slot"
+    if [ -n "${BACKUP_HUB:-${SILPHROAD_BACKUP_HUB-}}" ]; then
+        backup_endpoint "${BACKUP_HUB:-${SILPHROAD_BACKUP_HUB-}}"
+        set -- "$@" --backup-hub "$endpoint"
+    fi
+    if [ -n "${BACKUP_TCP_HUB:-${SILPHROAD_BACKUP_TCP_HUB-}}" ]; then
+        backup_endpoint "${BACKUP_TCP_HUB:-${SILPHROAD_BACKUP_TCP_HUB-}}"
+        set -- "$@" --backup-tcp-hub "$endpoint"
+    fi
     # Runtime files are read by ssh, sshd and unprivileged status queries.
     umask 022
     "$bin" firewall watch </dev/null &
-    exec "$bin" service "$endpoint" "$pin" "$road" "$version" "$slot" < "$home/node.key"
+    exec "$bin" "$@" < "$home/node.key"
 fi
 if [ "$action" = register ]; then
     case $target in ''|*[!a-z0-9-]*) die 'invalid service name';; esac
@@ -1539,7 +1561,7 @@ mesh_unit_slot() {
     for arg in "$@"; do
         if [ -n "$skip" ]; then skip=; continue; fi
         case "$arg" in
-            --tcp-hub) skip=1;;
+            --tcp-hub|--backup-hub|--backup-tcp-hub) skip=1;;
             --persist-tun|--no-persist-tun) ;;
             *)
                 pos=$((pos + 1))

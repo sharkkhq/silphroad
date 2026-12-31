@@ -143,7 +143,7 @@ With a fresh connection report, `silphroad` shows hub connectivity, online peers
 
 After `sudo silphroad install` and `silphroad reup`, **Abra registers by binding TCP 7742 on the exact Road IPv4 address as the installed operator**. No Abra extension is required. Applications can also call `silphroad register abra` after binding for immediate registration and confirmation. Only a preconfigured service with a matching listener can register; callers cannot request arbitrary ports. The client checks Linux socket tables every two seconds outside the packet loop, restores registrations on restart and removes exceptions when the listener disappears. Wildcard, loopback and other users' sockets do not register. This matches a UID and endpoint, not an executable; any process with the same UID can provide that service.
 
-The service inserts a temporary IPv4 INPUT exception **before UFW**, only on its own `srN` interface from `10.10.0.0/24` to its exact Road address. On kernels without `xt_conntrack`, the client warns and leaves replies to host policy instead of opening broad inbound ports. Defaults otherwise accept replies, ping and, after `silphroad ssh enable`, TCP 22. Other traffic follows host policy. There is no forwarding or persistent UFW edit. `iptables` and `iptables-restore` (including iptables-nft) are required for automatic rules; independent native nftables chains can still drop traffic. Standalone `client`, `mesh` and static tunnel commands leave the firewall alone.
+The service inserts temporary INPUT rules **before UFW**, only on its own `srN` interface. IPv4 matches `10.10.0.0/24` to the exact Road address. When `ip6tables` and `ip6tables-restore` are available, IPv6 applies the same policy between Road addresses in `fd73::/16`, including per-peer service restrictions. On kernels without `xt_conntrack`, the client warns and leaves replies to host policy instead of opening broad inbound ports. Defaults otherwise accept replies, ping and, after `silphroad ssh enable`, TCP 22. Other traffic follows host policy. There is no forwarding or persistent UFW edit. `iptables` and `iptables-restore` (including iptables-nft) are required for automatic rules; independent native nftables chains can still drop traffic. Standalone `client`, `mesh` and static tunnel commands leave the firewall alone.
 
 **Custom policy:** create `/etc/silphroad/firewall.conf` as root (not group/world writable). Each `service NAME PROTOCOL PORT UID PEERS` entry registers a listener. Use a lowercase name of up to 32 letters, digits or hyphens, your numeric `id -u`, and either `all` or a comma-separated list of Road IPv4 addresses. For example:
 
@@ -315,7 +315,7 @@ done
 road version
 ```
 
-Distribute that version as `VERSION`. For a standalone foreground client, run the following on each host with `CAP_NET_ADMIN` and access to `/dev/net/tun`. No systemd, shell helpers or iproute2 are needed at runtime. The client assigns the slot address, sets MTU 1200 and brings up the tunnel. Closing it removes the interface and its route.
+Distribute that version as `VERSION`. For a standalone foreground client, run the following on each host with `CAP_NET_ADMIN` and access to `/dev/net/tun`. No systemd, shell helpers or iproute2 are needed at runtime. The client assigns the slot address, sets MTU 1280 and brings up the tunnel. Closing it removes the interface and its route.
 
 ```sh
 sudo "$bin" client "$HUB" "$HUB_PUB" 42 "$VERSION" "$SLOT" < node.key
@@ -333,9 +333,9 @@ ping 10.10.0.2
 
 Apply local firewall rules before bringing the interface up. The peer list is a local allowlist, not authorization. Both nodes need approval and reciprocal grants. `road revoke 0 1` and `road revoke 1 0` withdraw the pair without stopping other routes. The hub reloads `road.db` every second. Nodes request maps every five seconds, drop denied routes and enforce 30-second leases even during a hub outage. Retain the highest trusted `VERSION` across restarts; runtime version tracking is in memory only.
 
-The hub observes the source of authenticated confirmations on the same UDP socket used for peer traffic. It forwards separately encrypted peer messages while both endpoints probe each other. Two authenticated probe round trips select the direct path. Clients use compact checks between full-MTU probes; repeated full-size failures step down to 1080, then 960, and verify the smaller size. Direct paths carry packets up to their discovered MTU; larger packets can use the hub relay. During outbound traffic, direct silence triggers 200 ms checks; two missed replies normally return traffic to the relay in under a second. Idle peers probe every five seconds. When Linux permits route monitoring, link, IPv4 address and route changes trigger immediate hub reconnection and direct probes without discarding the current session. Mesh MTU is 1200 to fit both layers. The hub can see peer identities and traffic metadata and is trusted to authorize keys, but does not receive the inner session keys.
+The hub observes the source of authenticated confirmations on the same UDP socket used for peer traffic. It forwards separately encrypted peer messages while both endpoints probe each other. Two authenticated probe round trips select the direct path. Clients use compact checks between full-MTU probes; repeated full-size failures step down to 1080, then 960, and verify the smaller size. Direct paths carry packets up to their discovered MTU; larger packets can use the hub relay. During outbound traffic, direct silence triggers 200 ms checks; two missed replies normally return traffic to the relay in under a second. Idle peers probe every five seconds. When Linux permits route monitoring, link, IPv4 address and route changes trigger immediate hub reconnection and direct probes without discarding the current session. Mesh MTU is 1280 to fit both layers. The hub can see peer identities and traffic metadata and is trusted to authorize keys, but does not receive the inner session keys.
 
-To enable encrypted TCP relay fallback, start the hub with `silphroad hub 0.0.0.0:51800 --tcp-listen 0.0.0.0:443` (or set `SILPHROAD_TCP_LISTEN`), and append `--tcp-hub HUB_IP:443` to the client/mesh command (or set `SILPHROAD_TCP_HUB`). IPv6 literals use brackets, e.g. `[2001:db8::1]:51800` and `[2001:db8::1]:443`. The hub keeps UDP-only behavior when no TCP listener is configured. Clients retry UDP while on TCP and migrate back after an authenticated UDP reply. TCP frames carry the same end-to-end encrypted hub packets; TCP itself is not TLS. `silphroad status --json` reports `hub_transport` (`udp` or `tcp`), and peer entries include `path_mtu` when known.
+To enable encrypted TCP relay fallback, start the hub with `silphroad hub 0.0.0.0:51800 --tcp-listen 0.0.0.0:443` (or set `SILPHROAD_TCP_LISTEN`), and append `--tcp-hub HUB_IP:443` to the client/mesh command (or set `SILPHROAD_TCP_HUB`). IPv6 literals use brackets, e.g. `[2001:db8::1]:51800` and `[2001:db8::1]:443`. The hub keeps UDP-only behavior when no TCP listener is configured. Clients try primary TCP before switching to a backup hub. On backup TCP they probe both primary transports and switch back only after authentication. Clients retry UDP while on TCP and migrate back after an authenticated UDP reply. TCP frames carry the same end-to-end encrypted hub packets; TCP itself is not TLS. `silphroad status --json` reports `hub_transport` (`udp` or `tcp`), and peer entries include `path_mtu` when known.
 
 ## Connect two hosts
 
@@ -356,7 +356,7 @@ sudo ./build/silphroad listen sr0 192.0.2.2:51820 192.0.2.1:51820 10.10.0.2 10.1
 sudo ./build/silphroad dial sr0 192.0.2.1:51820 192.0.2.2:51820 10.10.0.1 10.10.0.2 "$B_PUBLIC" < node.key
 ```
 
-In another terminal on each host, assign the same addresses as above. The node sets MTU 1248; Linux installs the peer route. Apply host firewall policy before bringing the link up. Address pinning does **not** limit which services the peer can reach.
+In another terminal on each host, assign the same addresses as above. The node sets MTU 1328; Linux installs the peer route. Apply host firewall policy before bringing the link up. Address pinning does **not** limit which services the peer can reach.
 
 ```sh
 # Host B
@@ -430,7 +430,7 @@ Exit codes on failure are distinct nonzero values: `1` invalid arguments, `2` bi
 
 - Low-level `mesh` requires an explicit peer list, a reachable IPv4 UDP hub and synchronized clocks. Use the interactive client for automatic peer discovery, private DNS and local service policies. There is no TCP fallback or Tailscale control-plane compatibility.
 - `road.db` is not encrypted and relies on directory permissions. Local `managed` maps remain unsigned trusted files; `mesh` authenticates the hub instead.
-- `managed` creates a TUN interface with `CAP_NET_ADMIN`; it sets MTU 1248 and does not configure addresses/routes.
+- `managed` creates a TUN interface with `CAP_NET_ADMIN`; it sets MTU 1328 and does not configure addresses/routes.
 - Manual `dial`/`listen` cannot be combined with `managed`; choose one mode.
 - Tunnel traffic is IPv4 only, and addresses are pinned to the local/peer tunnel addresses in the map.
 - The node runs on Linux x86-64 and ARM64. The dashboard and its bundled download are x86-64 only. Windows 11 runtime coverage is limited to the [Link suites](tests/windows/README.md), not Wintun or the daemon.
