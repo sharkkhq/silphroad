@@ -53,6 +53,49 @@ done
 doctor
 expect 'Hub: unknown'
 expect 'Services: unknown'
+(
+    # POSIX function names cannot contain hyphens. Keep ufw config local too.
+    script=${script//firewall-cmd/firewall_cmd}
+    script=${script//\/etc\/ufw\/ufw.conf/runtime\/ufw.conf}
+    fixtures+=$'\n'$(cat <<'EOF'
+command() {
+    case " $tools " in
+        *" $2 "*) return 0;;
+        *) return 1;;
+    esac
+}
+firewall_cmd() {
+    case "$1" in
+        --state) [ "${running:-no}" = yes ];;
+        --get-zones) echo "public ${zone:-silphroad-test} trusted";;
+    esac
+}
+ufw() { [ "$1" = status ] && echo "Status: ${status:-inactive}"; }
+EOF
+)
+    export tools='firewall_cmd ufw nft iptables iptables-restore'
+    running=yes status=active zone=silphroad doctor
+    expect 'Firewall: firewalld running'
+    expect 'Firewall: firewalld silphroad zone present'
+    test "$(grep -c '^Firewall:' report)" = 2
+    running=yes doctor
+    expect 'Firewall: firewalld silphroad zone not created yet (created on firewall apply)'
+    status=active doctor
+    expect 'Firewall: ufw active (iptables tools present)'
+    expect 'conntrack'
+    doctor
+    expect 'Firewall: iptables tools present'
+    expect 'conntrack'
+    echo ENABLED=yes > runtime/ufw.conf
+    doctor
+    expect 'Firewall: ufw active'
+    tools='ufw nft iptables' doctor
+    expect 'Firewall: nftables tools present'
+    test "$(grep -c '^Firewall:' report)" = 1
+    tools='' doctor
+    expect 'Firewall: automatic rules need firewalld, nft, or iptables/iptables-restore; check host policy'
+    test "$(grep -c '^Firewall:' report)" = 1
+)
 version=$("$bin" version --short)
 printf 'client %s 1\nhub 0.0.1 1\n' "$version" > runtime/version.info
 printf '1 10.10.0.2 laptop\n253 10.10.0.254 last\n' > runtime/peers

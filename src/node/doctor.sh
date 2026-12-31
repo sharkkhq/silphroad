@@ -1,5 +1,5 @@
 # Embedded as /bin/sh -c SCRIPT EXECUTABLE PEER. Never enter the operator handler.
-set -fu
+set -efu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 LC_ALL=C
 export PATH LC_ALL
@@ -43,7 +43,7 @@ if readable "$run/.presence"; then
                 else if (known == 1) printf "%d", (b[7604+i*4] % 2 ? 2 : 1)
                 else printf "-"
             }
-        }')
+        }') || presence=
 fi
 cli=$("$0" version --short 2>/dev/null) || cli=
 client=
@@ -173,15 +173,29 @@ if [ -n "$presence" ] && [ -n "$name" ] && [ -n "$addr" ]; then
         esac
     fi
 fi
-if command -v iptables >/dev/null && command -v iptables-restore >/dev/null; then
-    echo 'Firewall: iptables tools present; active rules unknown (sudo silphroad firewall status)'
+if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+    echo 'Firewall: firewalld running; active rules unknown (sudo silphroad firewall status)'
+    if firewall-cmd --get-zones 2>/dev/null | tr ' ' '\n' | grep -qx silphroad; then
+        echo 'Firewall: firewalld silphroad zone present'
+    else
+        echo 'Firewall: firewalld silphroad zone not created yet (created on firewall apply)'
+    fi
+elif command -v iptables >/dev/null 2>&1 && command -v iptables-restore >/dev/null 2>&1; then
+    if command -v ufw >/dev/null 2>&1 &&
+        { ufw status 2>/dev/null | grep -q '^Status: active' || grep -Eq '^ENABLED=yes$' /etc/ufw/ufw.conf 2>/dev/null; }; then
+        echo 'Firewall: ufw active (iptables tools present); active rules unknown (sudo silphroad firewall status)'
+    else
+        echo 'Firewall: iptables tools present; active rules unknown (sudo silphroad firewall status)'
+    fi
+    if [ -d /sys/module/xt_conntrack ] || grep -qx conntrack /proc/net/ip_tables_matches 2>/dev/null; then
+        echo 'Firewall: xt_conntrack present'
+    else
+        echo 'Firewall: optional conntrack support unknown; check that host policy allows replies'
+    fi
+elif command -v nft >/dev/null 2>&1; then
+    echo 'Firewall: nftables tools present; active rules unknown (sudo silphroad firewall status)'
 else
-    echo 'Firewall: automatic rules need iptables and iptables-restore; check host policy'
-fi
-if [ -d /sys/module/xt_conntrack ] || grep -qx conntrack /proc/net/ip_tables_matches 2>/dev/null; then
-    echo 'Firewall: xt_conntrack present'
-else
-    echo 'Firewall: optional conntrack support unknown; check that host policy allows replies'
+    echo 'Firewall: automatic rules need firewalld, nft, or iptables/iptables-restore; check host policy'
 fi
 
 path=
@@ -245,6 +259,7 @@ elif [ -z "$route_ok" ]; then
     echo 'Abra: advertised; reachability unknown until the Road route is verified'
 else
     # Connect only to the selected advertisement, without sending application data.
+    probe_status=0
     python3 -IBS -c '
 import errno, socket, sys
 with socket.socket() as s:
@@ -257,8 +272,8 @@ with socket.socket() as s:
         sys.exit(4)
     if rc in (errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENETDOWN):
         sys.exit(2)
-    sys.exit(bool(rc))' "$iface" "$addr" "$port" 2>/dev/null
-    case $? in
+    sys.exit(bool(rc))' "$iface" "$addr" "$port" 2>/dev/null || probe_status=$?
+    case $probe_status in
         0) echo "Abra: advertised; TCP $addr:$port reachable";;
         2) echo "Abra: advertised but TCP $addr:$port unreachable; check the peer listener and both firewalls";;
         3) echo "Abra: advertised but TCP $addr:$port refused; check the listener and firewall rejects on $addr";;
