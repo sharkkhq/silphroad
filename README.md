@@ -50,6 +50,12 @@ For incoming SSH, run `silphroad ssh enable` on the destination with OpenSSH Ser
 
 **No hub?** The [standalone preview](GUIDE.md#standalone-mesh-offline-preview) connects devices on a LAN even without internet. It currently requires manual setup.
 
+## Linux firewall
+
+Silph Road automatically detects `firewalld`, native `nftables`, `ufw`, or `iptables`/`ip6tables` for tunnel-only rules. To override detection, set `backend` in `/etc/silphroad/firewall.conf` (for example, `backend nftables`). The optional directive accepts `backend auto|firewalld|nftables|ufw|iptables` and defaults to `auto`.
+
+Run `silphroad doctor` to see what it detects and `sudo silphroad firewall status` to inspect active rules.
+
 Silph Road is experimental and hasn't been audited for production use.
 
 [Setup and troubleshooting](GUIDE.md) · [Updates](GUIDE.md#versioning-and-updates) · [Releases](https://github.com/sharkkhq/silphroad/releases) · [Changelog](CHANGELOG.md) · [Wishlist](TODO.md)

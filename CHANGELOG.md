@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.4.0] - 2026-12-31
 
 ### Added
+- Linux firewall auto-detection for `firewalld`, native `nftables`, `ufw`, and `iptables`/`ip6tables`, with an optional `backend` override.
 - Real TLS 1.3 TCP relay transport (`--tcp-listen`, `--tcp-hub`, default port 443) with backward-compatible legacy hub framing detection, non-blocking `POLL_WRITE` backpressure, and reserved control-frame headroom.
 - UDP-blocked enrollment and hub discovery: hubs advertise TCP/TLS relay capability/port, and `hub-key`, `request`, `lookup`, and `join` fall back to TLS automatically when UDP is blocked.
 - Redundant backup hub support (`--backup-hub`, `--backup-tcp-hub` / `BACKUP_HUB`, `BACKUP_TCP_HUB`) with authenticated primary-to-backup failover, live failback probing, and visible degraded-path status (`degraded`, `degraded_reason`, `active_hub`, `backup_hub`) across `status`, `status --json`, and `events --json`.
