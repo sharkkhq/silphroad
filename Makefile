@@ -126,6 +126,7 @@ test: build/tests node
 	sh tests/discover.sh
 	bash tests/overview.sh
 	bash tests/doctor.sh
+	bash tests/firewall.sh
 	bash tests/json.sh
 	bash tests/everyday.sh
 	sh tests/p1_ops.sh

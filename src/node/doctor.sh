@@ -180,13 +180,20 @@ if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>
     else
         echo 'Firewall: firewalld silphroad zone not created yet (created on firewall apply)'
     fi
-elif command -v iptables >/dev/null 2>&1 && command -v iptables-restore >/dev/null 2>&1; then
-    if command -v ufw >/dev/null 2>&1 &&
-        { ufw status 2>/dev/null | grep -q '^Status: active' || grep -Eq '^ENABLED=yes$' /etc/ufw/ufw.conf 2>/dev/null; }; then
-        echo 'Firewall: ufw active (iptables tools present); active rules unknown (sudo silphroad firewall status)'
+elif command -v ufw >/dev/null 2>&1 && command -v iptables >/dev/null 2>&1 && command -v iptables-restore >/dev/null 2>&1 &&
+    { ufw status 2>/dev/null | grep -q '^Status: active' || grep -Eq '^ENABLED=yes$' /etc/ufw/ufw.conf 2>/dev/null; }; then
+    echo 'Firewall: ufw active (iptables tools present); active rules unknown (sudo silphroad firewall status)'
+    if [ -d /sys/module/xt_conntrack ] || grep -qx conntrack /proc/net/ip_tables_matches 2>/dev/null; then
+        echo 'Firewall: xt_conntrack present'
     else
-        echo 'Firewall: iptables tools present; active rules unknown (sudo silphroad firewall status)'
+        echo 'Firewall: optional conntrack support unknown; check that host policy allows replies'
     fi
+elif command -v nft >/dev/null 2>&1 &&
+    { ! command -v iptables >/dev/null 2>&1 || ! command -v iptables-restore >/dev/null 2>&1 ||
+      nft list chain inet filter input 2>/dev/null | grep -Eq '(hook input .* policy (drop|reject)|^[[:space:]]*(drop|reject)([[:space:]]|$))'; }; then
+    echo 'Firewall: nftables tools present; active rules unknown (sudo silphroad firewall status)'
+elif command -v iptables >/dev/null 2>&1 && command -v iptables-restore >/dev/null 2>&1; then
+    echo 'Firewall: iptables tools present; active rules unknown (sudo silphroad firewall status)'
     if [ -d /sys/module/xt_conntrack ] || grep -qx conntrack /proc/net/ip_tables_matches 2>/dev/null; then
         echo 'Firewall: xt_conntrack present'
     else
