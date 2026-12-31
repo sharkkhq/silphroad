@@ -5,6 +5,7 @@ import "std/mem.asm" as mem
 import "directory.asm" as directory
 import "std/abi/linux.asm" as sys
 import "std/os/fs.asm" as osfs
+import "std/os/linux_proc.asm" as proc
 import "state.asm" as state
 
 export const MSG_SERVICES: u8 = 5
@@ -122,6 +123,13 @@ function _parse_offer(line: *const u8, len: usize, out: *Offer): bool
 	out.port = port_val as u16
 	out.peers[octet_val >> 3] = (1 << (octet_val & 7)) as u8
 	return true
+end
+
+// Block SIGUSR1 before exposing the descriptor; coalesced signals read the latest snapshot.
+export function watch_offers(): i64
+	local mask: u64 = 1 << 9
+	if proc.rt_sigprocmask(0, &mask, nil, 8) < 0 then return -1 end
+	return proc.signalfd4(-1, &mask, 8, (sys.O_NONBLOCK | sys.O_CLOEXEC) as i32) as i64
 end
 
 // The watcher sorts rows by name. Merge the recipients of each listener so

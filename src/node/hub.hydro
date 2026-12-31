@@ -77,11 +77,13 @@ export struct JoinSession
 	expires: u64
 	active: bool
 	done: bool
+	relay_info: bool
 	status: u8
 end
 
 export struct Connection
 	stream: tcp.Stream
+	remote: udp.UdpAddr
 	slot: usize
 	deadline: u64
 end
@@ -94,6 +96,8 @@ export struct Hub
 	private_key: [32]u8
 	socket: udp.UdpSocket
 	listener: i64
+	tcp_port: u16
+	identity: tcp.Identity
 	connections: [TCP_SLOTS]Connection
 	loop: *poll.Poller
 	checked: u64
@@ -374,6 +378,9 @@ end
 
 // Serialize enrollment with CLI/dashboard writes without stalling relay traffic.
 function _perform_join(hub: *Hub, slot: usize, key: *const u8, invitation: *const u8, endpoint: *const udp.UdpAddr, name_len: usize, assigned: *usize): u8
+	// The stream index routes replies but is not a persistable endpoint.
+	local idx = _tcp_index(endpoint)
+	if idx < TCP_SLOTS then endpoint = &hub.connections[idx].remote end
 	local now_sec = clock.clock_realtime_ns() / 1000000000
 	if now_sec == 0 or now_sec < hub.checked then
 		return join.STATUS_STATE
@@ -416,9 +423,11 @@ function _perform_join(hub: *Hub, slot: usize, key: *const u8, invitation: *cons
 end
 
 function _send_join_result(hub: *Hub, js: *JoinSession, origin: *const udp.UdpAddr, status: u8)
-	local res: [join.RESULT_SIZE]u8
+	local res: [join.RESULT_PADDED]u8
+	mem.zero(&res[0], join.RESULT_PADDED)
 	join.encode_result(&res[0], status)
-	local sealed = transport.seal(&js.link.current, &res[0], join.RESULT_SIZE, &hub.tx[0], transport.MTU)
+	if js.relay_info then tcp.advertise(&res[join.RESULT_PADDED - 3], hub.tcp_port) end
+	local sealed = transport.seal(&js.link.current, &res[0], join.RESULT_PADDED, &hub.tx[0], transport.MTU)
 	if sealed > 0 then
 		_send_raw(hub, origin, &hub.tx[0], sealed)
 	end
@@ -437,6 +446,7 @@ function _handle_join_control(hub: *Hub, js: *JoinSession, origin: *const udp.Ud
 		end
 		local result: [32]u8
 		join.assignment(&result[0], &hub.state, assigned)
+		if js.relay_info then tcp.advertise(&result[29], hub.tcp_port) end
 		local n = transport.seal(&js.link.current, &result[0], 32, &hub.tx[0], transport.MTU)
 		_send_raw(hub, origin, &hub.tx[0], n)
 		return
@@ -514,6 +524,7 @@ function _handle_join_transport(hub: *Hub, now: u64, key: *const u8, wire_len: u
 		if len < 0 then return end
 		// Cached results belong only to retransmits under the same session keys.
 		js.done = false
+		js.relay_info = len == 0 and hub.rx[0] == join.RELAY_CONFIRM and hub.tcp_port ~= 0
 		if len > 0 then
 			_handle_join_control(hub, js, origin, len as usize)
 		end
@@ -530,7 +541,11 @@ function _handle_join_datagram(hub: *Hub, now: u64, n: usize, origin: *const udp
 	if n <= join.PREFIX_SIZE or n > JOIN_WIRE_MAX then return end
 	local key: [32]u8
 	defer mem.secure_zero(&key[0], 32)
-	if not join.read_prefix(&hub.rx[0], &key[0]) or _is_zero_key(&key[0]) then return end
+	if hub.rx[0] == join.RELAY_CONFIRM then
+		if n ~= join.PREFIX_SIZE + transport.HEADER_SIZE + transport.TAG_SIZE or hub.rx[join.PREFIX_SIZE] ~= 4 then return end
+		mem.copy(&key[0], &hub.rx[1], join.KEY_SIZE)
+	elseif not join.read_prefix(&hub.rx[0], &key[0]) then return end
+	if _is_zero_key(&key[0]) then return end
 	local wire_len = n - join.PREFIX_SIZE
 	if hub.rx[join.PREFIX_SIZE] ~= 4 then
 		_handle_join_handshake(hub, now, &key[0], wire_len, origin)
@@ -812,6 +827,12 @@ function _handle_transport(hub: *Hub, now: u64, slot: usize, wire_len: usize, or
 			mem.copy(&c.endpoint as *u8, origin as *const u8, sizeof(udp.UdpAddr))
 		end
 		c.connected = true
+		if hub.tcp_port ~= 0 then
+			local info: [3]u8
+			tcp.advertise(&info[0], hub.tcp_port)
+			local sealed = transport.seal(&c.link.current, &info[0], 3, &hub.tx[0], transport.MTU)
+			_send_client(hub, c, &hub.tx[0], sealed, false)
+		end
 		c.has_pending = false
 		mem.zero(&c.pending_endpoint as *u8, sizeof(udp.UdpAddr))
 	end
@@ -820,16 +841,26 @@ end
 
 function _handle_datagram(hub: *Hub, now: u64, n: usize, origin: *const udp.UdpAddr)
 	if n < 1 then return end
-	if hub.rx[0] == join.DISCOVER or hub.rx[0] == join.PREFIX_TAG then
-		if not _allow(&hub.sources[_source(origin)], now, 1000, 32) or not _allow(&hub.global, now, 1000, 256) then return end
+	local enrollment = hub.rx[0] == join.PREFIX_TAG or hub.rx[0] == join.RELAY_CONFIRM
+	if hub.rx[0] == join.DISCOVER or enrollment then
+		local source = origin
+		local idx = _tcp_index(origin)
+		if idx < TCP_SLOTS then source = &hub.connections[idx].remote end
+		if not _allow(&hub.sources[_source(source)], now, 1000, 32) or not _allow(&hub.global, now, 1000, 256) then return end
 	end
 	if hub.rx[0] == join.DISCOVER and n == 49 then
+		local size: i64 = 49
+		if hub.rx[17] == tcp.CAPABILITY and hub.tcp_port ~= 0 then
+			hub.rx[49] = (hub.tcp_port >> 8) as u8
+			hub.rx[50] = hub.tcp_port as u8
+			size = 51
+		end
 		hub.rx[0] = join.DISCOVER_REPLY
 		mem.copy(&hub.rx[17], &hub.public_key[0], 32)
-		_send_raw(hub, origin, &hub.rx[0], 49)
+		_send_raw(hub, origin, &hub.rx[0], size)
 		return
 	end
-	if hub.rx[0] == join.PREFIX_TAG then
+	if enrollment then
 		_handle_join_datagram(hub, now, n, origin)
 		return
 	end
@@ -902,6 +933,13 @@ export function admit_tcp(hub: *Hub, fd: i64, now: u64): bool
 		return false
 	end
 	local conn = &hub.connections[idx]
+	if not tcp.remote(fd, &conn.remote) then
+		poll.remove(hub.loop, fd)
+		osfs.close(fd)
+		return false
+	end
+	maps.endpoint_normalize(&conn.remote)
+	conn.stream.identity = &hub.identity
 	conn.stream.fd = fd
 	conn.slot = state.SLOTS
 	conn.deadline = now + 10000
@@ -925,7 +963,7 @@ function _read_tcp(hub: *Hub, idx: usize, now: u64, events: u32)
 	local origin: udp.UdpAddr
 	_tcp_origin(idx, &origin)
 	local count: usize = 0
-	while count < DRAIN_BUDGET do
+	while count < DRAIN_BUDGET or tcp.buffered(&conn.stream) do
 		local n = tcp.read(&conn.stream)
 		if n == -11 or n == -4 then break end
 		if n <= 0 then _close_tcp(hub, idx); return end
@@ -977,6 +1015,8 @@ export function run(bind_text: *const u8, tcp_text: *const u8): i64
 	if tcp_text ~= nil and tcp_text[0] ~= 0 then
 		local addr: udp.UdpAddr
 		if not udp.addr_parse(tcp_text, strings.len(tcp_text), &addr) or addr.port == 0 then return cli.fail("invalid TCP bind address\n") end
+		if not tcp.generate(&hub.identity) then return cli.fail("cannot generate relay certificate\n") end
+		hub.tcp_port = addr.port
 		hub.listener = tcp.listen(&addr)
 		if hub.listener < 0 then return cli.fail("TCP bind failed\n") end
 		if poll.add(&loop, hub.listener, poll.POLL_READ, 2) < 0 then return cli.fail("cannot watch TCP\n") end

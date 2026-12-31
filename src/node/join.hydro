@@ -13,6 +13,7 @@ import "std/str.asm" as strings
 import "std/fmt.asm" as fmt
 import "std/os/fs.asm" as osfs
 import "std/os/poll.asm" as poll
+import "std/os/net.asm" as net
 import "std/os/time.asm" as clock
 import "std/net/udp.asm" as udp
 import "std/crypto/random.asm" as random
@@ -22,11 +23,15 @@ import "std/crypto/x25519.asm" as x25519
 import "cli.asm" as cli
 import "state.asm" as state
 import "peer.asm" as peer
+import "relay_tcp.hydro" as tcp
 import "transport.asm" as transport
 
 // Datagram prefix: [tag][node public key 32]. The Hub response is raw Link wire,
 // matching the Hub's existing response framing.
 export const PREFIX_TAG: u8 = 251
+// Only the empty key confirmation uses this tag. Older hubs promote the
+// session on the following ordinary request and return the legacy result.
+export const RELAY_CONFIRM: u8 = 249
 export const KEY_SIZE: usize = 32
 export const PREFIX_SIZE: usize = 1 + KEY_SIZE
 
@@ -58,6 +63,9 @@ const assert(REQUEST_PADDED == ((REQUEST_SIZE + transport.PADDING - 1) / transpo
 const assert(RESULT_PADDED == ((RESULT_SIZE + transport.PADDING - 1) / transport.PADDING) * transport.PADDING)
 
 region text
+asm [=[
+	emit_once tcp.text
+]=]
 
 function _put_u64(dst: *u8, off: usize, v: u64)
 	local i: usize = 0
@@ -226,11 +234,60 @@ function _read_invitation(path: *const u8, out: *u8): bool
 	return cli.decode(&text[0], out)
 end
 
-function _send_join(socket: *const udp.UdpSocket, dst: *const udp.UdpAddr, data: *const u8, n: usize): bool
-	if n == 0 then
-		return false
+// Keep UDP usable while the nonblocking relay connection is pending.
+function _fallback(stream: *tcp.Stream, loop: *poll.Poller, dst: *const udp.UdpAddr): bool
+	local addr: udp.UdpAddr
+	mem.copy(&addr as *u8, dst as *const u8, sizeof(udp.UdpAddr))
+	addr.port = tcp.DEFAULT_PORT
+	stream.fd = tcp.open(&addr)
+	if stream.fd < 0 then return true end
+	stream.writable = true
+	return poll.add(loop, stream.fd, poll.POLL_READ | poll.POLL_WRITE, 2) >= 0
+end
+
+function _send_join(stream: *tcp.Stream, socket: *const udp.UdpSocket, dst: *const udp.UdpAddr, data: *const u8, n: usize): bool
+	if stream.secure then return tcp.send(stream, data, n) end
+	local sent = udp.send_to(socket, dst, data, n)
+	return sent == (n as isize) or sent == (udp.ERR_IO as isize) or sent == (udp.ERR_AGAIN as isize)
+end
+
+// 2 selects a new path (restart the exchange); 1 means the caller can read.
+function _wait(stream: *tcp.Stream, loop: *poll.Poller, socket: *const udp.UdpSocket, timeout: i32): i64
+	if stream.secure then
+		tcp.watch(stream, loop, 2)
+		if tcp.buffered(stream) then return 1 end
 	end
-	return udp.send_to(socket, dst, data, n) == (n as isize)
+	local event: poll.PollEvent
+	local count = poll.wait(loop, &event, 1, timeout)
+	if count == -4 or count == 0 then return 0 end
+	if count < 0 then return -1 end
+	if event.user_data == 1 then return 1 end
+	if not stream.secure then
+		if net.socket_error(stream.fd) ~= 0 then
+			poll.remove(loop, stream.fd)
+			tcp.close(stream)
+			return 0
+		end
+		if poll.remove(loop, socket.fd as i64) < 0 or not tcp.start(stream) then return -1 end
+		return 2
+	end
+	if (event.events & poll.POLL_WRITE) ~= 0 and not tcp.flush(stream) then return -1 end
+	return 1
+end
+
+function _receive(stream: *tcp.Stream, socket: *const udp.UdpSocket, dst: *const udp.UdpAddr, buf: *u8, cap: usize): isize
+	if not stream.secure then
+		local origin: udp.UdpAddr
+		local n = udp.recv_from(socket, buf, cap, &origin)
+		if n == (udp.ERR_IO as isize) then return udp.ERR_AGAIN as isize end
+		if n > 0 and not udp.addr_eq(&origin, dst) then return 0 end
+		return n
+	end
+	local n = tcp.read(stream)
+	if n == -11 or n == -4 then return udp.ERR_AGAIN as isize end
+	if n <= 0 or (n as usize) > cap then return -1 end
+	mem.copy(buf, &stream.rx[0], n as usize)
+	return n
 end
 
 function _finish(status: u8): i64
@@ -361,23 +418,30 @@ export function discover(text: *const u8): i64
 	local query: [49]u8
 	mem.zero(&query[0], 49)
 	query[0] = DISCOVER
+	query[17] = tcp.CAPABILITY
 	if random.fill_bytes(&query[1], 16) ~= 0 then return cli.fail("randomness unavailable\n") end
-	local deadline = clock.clock_monotonic_ns() / 1000000 + TIMEOUT_MS
+	local stream: tcp.Stream
+	tcp.init(&stream)
+	defer tcp.close(&stream)
+	local started = clock.clock_monotonic_ns() / 1000000
+	local deadline = started + TIMEOUT_MS
 	local retry: u64 = 0
 	while true do
 		local now = clock.clock_monotonic_ns() / 1000000
 		if now >= deadline then return cli.fail("hub discovery timed out\n") end
 		if now >= retry then
-			if not _send_join(&socket, &dst, &query[0], 49) then return cli.fail("cannot contact hub\n") end
+			if now >= started + RETRY_MS and stream.fd < 0 and not _fallback(&stream, &loop, &dst) then return cli.fail("cannot watch relay\n") end
+			if not _send_join(&stream, &socket, &dst, &query[0], 49) then return cli.fail("cannot contact hub\n") end
 			retry = now + RETRY_MS
 		end
-		local event: poll.PollEvent
-		local count = poll.wait(&loop, &event, 1, 500)
-		if count == 0 or count == -4 then continue end
+		local count = _wait(&stream, &loop, &socket, 500)
+		if count == 2 then retry = 0; continue end
+		if count == 0 then continue end
 		if count < 0 then return cli.fail("hub poll failed\n") end
-		local reply: [50]u8
-		local from: udp.UdpAddr
-		if udp.recv_from(&socket, &reply[0], 50, &from) == 49 and udp.addr_eq(&from, &dst) and reply[0] == DISCOVER_REPLY and mem.eq(&query[1], &reply[1], 16) then return cli.print_key(&reply[17]) end
+		local reply: [52]u8
+		local n = _receive(&stream, &socket, &dst, &reply[0], 52)
+		if n < 0 and n ~= (udp.ERR_AGAIN as isize) then return cli.fail("hub receive failed\n") end
+		if (n == 49 or (n == 51 and (reply[49] ~= 0 or reply[50] ~= 0))) and reply[0] == DISCOVER_REPLY and mem.eq(&query[1], &reply[1], 16) then return cli.print_key(&reply[17]) end
 	end
 	return 1
 end
@@ -468,11 +532,14 @@ export function run(argv: **const u8): i64
 	local rx: [transport.MTU + 1]u8
 	local plain: [transport.MAX_PAYLOAD]u8
 	defer mem.secure_zero(&plain[0], transport.MAX_PAYLOAD)
-	local events: [1]poll.PollEvent
+	local stream: tcp.Stream
+	tcp.init(&stream)
+	defer tcp.close(&stream)
 
 	local started = clock.clock_monotonic_ns() / 1000000
 	local deadline = started + TIMEOUT_MS
 	local next_request = started
+	local fallback_at = started + RETRY_MS
 	local established: bool = false
 	while true do
 		local now = clock.clock_monotonic_ns() / 1000000
@@ -480,12 +547,16 @@ export function run(argv: **const u8): i64
 			return cli.fail("join timed out\n")
 		end
 		if not established then
+			if now >= fallback_at and stream.fd < 0 then
+				if not _fallback(&stream, &loop, &hub_addr) then return cli.fail("cannot watch relay\n") end
+				fallback_at = now + RETRY_MS
+			end
 			local n = peer.tick(&link, now, &packet[PREFIX_SIZE])
 			if n < 0 then
 				return cli.fail("join handshake failed\n")
 			end
 			if n > 0 then
-				if not _send_join(&socket, &hub_addr, &packet[0], PREFIX_SIZE + (n as usize)) then
+				if not _send_join(&stream, &socket, &hub_addr, &packet[0], PREFIX_SIZE + (n as usize)) then
 					return cli.fail("join send failed\n")
 				end
 			end
@@ -494,7 +565,7 @@ export function run(argv: **const u8): i64
 			if sealed <= 0 then
 				return cli.fail("join request failed\n")
 			end
-			if not _send_join(&socket, &hub_addr, &packet[0], PREFIX_SIZE + (sealed as usize)) then
+			if not _send_join(&stream, &socket, &hub_addr, &packet[0], PREFIX_SIZE + (sealed as usize)) then
 				return cli.fail("join send failed\n")
 			end
 			next_request = now + RETRY_MS
@@ -512,8 +583,9 @@ export function run(argv: **const u8): i64
 		if wait_ms == 0 then
 			continue
 		end
-		local count = poll.wait(&loop, &events[0], 1, wait_ms as i32)
-		if count == -4 then
+		local count = _wait(&stream, &loop, &socket, wait_ms as i32)
+		if count == 2 then
+			link.retry = 0
 			continue
 		end
 		if count < 0 then
@@ -526,8 +598,7 @@ export function run(argv: **const u8): i64
 		local drains: usize = 0
 		while drains < 16 do
 			drains += 1
-			local origin: udp.UdpAddr
-			local n = udp.recv_from(&socket, &rx[0], transport.MTU + 1, &origin)
+			local n = _receive(&stream, &socket, &hub_addr, &rx[0], transport.MTU + 1)
 			if n == (udp.ERR_AGAIN as isize) then
 				break
 			end
@@ -537,7 +608,7 @@ export function run(argv: **const u8): i64
 			if n == 0 then
 				continue
 			end
-			if not udp.addr_eq(&origin, &hub_addr) or n > (transport.MTU as isize) then
+			if n > (transport.MTU as isize) then
 				continue
 			end
 			now = clock.clock_monotonic_ns() / 1000000
@@ -550,8 +621,14 @@ export function run(argv: **const u8): i64
 					return cli.fail("join handshake failed\n")
 				end
 				if res > 0 then
-					if not _send_join(&socket, &hub_addr, &packet[0], PREFIX_SIZE + (res as usize)) then
+					packet[0] = RELAY_CONFIRM
+					if not _send_join(&stream, &socket, &hub_addr, &packet[0], PREFIX_SIZE + (res as usize)) then
 						return cli.fail("join send failed\n")
+					end
+					packet[0] = PREFIX_TAG
+					if not stream.secure then
+						if stream.fd >= 0 then poll.remove(&loop, stream.fd) end
+						tcp.close(&stream)
 					end
 					established = true
 					break
@@ -566,6 +643,12 @@ export function run(argv: **const u8): i64
 				end
 				if len == 0 then
 					continue
+				end
+				// The optional relay descriptor sits in authenticated padding. Keep
+				// the CLI assignment shape and legacy padding checks unchanged.
+				if len == 16 or len == 32 then
+					local offset = (len as usize) - 3
+					if tcp.advertised_port(&plain[offset]) ~= 0 then mem.zero(&plain[offset], 3) end
 				end
 				if not invited and plain[0] == ASSIGN then return _assigned(&plain[0], len as usize) end
 				local status: u8 = STATUS_DENIED

@@ -221,11 +221,54 @@ road invite 1 > /run/road/inv1
 road invite 2 > /run/road/inv2
 road enroll 0 "$pub0" 192.0.2.200:40000 < /run/road/inv0
 road enroll 1 "$pub1" 192.0.2.201:40001 < /run/road/inv1
-(cd /run/road && exec ip netns exec hub "$bin" hub '[::]:51800' --tcp-listen 192.0.2.1:443 < /run/hub.key 2>/run/hub.err) &
-hub_pid=$!
-wait_hub
+start_hub() {
+	(cd /run/road && exec ip netns exec hub "$bin" hub '[::]:51800' --tcp-listen "192.0.2.1:$1" < /run/hub.key 2>>/run/hub.err) &
+	hub_pid=$!
+	wait_hub
+}
+start_hub 443
 [ "$(ip netns exec hub "$bin" hub-key '[::1]:51800')" = "$hub_pub" ]
 
+# Count the TLS record prefix and ClientHello handshake type at the TCP
+# payload offset, regardless of TCP options. Block both IP families.
+block_udp() {
+	ip netns exec "$1" nft -f - <<'NFT'
+table inet blocked {
+	chain input { type filter hook input priority 0; meta l4proto udp drop; }
+	chain output {
+		type filter hook output priority 0;
+		meta l4proto udp drop
+		tcp dport { 443, 8443 } @ih,0,16 0x1603 @ih,40,8 1 counter
+	}
+}
+NFT
+}
+check_hello() {
+	ip netns exec "$1" nft list chain inet blocked output | grep -Eq 'counter packets [1-9]'
+}
+
+# An independent TLS client and a legacy client can share the listener.
+ip netns exec n2 python3 - "$hub_pub" <<'PY'
+import base64, os, socket, ssl, sys
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+ctx.check_hostname = False
+ctx.verify_mode = ssl.CERT_NONE
+ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+for secure in (False, True):
+    sock = socket.create_connection(('192.0.2.1', 443), timeout=3)
+    if secure:
+        sock = ctx.wrap_socket(sock, server_hostname='silphroad')
+        assert sock.version() == 'TLSv1.3'
+    with sock:
+        nonce = os.urandom(16)
+        sock.sendall(b'\x00\x31\xfd' + nonce + b'\x09' + bytes(31))
+        with sock.makefile('rb') as reply:
+            assert reply.read(53) == b'\x00\x33\xfe' + nonce + base64.b64decode(sys.argv[1]) + (443).to_bytes(2, 'big')
+PY
+
+block_udp n2
+[ "$(ip netns exec n2 "$bin" hub-key 192.0.2.1:51800)" = "$hub_pub" ]
+check_hello n2
 join_node() {
 	ip netns exec n2 "$bin" join 192.0.2.12:0 192.0.2.1:51800 "$hub_pub" "$1" 2 /run/road/inv2 < /run/n2.key
 }
@@ -237,6 +280,14 @@ join_node 42
 if join_node 42 2>/run/reused; then exit 1; fi
 grep -q 'invitation invalid or already used' /run/reused
 test "$(road version)" = "$((before + 1))"
+"$bin" genkey > /run/pending.key
+registration() {
+	ip netns exec n2 "$bin" "$1" 192.0.2.1:51800 "$hub_pub" pending < /run/pending.key
+}
+assignment=$(registration request)
+[ "$(registration lookup)" = "$assignment" ]
+case $assignment in '0 42 '*) ;; *) exit 1;; esac
+ip netns exec n2 nft delete table inet blocked
 road approve 0 "$pub0"
 road approve 1 "$pub1"
 road approve 2 "$pub2"
@@ -263,9 +314,14 @@ table ip nat_test {
 }
 NFT
 
+# Require authenticated discovery of a non-default relay port.
+kill "$hub_pid"
+wait "$hub_pid" || test "$?" = 143
+start_hub 8443
+
 # Start three mesh nodes in isolated namespaces.
 mkdir /run/silphroad-client
-ip netns exec n0 "$bin" mesh-service 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 --tcp-hub 192.0.2.1:443 < /run/n0.key 2>/run/n0.err &
+ip netns exec n0 "$bin" mesh-service 192.0.2.1:51800 "$hub_pub" 42 "$ver" 0 < /run/n0.key 2>/run/n0.err &
 n0_pid=$!
 
 ip netns exec n1 "$bin" mesh sr0 192.0.2.11:51821 192.0.2.1:51800 "$hub_pub" 42 "$ver" 1 0 2 < /run/n1.key 2>/run/n1.err &
@@ -289,7 +345,7 @@ idle_udp() {
 table ip idle {
 	chain output {
 		type filter hook output priority 0; policy accept;
-		ip daddr 192.0.2.1 tcp dport 443 tcp flags syn counter
+		ip daddr 192.0.2.1 tcp dport { 443, 8443 } tcp flags syn counter
 	}
 }
 NFT
@@ -327,6 +383,26 @@ PY
 idle_udp
 check_path direct udp
 
+# Two distinct encrypted snapshot lengths must both appear before a single
+# three-second refresh. UDP header + direct prefix + Link overhead = 42.
+ip netns exec n0 nft -f - <<'NFT'
+table ip offers {
+	chain output {
+		type filter hook output priority 0;
+		ip daddr 192.0.2.11 udp length 74 counter
+		ip daddr 192.0.2.11 udp length 90 counter
+	}
+}
+NFT
+for name in short-service long-service-name-for-testing; do
+	printf '%s tcp 7742 2\n' "$name" > /run/silphroad-client/offers
+	kill -USR1 "$n0_pid"
+	sleep .3
+done
+test "$(ip netns exec n0 nft list chain ip offers output | grep -c 'counter packets [1-9]')" = 2
+ip netns exec n0 nft delete table ip offers
+ip netns exec n0 "$bin" firewall apply
+
 # Keep active traffic flowing through the first direct miss, without a 100ms
 # poll quantization or a second-miss blackhole.
 ip netns exec n0 ping -D -i .02 -w 4 10.10.0.2 > /run/failover.ping 2>&1 &
@@ -345,19 +421,15 @@ unblock_direct
 wait_mesh 15
 check_path direct udp
 
-# Block only n0's UDP control traffic and all direct peer traffic. n0 must
+# With all UDP blocked and no explicit --tcp-hub, n0 must
 # authenticate and relay through TCP, then migrate back when UDP is restored.
 block_direct
-ip netns exec n0 nft -f - <<'NFT'
-table ip mesh_udp_hub {
-	chain input { type filter hook input priority 0; policy accept; iifname "eth0" ip saddr 192.0.2.1 udp sport 51800 drop; }
-}
-NFT
+block_udp n0
 for _ in $(seq 1 75); do
-	if ip netns exec hub ss -Htn 'sport = :443' | grep -q '192.0.2.1:443'; then break; fi
+	if ip netns exec hub ss -Htn 'sport = :8443' | grep -q '192.0.2.1:8443'; then break; fi
 	sleep .2
 done
-if ! ip netns exec hub ss -Htn 'sport = :443' | grep -q '192.0.2.1:443'; then
+if ! ip netns exec hub ss -Htn 'sport = :8443' | grep -q '192.0.2.1:8443'; then
 	ip netns exec hub ss -Htan >&2
 	ip netns exec n0 ss -Htan >&2
 	cat /run/n0.err >&2
@@ -368,12 +440,13 @@ fi
 wait_mesh 15
 check_full_mesh
 check_path relay tcp
-ip netns exec n0 nft delete table ip mesh_udp_hub
+check_hello n0
+ip netns exec n0 nft delete table inet blocked
 for _ in $(seq 1 75); do
-	if ! ip netns exec hub ss -Htn 'sport = :443' | grep -q '192.0.2.1:443'; then break; fi
+	if ! ip netns exec hub ss -Htn 'sport = :8443' | grep -q '192.0.2.1:8443'; then break; fi
 	sleep .2
 done
-if ip netns exec hub ss -Htn 'sport = :443' | grep -q '192.0.2.1:443'; then
+if ip netns exec hub ss -Htn 'sport = :8443' | grep -q '192.0.2.1:8443'; then
 	echo 'TCP relay did not migrate back to UDP' >&2
 	exit 1
 fi
@@ -446,5 +519,5 @@ road grant 1 0
 wait_mesh 25
 check_full_mesh
 check_alive
-echo 'PASS: remote enrollment, IPv6 hub, TCP fallback/migration, three-node mesh, NAT, relay fallback, direct upgrade, revocation and outage recovery'
+echo 'PASS: UDP-blocked enrollment, IPv6 hub, TLS 1.3 relay/migration, three-node mesh, NAT, relay fallback, direct upgrade, revocation and outage recovery'
 ISOLATED

@@ -37,6 +37,7 @@ const PROBE_MIN_MS: u64 = 75
 const PROBE_MAX_MS: u64 = 150
 const POLL_NETWORK: u64 = 5
 const POLL_TCP: u64 = 6
+const POLL_OFFERS: u64 = 7
 const TCP_TIMEOUT: u64 = 3000
 const TCP_RETRY: u64 = 2000
 const UDP_PROBE: u64 = 2000
@@ -79,6 +80,7 @@ export struct Mesh
 	hub: udp.UdpAddr
 	tcp_hub: udp.UdpAddr
 	tcp_enabled: bool
+	tcp_fixed: bool
 	tcp_stream: tcp.Stream
 	tcp_connecting: bool
 	tcp_candidate: peer.Peer
@@ -179,6 +181,9 @@ export function configure(m: *Mesh, argc: u64, argv: **const u8): bool
 	m.road = cli.number(argv[2])
 	m.floor = cli.number(argv[3])
 	if m.road == 0 or m.floor == 0 or not udp.addr_parse(argv[0], strings.len(argv[0]), &m.hub) or not endpoint_valid(&m.hub) then return false end
+	mem.copy(&m.tcp_hub as *u8, &m.hub as *const u8, sizeof(udp.UdpAddr))
+	m.tcp_hub.port = tcp.DEFAULT_PORT
+	m.tcp_enabled = true
 	local i: u64 = 4
 	while i < argc do
 		local value, ok = fmt.parse_u64(argv[i], strings.len(argv[i]))
@@ -208,6 +213,7 @@ end
 export function fallback(m: *Mesh, text: *const u8): bool
 	if not udp.addr_parse(text, strings.len(text), &m.tcp_hub) or not endpoint_valid(&m.tcp_hub) then return false end
 	m.tcp_enabled = true
+	m.tcp_fixed = true
 	return true
 end
 
@@ -311,6 +317,7 @@ function tcp_ready(m: *Mesh, now: u64, events: u32): bool
 		m.tcp_connecting = false
 		m.tcp_stream.writable = false
 		if m.loop ~= nil then poll.modify(m.loop, m.tcp_stream.fd, poll.POLL_READ, POLL_TCP) end
+		if not tcp.start(&m.tcp_stream) then return false end
 		// Keep UDP usable until the candidate authenticates the hub.
 		local candidate = &m.tcp_candidate
 		candidate.dial = true
@@ -325,7 +332,7 @@ function tcp_ready(m: *Mesh, now: u64, events: u32): bool
 	if (events & poll.POLL_WRITE) ~= 0 and not tcp.flush(&m.tcp_stream) then return false end
 	if (events & (poll.POLL_READ | poll.POLL_ERR | poll.POLL_HUP)) == 0 then tcp_writable(m); return true end
 	local count: usize = 0
-	while count < DRAIN_BUDGET do
+	while count < DRAIN_BUDGET or tcp.buffered(&m.tcp_stream) do
 		local n = tcp.read(&m.tcp_stream)
 		if n == -11 or n == -4 then break end
 		if n <= 0 then close_tcp(m); return true end
@@ -1002,6 +1009,10 @@ export function tick(m: *Mesh, now: u64): bool
 		i += 1
 	end
 	if not m.service then return true end
+	return refresh_services(m, now)
+end
+
+function refresh_services(m: *Mesh, now: u64): bool
 	if now >= m.svc.next_send then
 		m.svc.next_send = now + services.REFRESH_MS
 		if not services.load_offers(&m.svc) then cli.fail("invalid local service offers\n") end
@@ -1159,6 +1170,13 @@ function hub_datagram(m: *Mesh, now: u64, buf: *u8, n: isize, from_udp: bool): b
 	local len = peer.receive(&m.control, now, buf, n as usize, &m.plain[0])
 	if len < 0 then return true end
 	if from_udp and m.hub_tcp_since == 0 then udp_alive(m, now) end
+	if len == 16 and m.plain[0] == tcp.CAPABILITY then
+		local port = tcp.advertised_port(&m.plain[0])
+		if port ~= 0 and not m.tcp_fixed then
+			m.tcp_hub.port = port
+		end
+		return true
+	end
 	if len == 16 and m.plain[0] == 5 then
 		if from_udp and m.udp_probe_pending and mem.eq(&m.plain[2], &m.udp_probe_nonce[0], 14) then
 			m.plain[0] = 8
@@ -1328,6 +1346,13 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 	defer poll.close(&loop)
 	m.loop = &loop
 	if poll.add(&loop, socket.fd as i64, poll.POLL_READ, 1) < 0 or poll.add(&loop, device.handle, poll.POLL_READ, 2) < 0 then return cli.fail("cannot watch UDP/TUN\n") end
+	local offers: i64 = -1
+	if m.service then
+		offers = services.watch_offers()
+		if offers < 0 then return cli.fail("cannot receive service offer signals\n") end
+	end
+	defer close_monitor(offers)
+	if offers >= 0 and poll.add(&loop, offers, poll.POLL_READ, POLL_OFFERS) < 0 then return cli.fail("cannot watch service offers\n") end
 	local monitor = iface.monitor()
 	if monitor >= 0 and poll.add(&loop, monitor, poll.POLL_READ, POLL_NETWORK) < 0 then
 		osfs.close(monitor)
@@ -1400,6 +1425,13 @@ export function run(m: *Mesh, socket: *udp.UdpSocket, device: *tun.Tun): i64
 				if not incoming(m, now, &buf[0]) then return cli.fail("mesh receive failed\n") end
 			elseif events[i].user_data == POLL_TCP then
 				if not tcp_ready(m, now, events[i].events) then close_tcp(m) end
+			elseif events[i].user_data == POLL_OFFERS then
+				local signal: [128]u8
+				local n = osfs.read(offers, &signal[0], 128)
+				if n == 128 then
+					m.svc.next_send = 0
+					if not refresh_services(m, now) then return 1 end
+				elseif n ~= -11 and n ~= -4 then return cli.fail("cannot read service offer signal\n") end
 			elseif events[i].user_data == POLL_NETWORK then
 				local changed = iface.drain_changes(monitor)
 				if changed < 0 then

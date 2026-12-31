@@ -18,6 +18,22 @@ if [ "$action" = services ]; then
 fi
 [ "$(id -u)" = 0 ] || die 'run this command with sudo'
 
+notify_offers() {
+    [ -r "$run/mesh.pid" ] || return 0
+    read -r pid < "$run/mesh.pid" || return 0
+    case $pid in ''|0*|1|*[!0-9]*) return 0;; esac
+    # Startup apply runs before signalfd is ready. Check the daemon and
+    # its blocked SIGUSR1 mask before signaling a potentially stale PID.
+    [ -r "/proc/$pid/cmdline" ] || return 0
+    case $(tr '\0' '\n' < "/proc/$pid/cmdline" | sed -n '2p') in
+        service|mesh-service) ;;
+        *) return 0;;
+    esac
+    mask=$(awk '/^SigBlk:/ {print $2}' "/proc/$pid/status") || return 0
+    [ -n "$mask" ] && [ $((0x$mask & 512)) -ne 0 ] || return 0
+    kill -USR1 "$pid" 2>/dev/null || echo 'silphroad: cannot signal offer change' >&2
+}
+
 # Binding the exact Road IP as the configured UID registers a service. Neither
 # wildcard listeners nor a different user taking the same port qualify.
 listeners() {
@@ -60,6 +76,7 @@ flock -w 10 8 || die 'firewall busy'
 if [ "$action" = apply ]; then
     if [ "$#" = 3 ]; then
         iface=$2 addr=$3
+        printf '%s\n' "$PPID" > "$run/mesh.pid"
     else
         [ -f "$link" ] && read -r iface addr < "$link" || die 'no managed tunnel; start the client first'
     fi
@@ -69,7 +86,8 @@ if [ "$action" = apply ]; then
     case $octet in ''|0*|*[!0-9]*|????*) die 'invalid Road address';; esac
     [ "$addr" = "10.10.0.$octet" ] && [ "$octet" -le 254 ] || die 'invalid Road address'
 elif [ "$action" = cleanup ]; then
-    rm -f "$run/profiles" "$run/offers" "$run/services"
+    rm -f "$run/profiles" "$run/services"
+    if [ -f "$run/offers" ]; then rm -f "$run/offers"; notify_offers; fi
 fi
 
 cfg_mode=default
@@ -184,8 +202,11 @@ fi
 
 # Commit the jump and all exceptions together, without flushing the host ruleset.
 if [ "$action" = cleanup ] || [ "$cfg_mode" = off ]; then
-    rm -f "$run/profiles" "$run/offers"
-    if [ "$action" = apply ]; then printf '%s %s\n' "$iface" "$addr" > "$link"; fi
+    if [ "$action" = apply ]; then
+        rm -f "$run/profiles"
+        if [ -f "$run/offers" ]; then rm -f "$run/offers"; notify_offers; fi
+        printf '%s %s\n' "$iface" "$addr" > "$link"
+    fi
     [ "$owned" = yes ] || exit 0
     action=cleanup
 fi
@@ -237,6 +258,11 @@ if [ "$action" = apply ]; then
     printf '%s' "$profiles" > "$run/profiles.new"
     : > "$run/offers.new"
     if [ -n "$active" ]; then printf '%s\n' "$active" > "$run/offers.new"; fi
-    mv -f "$run/offers.new" "$run/offers"
+    if cmp -s "$run/offers.new" "$run/offers"; then
+        rm -f "$run/offers.new"
+    else
+        mv -f "$run/offers.new" "$run/offers"
+        notify_offers
+    fi
     mv -f "$run/profiles.new" "$run/profiles"
 fi

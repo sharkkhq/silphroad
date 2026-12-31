@@ -5,10 +5,34 @@ import "std/os/net.asm" as net
 import "std/os/fs.asm" as osfs
 import "std/os/poll.asm" as poll
 import "std/net/udp.asm" as udp
+import "std/os/time.asm" as clock
+import "std/crypto/random.asm" as random
+import "std/parse/asn1.asm" as asn1
+import "std/crypto/aes_gcm.asm" as aes
+import "std/crypto/p256.asm" as p256
+import "std/crypto/p384.asm" as p384
+import "std/crypto/rsa_verify.asm" as rsa
+import "std/crypto/x509.asm" as x509
+import "std/crypto/csprng.asm" as csprng
+import "std/crypto/pki.asm" as pki
+import "std/net/tls13_record.asm" as rec
+import "std/net/tls13.asm" as tls
 
+export const DEFAULT_PORT: u16 = 443
+export const CAPABILITY: u8 = 9
 export const MAX_FRAME: usize = 1282
 export const QUEUE: usize = 32
 const FRAME_STRIDE: usize = MAX_FRAME + 2
+
+const RECORD: usize = 16640 + 5
+const TX_CAP: usize = 4096
+
+export struct Identity
+	key: [32]u8
+	pub: [32]u8
+	der: [2048]u8
+	size: usize
+end
 
 export struct Stream
 	fd: i64
@@ -21,12 +45,114 @@ export struct Stream
 	got: usize
 	drops: u64
 	writable: bool
+	identity: *Identity
+	legacy: bool
+	secure: bool
+	conn: tls.Tls13Conn
+	client: tls.Tls13ClientCfg
+	server: tls.Tls13ServerCfg
+	record: [RECORD]u8
+	filled: usize
+	tx: [TX_CAP]u8
+	pending: usize
 	header: [2]u8
 	rx: [MAX_FRAME]u8
 	out: [QUEUE * FRAME_STRIDE]u8
 end
 
 region text
+asm [=[
+	relay_name:
+	byte "silphroad", 0
+	emit_once aes.rodata
+	emit_once p256.rodata
+	emit_once p384.rodata
+	emit_once rsa.rodata
+	emit_once x509.rodata
+	emit_once pki.rodata
+	emit_once rec.rodata
+	emit_once tls.rodata
+	emit_once asn1.text
+	emit_once aes.text
+	emit_once p256.text
+	emit_once p384.text
+	emit_once rsa.text
+	emit_once x509.text
+	emit_once csprng.text
+	emit_once pki.text
+	emit_once rec.text
+	emit_once tls.text
+]=]
+
+export function advertise(out: *u8, port: u16)
+	out[0] = CAPABILITY
+	out[1] = (port >> 8) as u8
+	out[2] = port as u8
+end
+
+export function advertised_port(info: *const u8): u16
+	if info[0] ~= CAPABILITY then return 0 end
+	return ((info[1] as u16) << 8) | (info[2] as u16)
+end
+
+function server_name(): *const u8
+	local name: *const u8 = nil
+	asm portable (out(base = name @ abi.ret0), clobber()) [=[
+		addr @base, relay_name
+	]=]
+	return name
+end
+
+// Ephemeral per listener. Link, not the outer TLS certificate, pins the hub.
+export function generate(id: *Identity): bool
+	if random.fill_bytes(&id.key[0], 32) ~= 0 then return false end
+	pki.keygen_ed25519(&id.key[0], &id.pub[0])
+	local params: pki.CertParams
+	mem.zero(&params as *u8, sizeof(pki.CertParams))
+	params.serial = 1
+	params.not_before = (clock.clock_realtime_ns() / 1000000000) as i64
+	params.not_after = params.not_before + 31536000
+	params.subject_cn = server_name()
+	params.subject_cn_len = 9
+	params.issuer_cn = params.subject_cn
+	params.issuer_cn_len = params.subject_cn_len
+	params.san_dns = params.subject_cn
+	params.san_dns_len = params.subject_cn_len
+	params.key_type = pki.KEY_ED25519
+	params.issuer_key_type = pki.KEY_ED25519
+	params.subject_pub = &id.pub[0]
+	params.issuer_pub = &id.pub[0]
+	params.issuer_priv32 = &id.key[0]
+	local size = pki.sign_cert_der(&params, &id.der[0], 2048)
+	if size <= 0 then return false end
+	id.size = size as usize
+	return true
+end
+
+export function start(s: *Stream): bool
+	local seed: [32]u8
+	defer mem.secure_zero(&seed[0], 32)
+	if random.fill_bytes(&seed[0], 32) ~= 0 then return false end
+	s.secure = true
+	local id = s.identity
+	if id ~= nil then
+		s.server.seed32 = (&seed[0]) as u64
+		s.server.key_type = x509.X509_KEY_ED25519
+		s.server.priv32 = (&id.key[0]) as u64
+		s.server.pub_ptr = (&id.pub[0]) as u64
+		s.server.cert_der = (&id.der[0]) as u64
+		s.server.cert_len = id.size as u64
+		return tls.server_init(&s.conn, &s.server)
+	end
+	s.client.seed32 = (&seed[0]) as u64
+	s.client.sni_ptr = server_name() as u64
+	s.client.sni_len = 9
+	s.client.verify_flags = tls.TLS_VERIFY_INSECURE_NO_VERIFY
+	if not tls.client_init(&s.conn, &s.client) then return false end
+	local n, ok = tls.client_start(&s.conn, &s.tx[0], TX_CAP)
+	s.pending = n
+	return ok
+end
 
 function socket(domain: i64): i64
 	local rc: i64 = 0
@@ -73,6 +199,25 @@ export function open(addr: *const udp.UdpAddr): i64
 	return fd
 end
 
+export function remote(fd: i64, addr: *udp.UdpAddr): bool
+	local sa: [28]u8
+	local size: u32 = 28
+	local rc: i64 = 0
+	asm portable (in(a = fd @ abi.arg0, b = &sa[0] @ abi.arg1, c = &size @ abi.arg2), out(v = rc @ abi.ret0), clobber(abi.volatile_gp, flags)) [=[
+		if_arch x86
+			sys_trap 52
+		elseif_arch aarch64
+			sys_trap 205
+		end
+	]=]
+	if rc < 0 then return false end
+	local port = ((sa[2] as u16) << 8) | (sa[3] as u16)
+	if size == 16 and sa[0] == 2 then udp.addr_ipv4(sa[4], sa[5], sa[6], sa[7], port, addr)
+	elseif size == 28 and sa[0] == 10 then udp.addr_ipv6(&sa[8], port, addr)
+	else return false end
+	return true
+end
+
 export function listen(addr: *const udp.UdpAddr): i64
 	local fd: i64 = -1
 	if addr.family == udp.AF_IPV4 then
@@ -111,6 +256,26 @@ end
 
 export function flush(s: *Stream): bool
 	if s.fd < 0 then return false end
+	// A partial TLS write must resume the same ciphertext and sequence number.
+	while s.secure do
+		if s.pending == 0 then
+			if s.used == 0 or s.conn.state ~= tls.TLS_ST_ESTABLISHED then return true end
+			local off = s.head * FRAME_STRIDE
+			local n = ((s.out[off] as usize) << 8) | (s.out[off + 1] as usize)
+			local size, ok = tls.write_app(&s.conn, &s.out[off], n + 2, &s.tx[0], TX_CAP)
+			if not ok then return false end
+			s.pending = size
+			s.head = (s.head + 1) % QUEUE
+			s.used -= 1
+		end
+		local sent = net.send_some(s.fd, &s.tx[s.start], s.pending - s.start)
+		if sent == -11 or sent == -4 then return true end
+		if sent <= 0 then return false end
+		s.start += sent as usize
+		if s.start < s.pending then return true end
+		s.start = 0
+		s.pending = 0
+	end
 	while s.used > 0 do
 		local off = s.head * FRAME_STRIDE
 		local n = ((s.out[off] as usize) << 8) | (s.out[off + 1] as usize)
@@ -149,28 +314,70 @@ end
 
 export function watch(s: *Stream, loop: *poll.Poller, tag: u64)
 	if loop == nil or s.fd < 0 then return end
-	local want = s.used > 0
+	local want = s.pending > 0 or (s.used > 0 and (not s.secure or s.conn.state == tls.TLS_ST_ESTABLISHED))
 	if want == s.writable then return end
 	local flags: u32 = poll.POLL_READ
 	if want then flags |= poll.POLL_WRITE end
 	if poll.modify(loop, s.fd, flags, tag) >= 0 then s.writable = want end
 end
 
+export function buffered(s: *const Stream): bool
+	return s.secure and s.conn.app_rem > 0
+end
+
+function receive(s: *Stream, dst: *u8, cap: usize): isize
+	if not s.secure then return net.recv_some(s.fd, dst, cap) end
+	// Bound work on streams sending only handshake or empty records.
+	local records: usize = 0
+	while not buffered(s) do
+		if records >= QUEUE then return -11 end
+		local size: usize = 5
+		if s.filled >= 5 then
+			size += ((s.record[3] as usize) << 8) | (s.record[4] as usize)
+			if size > RECORD or size == 5 then return -1 end
+		end
+		local n = net.recv_some(s.fd, &s.record[s.filled], size - s.filled)
+		if n <= 0 then return n end
+		s.filled += n as usize
+		if s.filled < size or size == 5 then continue end
+		local io: tls.Tls13Io
+		mem.zero(&io as *u8, sizeof(tls.Tls13Io))
+		io.tx_buf = (&s.tx[0]) as u64
+		io.tx_cap = TX_CAP as u64
+		io.tx_len = s.pending as u64
+		local rc = tls.feed_record(&s.conn, &s.record[0], size, &io)
+		if rc < 0 or rc == tls.TLS_CLOSED then return -1 end
+		records += 1
+		s.filled = 0
+		s.pending = io.tx_len as usize
+		if not flush(s) then return -1 end
+	end
+	return tls.read_pending(&s.conn, dst, cap) as isize
+end
+
 // Returns one whole frame per call; the caller owns its copy until the next read.
 export function read(s: *Stream): isize
 	if s.fd < 0 then return -1 end
-	local steps: usize = 0
-	while steps < 4 do
-		steps += 1
+	while true do
 		if s.prefix < 2 then
-			local n = net.recv_some(s.fd, &s.header[s.prefix], 2 - s.prefix)
+			local n = receive(s, &s.header[s.prefix], 2 - s.prefix)
 			if n <= 0 then return n end
 			s.prefix += n as usize
 			if s.prefix < 2 then continue end
+			if not s.secure and not s.legacy then
+				if s.header[0] == 22 and s.header[1] == 3 then
+					if s.identity == nil or not start(s) then return -1 end
+					mem.copy(&s.record[0], &s.header[0], 2)
+					s.filled = 2
+					s.prefix = 0
+					continue
+				end
+				s.legacy = true
+			end
 			s.size = ((s.header[0] as usize) << 8) | (s.header[1] as usize)
 			if s.size == 0 or s.size > MAX_FRAME then return -1 end
 		end
-		local n = net.recv_some(s.fd, &s.rx[s.got], s.size - s.got)
+		local n = receive(s, &s.rx[s.got], s.size - s.got)
 		if n <= 0 then return n end
 		s.got += n as usize
 		if s.got < s.size then continue end
