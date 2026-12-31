@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-31
+
+### Fixed
+- Migrate Silph Road stdlib imports to canonical Sapphire 2.0 `.hydro` paths so clean builds and CI/release pipelines succeed on Sapphire 2.0+.
+
 ## [0.3.3] - 2026-12-31
 
 ### Fixed
